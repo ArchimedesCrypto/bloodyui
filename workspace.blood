@@ -1,0 +1,11 @@
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "apps/cli"
+        "pkg/core"
+        "pkg/gpu_hal"
+        "pkg/gpu_cuda"
+        "pkg/weights"
+        "pkg/verify_models"
+    ]
+}

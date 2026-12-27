@@ -1,0 +1,34 @@
+namespace bloody.cli
+
+priv fn probe_active_caps() -> bloody.gpu_hal.DeviceCaps
+    needs { bloody.gpu_cuda.CudaSys, bloody.gpu_hal.GpuCompute }
+{
+    let count = bloody.gpu_cuda.device_count() catch {
+        bloody.gpu_hal.ComputeError.Unsupported | .KernelFailure | .OutOfMemory | .DeviceLost | .InvalidShape | .InvalidBinding | .Cancelled | .InvalidLease => {
+            return bloody.gpu_hal.GpuCompute.capabilities()
+        }
+    }
+    if count == 0 {
+        return bloody.gpu_hal.GpuCompute.capabilities()
+    }
+    let ctx = bloody.gpu_cuda.CudaContext.open(0) catch {
+        bloody.gpu_hal.ComputeError.Unsupported | .KernelFailure | .OutOfMemory | .DeviceLost | .InvalidShape | .InvalidBinding | .Cancelled | .InvalidLease => {
+            return bloody.gpu_hal.GpuCompute.capabilities()
+        }
+    }
+    defer bloody.gpu_cuda.CudaContext.close(move ctx)
+    ctx.caps()
+}
+
+pub fn main() -> u8 {
+    let exit_code: u8 = 0
+    provide { std.sys.Host, bloody.gpu_hal.GpuCompute.Sim, bloody.gpu_cuda.CudaSys } {
+        let caps = probe_active_caps()
+        let vram_mib = caps.total_vram_bytes / (1024 * 1024)
+        let msg = "bloodyUI v0.1.0 — backend=${caps.backend} device=${caps.device_index} vram=${vram_mib} MiB fp16=${caps.supports_fp16} bf16=${caps.supports_bf16} tensor_cores=${caps.supports_tensor_cores}\n"
+        std.sys.Stdio.write_out(msg) catch {
+            std.sys.IoError { .. } => { exit_code = 1 }
+        }
+    }
+    exit_code
+}

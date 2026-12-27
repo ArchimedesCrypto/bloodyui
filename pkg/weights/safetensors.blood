@@ -1,0 +1,276 @@
+namespace bloody.weights
+
+/// Maximum allowed Safetensors JSON header length (100 MiB).
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 104_857_600
+
+/// Failure modes for checkpoint and weight parsing.
+@derive(Copy, Eq, Show)
+pub enum WeightError {
+    FileTooSmall
+    HeaderTooLarge
+    LegacyPickleUnsupported
+    InvalidUtf8Header
+    InvalidJsonHeader
+    DuplicateTensorKey
+    InvalidTensorMeta
+    InvalidDType
+    ShapeOverflow
+    InvalidOffsets
+    OverlappingOffsets
+    OutOfBoundsData
+}
+
+/// Validated tensor entry inside a Safetensors file.
+@derive(Eq, Show)
+pub struct TensorEntry {
+    pub name: str
+    pub dtype: bloody.core.DType
+    pub shape: Vec<u64>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+/// Parsed Safetensors header index (pure metadata, zero weight copies).
+pub struct SafetensorsHeader {
+    pub data_offset: u64
+    pub data_len: u64
+    pub tensors: Vec<TensorEntry>
+    pub has_metadata: bool
+}
+
+/// Linear zero-copy memory-mapped Safetensors checkpoint.
+/// Must be explicitly closed via `SafetensorsFile.close(move f)`.
+pub linear struct SafetensorsFile {
+    priv map: std.ReadMap
+    priv header: SafetensorsHeader
+}
+
+/// Read little-endian u64 from an 8-byte slice prefix.
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    let b0 = bytes[off].to_u64()
+    let b1 = bytes[off + 1].to_u64() << 8
+    let b2 = bytes[off + 2].to_u64() << 16
+    let b3 = bytes[off + 3].to_u64() << 24
+    let b4 = bytes[off + 4].to_u64() << 32
+    let b5 = bytes[off + 5].to_u64() << 40
+    let b6 = bytes[off + 6].to_u64() << 48
+    let b7 = bytes[off + 7].to_u64() << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+/// Detect legacy Python pickle (.ckpt/.pt/.pth) or PyTorch ZIP archive magic bytes.
+pub fn is_legacy_pickle_magic(bytes: [u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0x80 && bytes[1] <= 5 {
+        return true
+    }
+    if bytes.len() >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3 && bytes[3] == 4 {
+        return true
+    }
+    false
+}
+
+/// Parse and strictly validate a Safetensors buffer (pure, zero-copy over `[u8]`).
+pub fn parse_safetensors_bytes(bytes: [u8]) -> SafetensorsHeader fails { WeightError } {
+    if is_legacy_pickle_magic(bytes) {
+        fail .LegacyPickleUnsupported
+    }
+    if bytes.len() < 8 {
+        fail .FileTooSmall
+    }
+    let header_len = read_u64_le(bytes, 0)
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        fail .HeaderTooLarge
+    }
+    let data_offset = header_len.checked_add(8) catch { std.Overflow { .. } => fail .HeaderTooLarge }
+    if data_offset > bytes.len() {
+        fail .OutOfBoundsData
+    }
+    let data_len = bytes.len() - data_offset
+    let header_slice = bytes[8..data_offset]
+    let header_text = std.text.from_utf8_slice(header_slice) catch {
+        std.Malformed { .. } => fail .InvalidUtf8Header
+    }
+    let root = std.json.decode<std.json.Value>(header_text) catch {
+        std.json.Bad { .. } => fail .InvalidJsonHeader
+    }
+
+    let tensors: Vec<TensorEntry> = []
+    let seen: Set<str> = Set.new()
+    let has_metadata = false
+
+    match root {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if seen.contains(k) {
+                    fail .DuplicateTensorKey
+                }
+                let _ = seen.insert(k.clone())
+                if k == "__metadata__" {
+                    has_metadata = true
+                } else {
+                    let entry = parse_tensor_entry(move k.clone(), values.get(i), data_len)?
+                    tensors.push(move entry)
+                }
+            }
+        }
+        _ => fail .InvalidJsonHeader
+    }
+
+    validate_non_overlapping(tensors, data_len)?
+    SafetensorsHeader { data_offset, data_len, tensors, has_metadata }
+}
+
+priv fn parse_tensor_entry(move name: str, val: std.json.Value, data_len: u64) -> TensorEntry fails { WeightError } {
+    let dtype_str_opt: Option<str> = .None
+    let shape: Vec<u64> = []
+    let has_shape = false
+    let data_start: u64 = 0
+    let data_end: u64 = 0
+    let has_offsets = false
+
+    match val {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let fk = keys.get(i)
+                let fv = values.get(i)
+                if fk == "dtype" {
+                    match fv {
+                        std.json.Value.Str(s) => { dtype_str_opt = .Some(s.clone()) }
+                        _ => fail .InvalidTensorMeta
+                    }
+                } else if fk == "shape" {
+                    match fv {
+                        std.json.Value.List(items) => {
+                            for j in 0..items.len() {
+                                match items.get(j) {
+                                    std.json.Value.Number(n) => {
+                                        let dim = std.num.parse_u64(n.text) catch {
+                                            _ => fail .InvalidTensorMeta
+                                        }
+                                        shape.push(dim)
+                                    }
+                                    _ => fail .InvalidTensorMeta
+                                }
+                            }
+                            has_shape = true
+                        }
+                        _ => fail .InvalidTensorMeta
+                    }
+                } else if fk == "data_offsets" {
+                    match fv {
+                        std.json.Value.List(items) => {
+                            if items.len() != 2 { fail .InvalidOffsets }
+                            let s0 = match items.get(0) {
+                                std.json.Value.Number(n) => std.num.parse_u64(n.text) catch {
+                                    _ => fail .InvalidOffsets
+                                }
+                                _ => fail .InvalidOffsets
+                            }
+                            let s1 = match items.get(1) {
+                                std.json.Value.Number(n) => std.num.parse_u64(n.text) catch {
+                                    _ => fail .InvalidOffsets
+                                }
+                                _ => fail .InvalidOffsets
+                            }
+                            data_start = s0
+                            data_end = s1
+                            has_offsets = true
+                        }
+                        _ => fail .InvalidOffsets
+                    }
+                }
+            }
+        }
+        _ => fail .InvalidTensorMeta
+    }
+
+    let .Some(dtype_str) = dtype_str_opt else { fail .InvalidTensorMeta }
+    if !has_shape || !has_offsets { fail .InvalidTensorMeta }
+
+    let dtype = bloody.core.parse_safetensors_dtype(dtype_str) catch {
+        bloody.core.Error.InvalidDType => fail .InvalidDType
+        _ => fail .InvalidTensorMeta
+    }
+
+    if data_end < data_start || data_end > data_len {
+        fail .InvalidOffsets
+    }
+    let span = data_end - data_start
+    let expected = bloody.core.checked_dense_bytes(shape, dtype) catch {
+        bloody.core.Error.ShapeOverflow => fail .ShapeOverflow
+        _ => fail .InvalidDType
+    }
+    if span != expected {
+        fail .InvalidOffsets
+    }
+
+    TensorEntry { name, dtype, shape, data_start, data_end }
+}
+
+priv fn validate_non_overlapping(tensors: Vec<TensorEntry>, data_len: u64) fails { WeightError } {
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(tensors.len())
+    for i in 0..tensors.len() {
+        let t = tensors[i]
+        spans.push((t.data_start, t.data_end))
+    }
+    spans.sort_by { a, b => a.0.cmp(b.0) }
+    let prev_end: u64 = 0
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.0 < prev_end {
+            fail .OverlappingOffsets
+        }
+        if s.1 > data_len {
+            fail .OutOfBoundsData
+        }
+        prev_end = s.1
+    }
+}
+
+/// Open a `.safetensors` file zero-copy via read-only memory mapping (`std.ReadMap`).
+pub fn SafetensorsFile.open(path: str) -> SafetensorsFile
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, WeightError }
+{
+    let os_path = std.path.OsPath.from_str(path)
+    let map = std.sys.Fs.mmap_ro_os(os_path)?
+    let header = parse_safetensors_bytes(map.view_of()) catch {
+        e => {
+            let _ = close_read_map_ok(move map)
+            fail e
+        }
+    }
+    SafetensorsFile { map, header }
+}
+
+/// Number of validated tensors in the checkpoint.
+pub fn SafetensorsFile.tensor_count(f: SafetensorsFile) -> u64 {
+    f.header.tensors.len()
+}
+
+/// Borrow the validated tensor byte slice directly from the memory map (zero copy).
+pub fn SafetensorsFile.tensor_bytes(f: SafetensorsFile, index: u64) -> [u8] from { f } fails { WeightError } {
+    if index >= f.header.tensors.len() { fail .OutOfBoundsData }
+    let entry = f.header.tensors[index]
+    let abs_start = f.header.data_offset + entry.data_start
+    let abs_end = f.header.data_offset + entry.data_end
+    f.map.view_of()[abs_start..abs_end]
+}
+
+/// Explicitly close and release the underlying OS memory mapping.
+pub fn SafetensorsFile.close(move f: SafetensorsFile) fails { std.os.Errno } {
+    let SafetensorsFile { map, .. } = f
+    std.ReadMap.close(move map)?
+}
+
+priv fn close_read_map_ok(move map: std.ReadMap) -> bool {
+    std.ReadMap.close(move map) catch { std.os.Errno { .. } => return false }
+    true
+}
+
+/// Best-effort close suitable for `defer` cleanup paths.
+pub fn SafetensorsFile.close_quiet(move f: SafetensorsFile) {
+    let SafetensorsFile { map, .. } = f
+    let _ = close_read_map_ok(move map)
+}

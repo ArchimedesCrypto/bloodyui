@@ -1,0 +1,32 @@
+namespace bloody.gpu_hal
+
+test "simulated GpuCompute allocates, submits, waits, and releases linear leases" {
+    provide { GpuCompute.Sim } {
+        let caps = GpuCompute.capabilities()
+        assert caps.backend == .Sim
+        assert caps.total_vram_bytes > 0
+
+        let lease = GpuCompute.allocate(AllocDesc { bytes: 4096, pool: .PersistentWeights })?
+        defer GpuCompute.release(move lease)
+        assert lease.bytes() == 4096
+        assert lease.pool() == .PersistentWeights
+
+        let ticket = GpuCompute.submit_noop(0)?
+        assert GpuCompute.poll(ticket)?
+        GpuCompute.wait(ticket)?
+    }
+}
+
+test "zero-byte allocation is rejected" {
+    provide { GpuCompute.Sim } {
+        let res = try GpuCompute.allocate(AllocDesc { bytes: 0 })
+        let rejected = match move res {
+            .Ok(b) => {
+                GpuCompute.release(move b)
+                false
+            }
+            .Err(_) => true
+        }
+        assert rejected
+    }
+}

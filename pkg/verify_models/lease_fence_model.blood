@@ -1,0 +1,171 @@
+namespace bloody.verify_models
+
+/// Abstract state of a GPU buffer lease + asynchronous submission fence lifecycle.
+/// Models Issue #10: no GPU buffer may be physically reclaimed while referenced by
+/// an in-flight submission whose fence has not completed, including under cancellation.
+@derive(Copy, Eq, Hash, Show)
+pub struct LeaseFenceState {
+    /// Generation counter for active allocation (0 = free).
+    pub alloc_gen: u32
+    /// Whether the caller has logically released the lease (handed to device reaper).
+    pub logically_released: bool
+    /// Highest fence value submitted referencing this lease (0 = none).
+    pub required_fence: u64
+    /// Highest fence value physically completed by the GPU.
+    pub completed_fence: u64
+    /// Whether cooperative cancellation has been requested.
+    pub cancelled: bool
+    /// Count of premature physical reclamations while fence was incomplete (must stay 0).
+    pub premature_reclaims: u32
+}
+
+/// Actions in the GPU buffer lease & fence retirement state machine.
+@derive(Copy, Eq, Hash, Show)
+pub enum LeaseAction {
+    Allocate
+    SubmitWork
+    RequestCancel
+    LogicalRelease
+    CompleteFence
+    Reap
+}
+
+@derive(Copy)
+pub struct LeaseFenceModel {
+    pub allow_buggy_reap: bool = false
+}
+
+impl verify.Named<LeaseAction> for LeaseFenceModel {
+    fn action_name(_m: LeaseFenceModel, a: LeaseAction) -> str {
+        match a {
+            .Allocate => "allocate"
+            .SubmitWork => "submit_work"
+            .RequestCancel => "request_cancel"
+            .LogicalRelease => "logical_release"
+            .CompleteFence => "complete_fence"
+            .Reap => "reap"
+        }
+    }
+}
+
+impl verify.Model<LeaseFenceState, LeaseAction> for LeaseFenceModel {
+    fn init(_m: LeaseFenceModel, mut out: Vec<LeaseFenceState>) {
+        out.push(LeaseFenceState {
+            alloc_gen: 0
+            logically_released: false
+            required_fence: 0
+            completed_fence: 0
+            cancelled: false
+            premature_reclaims: 0
+        })
+    }
+
+    fn actions(_m: LeaseFenceModel, s: LeaseFenceState, mut out: Vec<LeaseAction>) {
+        if s.alloc_gen == 0 {
+            out.push(.Allocate)
+        } else {
+            if !s.logically_released && !s.cancelled && s.required_fence < 3 {
+                out.push(.SubmitWork)
+            }
+            if !s.cancelled {
+                out.push(.RequestCancel)
+            }
+            if !s.logically_released {
+                out.push(.LogicalRelease)
+            }
+            if s.completed_fence < s.required_fence {
+                out.push(.CompleteFence)
+            }
+            if s.logically_released {
+                out.push(.Reap)
+            }
+        }
+    }
+
+    fn step(m: LeaseFenceModel, s: LeaseFenceState, a: LeaseAction) -> Option<LeaseFenceState> {
+        match a {
+            .Allocate => {
+                if s.alloc_gen != 0 { return .None }
+                .Some(LeaseFenceState {
+                    alloc_gen: 1
+                    logically_released: false
+                    required_fence: 0
+                    completed_fence: 0
+                    cancelled: false
+                    premature_reclaims: s.premature_reclaims
+                })
+            }
+            .SubmitWork => {
+                if s.alloc_gen == 0 || s.logically_released || s.cancelled || s.required_fence >= 3 {
+                    return .None
+                }
+                .Some(LeaseFenceState { required_fence: s.required_fence + 1, ..s })
+            }
+            .RequestCancel => {
+                if s.alloc_gen == 0 || s.cancelled { return .None }
+                .Some(LeaseFenceState { cancelled: true, ..s })
+            }
+            .LogicalRelease => {
+                if s.alloc_gen == 0 || s.logically_released { return .None }
+                .Some(LeaseFenceState { logically_released: true, ..s })
+            }
+            .CompleteFence => {
+                if s.alloc_gen == 0 || s.completed_fence >= s.required_fence { return .None }
+                .Some(LeaseFenceState { completed_fence: s.completed_fence + 1, ..s })
+            }
+            .Reap => {
+                if s.alloc_gen == 0 || !s.logically_released { return .None }
+                if s.completed_fence < s.required_fence {
+                    if m.allow_buggy_reap {
+                        return .Some(LeaseFenceState {
+                            alloc_gen: 0
+                            logically_released: false
+                            required_fence: 0
+                            completed_fence: 0
+                            cancelled: false
+                            premature_reclaims: s.premature_reclaims + 1
+                        })
+                    }
+                    // Safe device reaper holds buffer until every dependent GPU fence completes.
+                    .Some(s)
+                } else {
+                    .Some(LeaseFenceState {
+                        alloc_gen: 0
+                        logically_released: false
+                        required_fence: 0
+                        completed_fence: 0
+                        cancelled: false
+                        premature_reclaims: s.premature_reclaims
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(_m: LeaseFenceModel, s: LeaseFenceState, mut broken: Vec<verify.FailureId>) {
+        if s.premature_reclaims > 0 {
+            broken.push(verify.FailureId.invariant("reap", .Custom("premature_reclaim")))
+        }
+        if s.completed_fence > s.required_fence {
+            broken.push(verify.FailureId.invariant("fence", .Custom("completed_exceeds_required")))
+        }
+        if s.alloc_gen == 0 && s.required_fence != s.completed_fence {
+            broken.push(verify.FailureId.invariant("reap", .Custom("freed_with_pending_fence")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves GPU lease and fence retirement invariants" {
+    let sp = verify.spec<LeaseFenceModel, LeaseFenceState, LeaseAction>(LeaseFenceModel {})
+    let space = sp.explore(.{ name: "gpu_lease_fence", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 20
+}
+
+test "pkg/verify catches premature GPU buffer reclamation mutation" {
+    let buggy = verify.spec<LeaseFenceModel, LeaseFenceState, LeaseAction>(
+        LeaseFenceModel { allow_buggy_reap: true }
+    )
+    let explored = buggy.try_explore(.{ name: "gpu_lease_fence_buggy", deadlock: true })
+    assert explored.verdict is verify.Proof.Violated { .. }
+}

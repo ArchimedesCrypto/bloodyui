@@ -1,0 +1,248 @@
+namespace bloody.gpu_cuda
+
+/// Foreign CUDA Driver API bridge service (zero `std.Unsafe` in Blood code).
+pub shareable extern service CudaSys {
+    fn init() -> i32 = "bloody_cuda_init";
+    fn device_count(mut out_count: i32) -> i32 = "bloody_cuda_device_count";
+    fn device_total_vram(dev_idx: i32, mut out_bytes: u64) -> i32 = "bloody_cuda_device_total_vram";
+    fn device_cc(dev_idx: i32, mut out_major: i32, mut out_minor: i32) -> i32 = "bloody_cuda_device_cc";
+    fn ctx_create(dev_idx: i32, mut out_ctx: u64) -> i32 = "bloody_cuda_ctx_create";
+    fn ctx_destroy(ctx: u64) -> i32 = "bloody_cuda_ctx_destroy";
+    fn mem_alloc(bytes: u64, mut out_dptr: u64) -> i32 = "bloody_cuda_mem_alloc";
+    fn mem_free(dptr: u64) -> i32 = "bloody_cuda_mem_free";
+    fn mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "bloody_cuda_mem_info";
+    fn htod(dst_dptr: u64, @ptr src: [u8], bytes: u64, stream: u64) -> i32 = "bloody_cuda_htod";
+    fn dtoh(@ptr mut dst: [u8], src_dptr: u64, bytes: u64, stream: u64) -> i32 = "bloody_cuda_dtoh";
+    fn module_load_ptx(@ptr ptx: [u8], ptx_len: u64, mut out_mod: u64) -> i32 = "bloody_cuda_module_load_ptx";
+    fn module_unload(mod_handle: u64) -> i32 = "bloody_cuda_module_unload";
+    fn launch_vec_add(mod_handle: u64, stream: u64, a_dptr: u64, b_dptr: u64, out_dptr: u64, n: u32) -> i32 = "bloody_cuda_launch_vec_add";
+    fn launch_matmul(mod_handle: u64, stream: u64, a_dptr: u64, b_dptr: u64, c_dptr: u64, m: u32, n: u32, k: u32) -> i32 = "bloody_cuda_launch_matmul";
+    fn stream_create(mut out_stream: u64) -> i32 = "bloody_cuda_stream_create";
+    fn stream_destroy(stream: u64) -> i32 = "bloody_cuda_stream_destroy";
+    fn stream_sync(stream: u64) -> i32 = "bloody_cuda_stream_sync";
+    fn event_create(mut out_event: u64) -> i32 = "bloody_cuda_event_create";
+    fn event_destroy(event: u64) -> i32 = "bloody_cuda_event_destroy";
+    fn event_record(event: u64, stream: u64) -> i32 = "bloody_cuda_event_record";
+    fn event_query(event: u64, mut out_ready: i32) -> i32 = "bloody_cuda_event_query";
+    fn event_sync(event: u64) -> i32 = "bloody_cuda_event_sync";
+}
+
+/// Linear CUDA context handle — statically guaranteed to be destroyed on every exit path.
+pub linear struct CudaContext {
+    priv handle: u64
+    priv device_index: u32
+    priv caps: bloody.gpu_hal.DeviceCaps
+}
+
+/// Linear CUDA device allocation — statically guaranteed to be freed via `CudaBuffer.free(move b)`.
+pub linear struct CudaBuffer {
+    priv dptr: u64
+    priv bytes: u64
+}
+
+/// Linear CUDA PTX module handle.
+pub linear struct CudaModule {
+    priv handle: u64
+}
+
+/// Linear CUDA non-blocking stream handle.
+pub linear struct CudaStream {
+    priv handle: u64
+}
+
+/// Linear CUDA completion fence event.
+pub linear struct CudaEvent {
+    priv handle: u64
+}
+
+priv fn check_cu(code: i32) fails { bloody.gpu_hal.ComputeError } {
+    if code == 0 { return }
+    if code == 2 { fail bloody.gpu_hal.ComputeError.OutOfMemory }
+    if code == 100 || code == 101 { fail bloody.gpu_hal.ComputeError.Unsupported }
+    fail bloody.gpu_hal.ComputeError.KernelFailure
+}
+
+/// Query number of CUDA-capable GPUs visible to the driver.
+pub fn device_count() -> u32 needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    check_cu(CudaSys.init())?
+    let count: i32 = 0
+    check_cu(CudaSys.device_count(mut count))?
+    if count < 0 { return 0 }
+    count.to_u32()
+}
+
+/// Create a CUDA context on `device_index` and probe device capabilities.
+pub fn CudaContext.open(device_index: u32) -> CudaContext
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    check_cu(CudaSys.init())?
+    let total_vram: u64 = 0
+    let maj: i32 = 0
+    let min: i32 = 0
+    check_cu(CudaSys.device_total_vram(device_index.to_i32(), mut total_vram))?
+    check_cu(CudaSys.device_cc(device_index.to_i32(), mut maj, mut min))?
+
+    let handle: u64 = 0
+    check_cu(CudaSys.ctx_create(device_index.to_i32(), mut handle))?
+
+    let caps = bloody.gpu_hal.DeviceCaps {
+        backend: .Cuda
+        device_index
+        total_vram_bytes: total_vram
+        max_shared_mem_bytes: 49152
+        warp_or_subgroup_size: 32
+        supports_fp16: maj >= 6
+        supports_bf16: maj >= 8
+        supports_fp8: maj >= 9 || (maj == 8 && min >= 9)
+        supports_tensor_cores: maj >= 7
+    }
+    CudaContext { handle, device_index, caps }
+}
+
+pub fn CudaContext.caps(c: CudaContext) -> bloody.gpu_hal.DeviceCaps { c.caps }
+
+pub fn CudaContext.mem_info(_c: CudaContext) -> (u64, u64)
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    let free_b: u64 = 0
+    let total_b: u64 = 0
+    check_cu(CudaSys.mem_info(mut free_b, mut total_b))?
+    (free_b, total_b)
+}
+
+pub fn CudaContext.close(move c: CudaContext) needs { CudaSys } {
+    let CudaContext { handle, .. } = c
+    let _ = CudaSys.ctx_destroy(handle)
+}
+
+pub fn CudaBuffer.alloc(bytes: u64) -> CudaBuffer
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    if bytes == 0 { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    let dptr: u64 = 0
+    check_cu(CudaSys.mem_alloc(bytes, mut dptr))?
+    CudaBuffer { dptr, bytes }
+}
+
+pub fn CudaBuffer.bytes(b: CudaBuffer) -> u64 { b.bytes }
+pub fn CudaBuffer.dptr(b: CudaBuffer) -> u64 { b.dptr }
+
+pub fn CudaBuffer.upload(b: CudaBuffer, src: [u8], stream: CudaStream)
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    if src.len() > b.bytes { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    check_cu(CudaSys.htod(b.dptr, src, src.len(), stream.handle))?
+}
+
+pub fn CudaBuffer.download(b: CudaBuffer, mut dst: [u8], stream: CudaStream)
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    if dst.len() > b.bytes { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    check_cu(CudaSys.dtoh(mut dst, b.dptr, dst.len(), stream.handle))?
+}
+
+pub fn CudaBuffer.free(move b: CudaBuffer) needs { CudaSys } {
+    let CudaBuffer { dptr, .. } = b
+    let _ = CudaSys.mem_free(dptr)
+}
+
+pub fn CudaStream.open() -> CudaStream
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    let handle: u64 = 0
+    check_cu(CudaSys.stream_create(mut handle))?
+    CudaStream { handle }
+}
+
+pub fn CudaStream.sync(s: CudaStream)
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    check_cu(CudaSys.stream_sync(s.handle))?
+}
+
+pub fn CudaStream.close(move s: CudaStream) needs { CudaSys } {
+    let CudaStream { handle } = s
+    let _ = CudaSys.stream_destroy(handle)
+}
+
+pub fn CudaEvent.open() -> CudaEvent
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    let handle: u64 = 0
+    check_cu(CudaSys.event_create(mut handle))?
+    CudaEvent { handle }
+}
+
+pub fn CudaEvent.record(e: CudaEvent, s: CudaStream)
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    check_cu(CudaSys.event_record(e.handle, s.handle))?
+}
+
+pub fn CudaEvent.is_ready(e: CudaEvent) -> bool
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    let ready: i32 = 0
+    check_cu(CudaSys.event_query(e.handle, mut ready))?
+    ready != 0
+}
+
+pub fn CudaEvent.sync(e: CudaEvent)
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    check_cu(CudaSys.event_sync(e.handle))?
+}
+
+pub fn CudaEvent.close(move e: CudaEvent) needs { CudaSys } {
+    let CudaEvent { handle } = e
+    let _ = CudaSys.event_destroy(handle)
+}
+
+pub fn CudaModule.load_ptx(ptx: [u8]) -> CudaModule
+    needs { CudaSys }
+    fails { bloody.gpu_hal.ComputeError }
+{
+    let handle: u64 = 0
+    check_cu(CudaSys.module_load_ptx(ptx, ptx.len(), mut handle))?
+    CudaModule { handle }
+}
+
+pub fn CudaModule.launch_vec_add(
+    m: CudaModule,
+    s: CudaStream,
+    a: CudaBuffer,
+    b: CudaBuffer,
+    out: CudaBuffer,
+    n: u32,
+) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    check_cu(CudaSys.launch_vec_add(m.handle, s.handle, a.dptr, b.dptr, out.dptr, n))?
+}
+
+pub fn CudaModule.launch_matmul(
+    m: CudaModule,
+    s: CudaStream,
+    a: CudaBuffer,
+    b: CudaBuffer,
+    c: CudaBuffer,
+    rows: u32,
+    cols: u32,
+    inner: u32,
+) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    check_cu(CudaSys.launch_matmul(m.handle, s.handle, a.dptr, b.dptr, c.dptr, rows, cols, inner))?
+}
+
+pub fn CudaModule.unload(move m: CudaModule) needs { CudaSys } {
+    let CudaModule { handle } = m
+    let _ = CudaSys.module_unload(handle)
+}

@@ -1,0 +1,35 @@
+namespace bloody.core
+
+test "dense dtype byte sizes and safetensors tags" {
+    assert DType.F32.dense_byte_size() == .Some(4)
+    assert DType.F16.dense_byte_size() == .Some(2)
+    assert DType.BF16.dense_byte_size() == .Some(2)
+    assert DType.F8E4M3FN.dense_byte_size() == .Some(1)
+    assert DType.Q4_K.dense_byte_size() == .None
+    assert parse_safetensors_dtype("BF16")? == .BF16
+    assert parse_safetensors_dtype("F8_E4M3")? == .F8E4M3FN
+    let bad = try parse_safetensors_dtype("UNKNOWN")
+    assert bad.is_err()
+}
+
+test "checked numel and overflow rejection" {
+    let scalar: Vec<u64> = []
+    assert checked_numel(scalar)? == 1
+
+    let img: Vec<u64> = [1, 4, 64, 64]
+    assert checked_numel(img)? == 16384
+    assert checked_dense_bytes(img, .F16)? == 32768
+
+    let huge: Vec<u64> = [4_294_967_296, 4_294_967_296, 2]
+    let ov = try checked_numel(huge)
+    assert ov.is_err()
+}
+
+test "contiguous row-major strides" {
+    let s: Vec<u64> = [2, 3, 4]
+    let st = contiguous_strides(s)?
+    assert st.len() == 3
+    assert st[0] == 12
+    assert st[1] == 4
+    assert st[2] == 1
+}

@@ -1,0 +1,148 @@
+namespace bloody.gpu_cuda
+
+priv fn f32_to_le_bytes(xs: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 4)
+    for i in 0..xs.len() {
+        out.push_u32_le(xs[i].to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn le_bytes_to_f32(bs: [u8]) -> Vec<f32> {
+    let n = bs.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let off = i * 4
+        let bits = bs[off].to_u32()
+            | (bs[off + 1].to_u32() << 8)
+            | (bs[off + 2].to_u32() << 16)
+            | (bs[off + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Pure-Blood CPU reference matrix multiply (C = A[m,k] * B[k,n]) for numerical parity verification.
+priv fn cpu_matmul_f32(a: [f32], b: [f32], m: u64, n: u64, k: u64) -> Vec<f32> {
+    let c: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for r in 0..m {
+        for col in 0..n {
+            let acc: f32 = 0.0
+            for i in 0..k {
+                acc = acc + a[r * k + i] * b[i * n + col]
+            }
+            c[r * n + col] = acc
+        }
+    }
+    c
+}
+
+test "CUDA Driver API executes vector_add and tiled GEMM matching CPU reference with zero leaks" {
+    provide { std.sys.Host, CudaSys } {
+        let count = device_count()?
+        assert count >= 1
+
+        let ctx = CudaContext.open(0)?
+        defer CudaContext.close(move ctx)
+
+        let caps = ctx.caps()
+        assert caps.backend == .Cuda
+        assert caps.total_vram_bytes > 0
+
+        let ptx = std.sys.Fs.read("target/phase0_kernels.ptx")?
+        let module = CudaModule.load_ptx(ptx)?
+        defer CudaModule.unload(move module)
+
+        let stream = CudaStream.open()?
+        defer CudaStream.close(move stream)
+
+        let fence = CudaEvent.open()?
+        defer CudaEvent.close(move fence)
+
+        // 1. Vector add verification (N = 4096)
+        let n: u64 = 4096
+        let a_vec: Vec<f32> = Vec.with_capacity(n)
+        let b_vec: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            a_vec.push((i.to_f64() * 0.25).to_f32())
+            b_vec.push(((n - i).to_f64() * 0.5).to_f32())
+        }
+        let a_bytes = f32_to_le_bytes(a_vec)
+        let b_bytes = f32_to_le_bytes(b_vec)
+
+        let d_a = CudaBuffer.alloc(n * 4)?
+        defer CudaBuffer.free(move d_a)
+        let d_b = CudaBuffer.alloc(n * 4)?
+        defer CudaBuffer.free(move d_b)
+        let d_out = CudaBuffer.alloc(n * 4)?
+        defer CudaBuffer.free(move d_out)
+
+        d_a.upload(a_bytes, stream)?
+        d_b.upload(b_bytes, stream)?
+        module.launch_vec_add(stream, d_a, d_b, d_out, n.to_u32())?
+        fence.record(stream)?
+        fence.sync()?
+        assert fence.is_ready()?
+
+        let out_bytes: Vec<u8> = Vec.filled(n * 4, 0u8)
+        d_out.download(mut out_bytes, stream)?
+        stream.sync()?
+
+        let gpu_sum = le_bytes_to_f32(out_bytes)
+        for i in 0..n {
+            let expected = a_vec[i] + b_vec[i]
+            assert abs_f32(gpu_sum[i] - expected) <= 1e-5
+        }
+
+        // 2. Tiled GEMM verification (M=48, N=40, K=64 — non-multiple-of-16 edge tiles included)
+        let m: u64 = 48
+        let cols: u64 = 40
+        let k: u64 = 64
+        let ma: Vec<f32> = Vec.with_capacity(m * k)
+        let mb: Vec<f32> = Vec.with_capacity(k * cols)
+        for i in 0..(m * k) {
+            ma.push((((i % 17).to_i64() - 8).to_f64() * 0.125).to_f32())
+        }
+        for i in 0..(k * cols) {
+            mb.push((((i % 13).to_i64() - 6).to_f64() * 0.125).to_f32())
+        }
+        let cpu_c = cpu_matmul_f32(ma, mb, m, cols, k)
+
+        let d_ma = CudaBuffer.alloc(m * k * 4)?
+        defer CudaBuffer.free(move d_ma)
+        let d_mb = CudaBuffer.alloc(k * cols * 4)?
+        defer CudaBuffer.free(move d_mb)
+        let d_mc = CudaBuffer.alloc(m * cols * 4)?
+        defer CudaBuffer.free(move d_mc)
+
+        let ma_bytes = f32_to_le_bytes(ma)
+        let mb_bytes = f32_to_le_bytes(mb)
+        d_ma.upload(ma_bytes, stream)?
+        d_mb.upload(mb_bytes, stream)?
+        module.launch_matmul(stream, d_ma, d_mb, d_mc, m.to_u32(), cols.to_u32(), k.to_u32())?
+        let mc_bytes: Vec<u8> = Vec.filled(m * cols * 4, 0u8)
+        d_mc.download(mut mc_bytes, stream)?
+        stream.sync()?
+
+        let gpu_c = le_bytes_to_f32(mc_bytes)
+        for i in 0..(m * cols) {
+            assert abs_f32(gpu_c[i] - cpu_c[i]) <= 1e-4
+        }
+
+        // 3. 1,000 repeated alloc -> record fence -> wait -> free cycles with zero VRAM leak
+        let (free_before, _) = ctx.mem_info()?
+        for _ in 0..1000 {
+            let tmp = CudaBuffer.alloc(65536)?
+            defer CudaBuffer.free(move tmp)
+            fence.record(stream)?
+            fence.sync()?
+        }
+        let (free_after, _) = ctx.mem_info()?
+        // Free VRAM must not monotonically leak across 1,000 x 64 KiB cycles (64 MiB total churn).
+        assert free_after + 4_194_304 >= free_before
+    }
+}

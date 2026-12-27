@@ -1,0 +1,21 @@
+# Build outputs
+/target/
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.obj
+*.pdb
+*.ptx
+*.cubin
+*.spv
+*.metallib
+*.wasm
+
+# Local caches & temporary files
+.blood/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

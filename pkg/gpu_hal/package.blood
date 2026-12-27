@@ -1,0 +1,8 @@
+Package {
+    name: "bloody_gpu_hal"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

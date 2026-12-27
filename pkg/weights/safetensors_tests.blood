@@ -1,0 +1,61 @@
+namespace bloody.weights
+
+priv fn build_safetensors(header_json: str, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(header_json.len())
+    out.push_str(header_json)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "parse valid multi-tensor safetensors buffer" {
+    let json = r#"{"__metadata__":{"format":"pt"},"w0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"w1":{"dtype":"F16","shape":[2,2],"data_offsets":[8,16]}}"#
+    let payload: Vec<u8> = Vec.filled(16, 0u8)
+    let buf = build_safetensors(json, payload)
+    let hdr = parse_safetensors_bytes(buf)?
+    assert hdr.has_metadata
+    assert hdr.data_len == 16
+    assert hdr.tensors.len() == 2
+}
+
+test "reject legacy pickle and zip checkpoints" {
+    let pickle_bytes: [u8; 8] = [0x80, 0x04, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let r1 = try parse_safetensors_bytes(pickle_bytes)
+    assert r1.is_err()
+
+    let zip_bytes: [u8; 8] = ['P', 'K', 3, 4, 0, 0, 0, 0]
+    let r2 = try parse_safetensors_bytes(zip_bytes)
+    assert r2.is_err()
+}
+
+test "reject overlapping offsets and mismatched byte span" {
+    let overlap = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#
+    let payload: Vec<u8> = Vec.filled(12, 0u8)
+    let r_overlap = try parse_safetensors_bytes(build_safetensors(overlap, payload))
+    assert r_overlap.is_err()
+
+    let bad_span = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#
+    let r_span = try parse_safetensors_bytes(build_safetensors(bad_span, payload))
+    assert r_span.is_err()
+}
+
+test "zero-copy mmap opens and reads real safetensors file on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloody_st")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let path = std.path.join(dir.path(), "model.safetensors")
+        let json = r#"{"weight":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#
+        let payload: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF]
+        let bytes = build_safetensors(json, payload)
+        std.sys.Fs.write(path, bytes)?
+
+        let st = SafetensorsFile.open(path)?
+        defer SafetensorsFile.close_quiet(move st)
+        assert st.tensor_count() == 1
+        let view_bytes = st.tensor_bytes(0)?
+        assert view_bytes.len() == 4
+        assert view_bytes[0] == 0xDE
+        assert view_bytes[3] == 0xEF
+    }
+}

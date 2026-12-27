@@ -1,0 +1,45 @@
+Package {
+    name: "bloody_gpu_cuda"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bloody_gpu_hal", source: .Path { path: "../gpu_hal" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bloody_cuda_init",
+            "bloody_cuda_device_count",
+            "bloody_cuda_device_total_vram",
+            "bloody_cuda_device_cc",
+            "bloody_cuda_ctx_create",
+            "bloody_cuda_ctx_destroy",
+            "bloody_cuda_mem_alloc",
+            "bloody_cuda_mem_free",
+            "bloody_cuda_mem_info",
+            "bloody_cuda_htod",
+            "bloody_cuda_dtoh",
+            "bloody_cuda_module_load_ptx",
+            "bloody_cuda_module_unload",
+            "bloody_cuda_launch_vec_add",
+            "bloody_cuda_launch_matmul",
+            "bloody_cuda_stream_create",
+            "bloody_cuda_stream_destroy",
+            "bloody_cuda_stream_sync",
+            "bloody_cuda_event_create",
+            "bloody_cuda_event_destroy",
+            "bloody_cuda_event_record",
+            "bloody_cuda_event_query",
+            "bloody_cuda_event_sync"
+        ]
+        common: Link {
+            c_sources: ["cuda_bridge.c"]
+        }
+        windows: Link {
+            libs: ["cuda"]
+        }
+        linux: Link {
+            libs: ["cuda"]
+        }
+    }
+}

@@ -1,0 +1,133 @@
+namespace bloody.gpu_hal
+
+/// Compute HAL failure modes.
+@derive(Copy, Eq, Show)
+pub enum ComputeError {
+    Unsupported
+    InvalidShape
+    InvalidBinding
+    OutOfMemory
+    DeviceLost
+    Cancelled
+    KernelFailure
+    InvalidLease
+}
+
+/// Immutable hardware capability summary for kernel selection and memory planning.
+@derive(Copy, Eq, Show)
+pub struct DeviceCaps {
+    pub backend: bloody.core.BackendKind
+    pub device_index: u32
+    pub total_vram_bytes: u64
+    pub max_shared_mem_bytes: u32
+    pub warp_or_subgroup_size: u32
+    pub supports_fp16: bool
+    pub supports_bf16: bool
+    pub supports_fp8: bool
+    pub supports_tensor_cores: bool
+}
+
+/// Memory pool class matching bloodyUI's 4-pool VRAM allocator.
+@derive(Copy, Eq, Show)
+pub enum MemoryPoolKind {
+    PersistentWeights
+    Activations
+    ScratchWorkspace
+    PinnedTransfer
+}
+
+/// Buffer allocation request.
+@derive(Copy, Eq, Show)
+pub struct AllocDesc {
+    pub bytes: u64
+    pub alignment: u64 = 256
+    pub pool: MemoryPoolKind = .Activations
+}
+
+/// Linear, generation-checked opaque GPU buffer lease.
+/// Must be explicitly consumed via `GpuCompute.release(move lease)`.
+pub linear struct BufferLease {
+    priv id: u64
+    priv gen: u32
+    priv bytes: u64
+    priv pool: MemoryPoolKind
+}
+
+/// Read-only accessors for `BufferLease`.
+pub fn BufferLease.id(b: BufferLease) -> u64 { b.id }
+pub fn BufferLease.gen(b: BufferLease) -> u32 { b.gen }
+pub fn BufferLease.bytes(b: BufferLease) -> u64 { b.bytes }
+pub fn BufferLease.pool(b: BufferLease) -> MemoryPoolKind { b.pool }
+
+/// Package-scoped constructor used by trusted HAL providers.
+pub fn new_buffer_lease(id: u64, gen: u32, bytes: u64, pool: MemoryPoolKind) -> BufferLease {
+    BufferLease { id, gen, bytes, pool }
+}
+
+/// Explicit linear destructor used by trusted HAL providers after fence retirement.
+pub fn consume_buffer_lease(move b: BufferLease) -> (u64, u32, u64) {
+    let BufferLease { id, gen, bytes, .. } = b
+    (id, gen, bytes)
+}
+
+/// Asynchronous command-queue completion ticket.
+@derive(Copy, Eq, Show)
+pub struct Submission {
+    pub device_gen: u32
+    pub queue_id: u16
+    pub fence_value: u64
+}
+
+/// Core compute backend capability contract.
+pub service GpuCompute {
+    fn capabilities() -> DeviceCaps
+    fn allocate(desc: AllocDesc) -> BufferLease fails { ComputeError }
+    fn submit_noop(queue_id: u16) -> Submission fails { ComputeError }
+    fn poll(ticket: Submission) -> bool fails { ComputeError }
+    fn wait(ticket: Submission) fails { ComputeError }
+    fn release(move buf: BufferLease)
+}
+
+/// Deterministic in-memory simulated GPU layer for unit and contract tests.
+pub layer GpuCompute.Sim: GpuCompute {
+    let next_id: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+    let next_fence: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+
+    fn capabilities() -> DeviceCaps {
+        DeviceCaps {
+            backend: .Sim
+            device_index: 0
+            total_vram_bytes: 24 * 1024 * 1024 * 1024
+            max_shared_mem_bytes: 49152
+            warp_or_subgroup_size: 32
+            supports_fp16: true
+            supports_bf16: true
+            supports_fp8: false
+            supports_tensor_cores: false
+        }
+    }
+
+    fn allocate(desc: AllocDesc) -> BufferLease fails { ComputeError } {
+        if desc.bytes == 0 { fail .InvalidShape }
+        let id = next_id.fetch_add(1, std.sync.Ordering.Relaxed)
+        new_buffer_lease(id, 1, desc.bytes, desc.pool)
+    }
+
+    fn submit_noop(queue_id: u16) -> Submission fails { ComputeError } {
+        let fence = next_fence.fetch_add(1, std.sync.Ordering.Relaxed)
+        Submission { device_gen: 1, queue_id, fence_value: fence }
+    }
+
+    fn poll(ticket: Submission) -> bool fails { ComputeError } {
+        if ticket.device_gen == 0 { fail .DeviceLost }
+        true
+    }
+
+    fn wait(ticket: Submission) fails { ComputeError } {
+        if ticket.device_gen == 0 { fail .DeviceLost }
+    }
+
+    fn release(move buf: BufferLease) {
+        let _ = consume_buffer_lease(move buf)
+    }
+}

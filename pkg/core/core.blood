@@ -1,0 +1,116 @@
+namespace bloody.core
+
+/// Strictly positive tensor dimension (at least 1).
+pub type PositiveDim = u64 where self >= 1
+
+/// Strictly positive tensor rank (at least 1).
+pub type PositiveRank = u32 where self >= 1
+
+/// Strictly positive byte count.
+pub type NonZeroBytes = u64 where self >= 1
+
+/// Logical scalar and quantized tensor storage formats.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    F32
+    F16
+    BF16
+    F64
+    I8
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    Bool
+    F8E4M3FN
+    F8E5M2
+    Q8_0
+    Q4_K
+}
+
+/// Target compute backend category.
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Sim
+    Cpu
+    Cuda
+    Vulkan
+    Metal
+}
+
+/// Core validation and arithmetic failure modes.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ShapeOverflow
+    InvalidDType
+    RankMismatch
+    ZeroDimension
+}
+
+/// Element byte width for dense (non-block-quantized) dtypes.
+/// Returns `.None` for block-quantized formats (`Q8_0`, `Q4_K`).
+pub fn DType.dense_byte_size(d: DType) -> Option<u64> {
+    match d {
+        .F64 | .I64 | .U64 => .Some(8)
+        .F32 | .I32 | .U32 => .Some(4)
+        .F16 | .BF16 | .I16 | .U16 => .Some(2)
+        .I8 | .U8 | .Bool | .F8E4M3FN | .F8E5M2 => .Some(1)
+        .Q8_0 | .Q4_K => .None
+    }
+}
+
+/// Parse a standard Safetensors dtype identifier string.
+pub fn parse_safetensors_dtype(tag: str) -> DType fails { Error } {
+    match tag {
+        "F32" => .F32
+        "F16" => .F16
+        "BF16" => .BF16
+        "F64" => .F64
+        "I8" => .I8
+        "I16" => .I16
+        "I32" => .I32
+        "I64" => .I64
+        "U8" => .U8
+        "U16" => .U16
+        "U32" => .U32
+        "U64" => .U64
+        "BOOL" => .Bool
+        "F8_E4M3" => .F8E4M3FN
+        "F8_E5M2" => .F8E5M2
+        _ => fail .InvalidDType
+    }
+}
+
+/// Compute checked element count for a tensor shape (scalar empty shape = 1 element).
+pub fn checked_numel(shape: [u64]) -> u64 fails { Error } {
+    let acc: u64 = 1
+    for i in 0..shape.len() {
+        let dim = shape[i]
+        acc = acc.checked_mul(dim) catch { std.Overflow { .. } => fail .ShapeOverflow }
+    }
+    acc
+}
+
+/// Compute checked total byte size for a dense tensor shape and dtype.
+pub fn checked_dense_bytes(shape: [u64], dtype: DType) -> u64 fails { Error } {
+    let .Some(elem_bytes) = dtype.dense_byte_size() else { fail .InvalidDType }
+    let numel = checked_numel(shape)?
+    numel.checked_mul(elem_bytes) catch { std.Overflow { .. } => fail .ShapeOverflow }
+}
+
+/// Compute row-major contiguous element strides for a shape.
+pub fn contiguous_strides(shape: [u64]) -> Vec<u64> fails { Error } {
+    let n = shape.len()
+    let strides: Vec<u64> = Vec.filled(n, 1)
+    if n <= 1 { return strides }
+    let running: u64 = 1
+    loop (idx: u64 = n - 1) {
+        strides[idx] = running
+        if idx == 0 { break strides }
+        running = running.checked_mul(shape[idx]) catch { std.Overflow { .. } => fail .ShapeOverflow }
+        continue(idx - 1)
+    }
+}
