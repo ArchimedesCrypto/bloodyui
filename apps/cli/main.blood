@@ -3,16 +3,19 @@ namespace bloody.cli
 priv fn probe_active_caps() -> bloody.gpu_hal.DeviceCaps
     needs { bloody.gpu_cuda.CudaSys, bloody.gpu_hal.GpuCompute }
 {
-    let count = bloody.gpu_cuda.device_count() catch {
-        bloody.gpu_hal.ComputeError.Unsupported | .KernelFailure | .OutOfMemory | .DeviceLost | .InvalidShape | .InvalidBinding | .Cancelled | .InvalidLease => {
-            return bloody.gpu_hal.GpuCompute.capabilities()
-        }
-    }
+    let count = bloody.gpu_cuda.device_count() ?? 0
     if count == 0 {
         return bloody.gpu_hal.GpuCompute.capabilities()
     }
     let ctx = bloody.gpu_cuda.CudaContext.open(0) catch {
-        bloody.gpu_hal.ComputeError.Unsupported | .KernelFailure | .OutOfMemory | .DeviceLost | .InvalidShape | .InvalidBinding | .Cancelled | .InvalidLease => {
+        bloody.gpu_hal.ComputeError.Unsupported
+            | bloody.gpu_hal.ComputeError.KernelFailure
+            | bloody.gpu_hal.ComputeError.OutOfMemory
+            | bloody.gpu_hal.ComputeError.DeviceLost
+            | bloody.gpu_hal.ComputeError.InvalidShape
+            | bloody.gpu_hal.ComputeError.InvalidBinding
+            | bloody.gpu_hal.ComputeError.Cancelled
+            | bloody.gpu_hal.ComputeError.InvalidLease => {
             return bloody.gpu_hal.GpuCompute.capabilities()
         }
     }
