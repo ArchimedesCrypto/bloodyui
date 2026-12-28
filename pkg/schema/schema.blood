@@ -186,6 +186,12 @@ pub fn snapshot(move nodes: Vec<NodeSchema>) -> NodeRegistrySnapshot fails { Dup
     NodeRegistrySnapshot { nodes: move nodes }
 }
 
+pub fn NodeRegistrySnapshot.extended(r: NodeRegistrySnapshot, extra: Vec<NodeSchema>) -> NodeRegistrySnapshot fails { DuplicateNode } {
+    let nodes = r.nodes.clone()
+    for node in extra { nodes.push(node.clone()) }
+    snapshot(move nodes)?
+}
+
 pub fn NodeRegistrySnapshot.lookup(r: NodeRegistrySnapshot, id: str) -> Option<NodeSchema> {
     for n in r.nodes {
         if n.id == id { return .Some(n.clone()) }

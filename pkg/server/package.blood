@@ -4,7 +4,7 @@ Package {
     caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process, .Db, .Stdio, .Env]
     deps: [
         Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
-        Dep { name: "bloody_runtime", source: .Path { path: "../runtime" }, caps: [.Fs, .Clock, .Db, .Stdio] }
+        Dep { name: "bloody_runtime", source: .Path { path: "../runtime" }, caps: [.Fs, .Clock, .Db, .Stdio, .Process] }
         Dep { name: "bloody_protocol", source: .Path { path: "../protocol" }, caps: [] }
         Dep { name: "bloody_storage", source: .Path { path: "../storage" }, caps: [.Fs, .Clock, .Db, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process] }

@@ -14,6 +14,7 @@ pub struct EngineRuntime {
     pub started: Vec<u64> = []
     pub ended: Vec<u64> = []
     pub created: Vec<u64> = []
+    priv plugins: Vec<bloody.plugin_host.ByteNode> = []
     priv plans: Map<u64, bloody.executor.Scheduler> = []
 }
 
@@ -36,7 +37,9 @@ fn registry(mut r: EngineRuntime) -> bloody.schema.NodeRegistrySnapshot needs { 
     for entry in input.list(.None, true) ?? [] {
         if !entry.directory { files.images.push(entry.path.clone()) }
     }
-    bloody.schema.core_catalog(files) ?? fail bloody.graph.Error { code: "catalog" }
+    let core = bloody.schema.core_catalog(files) ?? fail bloody.graph.Error { code: "catalog" }
+    if r.plugins.is_empty() { return core }
+    with_plugins(core, r.plugins)?
 }
 
 pub fn EngineRuntime.info(mut r: EngineRuntime) -> std.json.Value needs { std.sys.Fs } {

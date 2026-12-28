@@ -29,6 +29,7 @@ pub fn parse(args: Vec<str>) -> Config fails { Failure } {
                         if n > 65535 { fail .Usage }
                         config.port = n.to_u16()
                     }
+                    "--plugin-root" => config.plugins.push(value.clone())
                     "--front-end-root" => config.frontend = value.clone()
                     "--extra-model-paths-config" => config.extra = value.clone()
                     "--cache-lru" => { config.cache.push(flag.clone()); config.cache.push(value.clone()) }
@@ -45,6 +46,7 @@ pub fn parse(args: Vec<str>) -> Config fails { Failure } {
 
 fn start(config: Config) -> Server needs { std.sys.Fs, std.sys.Random } fails { Failure } {
     let runtime = bloody.runtime.EngineRuntime.new(config.cache) ?? fail .Configuration
+    if !config.plugins.is_empty() { runtime.load_plugins(config.plugins) ?? fail .Configuration }
     if !config.extra.is_empty() { runtime.store.catalog.load_yaml(config.extra) ?? fail .Configuration }
     Server { config: config.clone(), runtime: move runtime, boot: uuid() }
 }
@@ -77,7 +79,7 @@ fn cycle(listener: std.os.Fd, move peers: Vec<Connection>, mut hub: Hub, mut s: 
             close(move c)
         }
     }
-    let turn = s.runtime.tick(now_ms())
+    let turn = s.runtime.tick_with_plugins(now_ms())
     if turn.record is .Some(entry) {
         if (try db.record(entry)) is .Err(_) { s.logs.push("Failed to persist history") }
     }

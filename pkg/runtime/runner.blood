@@ -41,13 +41,16 @@ fn dispatch(call: bloody.executor.Invocation, mut store: bloody.nodes_core.NodeV
     .Outputs { values, ui }
 }
 
-layer CoreRunner(store: std.sync.Mutex<bloody.nodes_core.NodeValueStore>): bloody.executor.NodeRunner needs { std.sys.Fs } {
+layer CoreRunner(store: std.sync.Mutex<bloody.nodes_core.NodeValueStore>, plugins: Vec<bloody.plugin_host.ByteNode>): bloody.executor.NodeRunner needs { std.sys.Fs, PluginCalls } {
     fn inspect_lazy(call: bloody.executor.Invocation) -> Vec<str> fails { bloody.graph.Error } { [] }
     fn fingerprint_external(call: bloody.executor.Invocation) -> str fails { bloody.graph.Error } {
         if call.inputs[0][0] is .Str(name) && (name is "tiny-sd15" | "tiny-sdxl") { return name.clone() }
         "${call.generation}"
     }
     fn execute_node(call: bloody.executor.Invocation) -> bloody.executor.NodeExecOutcome fails { bloody.graph.Error } {
+        for plugin in plugins {
+            if plugin.id == call.source.class_type { return run_plugin(plugin, call)? }
+        }
         let result = store.with { mut s => try dispatch(call, mut s) }
         match result { .Ok(out) => out.clone(), .Err(e) => fail e.clone() }
     }

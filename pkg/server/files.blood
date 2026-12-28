@@ -4,6 +4,13 @@ fn mime(name: str) -> str {
     if name.ends_with(".html") { return "text/html" }
     if name.ends_with(".css") { return "text/css" }
     if name.ends_with(".js") || name.ends_with(".mjs") { return "text/javascript" }
+    if name.ends_with(".wasm") { return "application/wasm" }
+    if name.ends_with(".woff") { return "font/woff" }
+    if name.ends_with(".ttf") { return "font/ttf" }
+    if name.ends_with(".eot") { return "application/vnd.ms-fontobject" }
+    if name.ends_with(".ico") { return "image/x-icon" }
+    if name.ends_with(".webm") { return "video/webm" }
+    if name.ends_with(".txt") { return "text/plain" }
     if name.ends_with(".json") { return "application/json" }
     if name.ends_with(".woff2") { return "font/woff2" }
     if name.ends_with(".svg") { return "image/svg+xml" }
@@ -18,7 +25,16 @@ fn frontend(s: Server, req: Request) -> Reply needs { std.sys.Fs } fails { Probl
     let name = if req.path == "/" { "index.html" } else { req.path.strip_prefix("/") ?? fail .Missing }
     let file = bloody.storage.RelativeAssetPath.new(name) ?? fail .BadRequest
     let root = bloody.storage.UserData { directory: s.config.frontend.clone() }
-    Reply { mime: mime(name), data: root.read(file) ?? fail .Missing }
+    // The wheel links an optional local stylesheet but ships no user.css.
+    let data = root.read(file) ?? if name == "user.css" { [] } else { fail .Missing }
+    let etag = "\"${std.enc.hex_32(std.hash.blake3(data))}\""
+    for candidate in req.validator.split(",") {
+        let tag = candidate.trim()
+        if tag == "*" || tag == etag || tag == "W/$etag" {
+            return Reply { status: 304, mime: mime(name), etag }
+        }
+    }
+    Reply { mime: mime(name), data, etag }
 }
 
 fn folder_root(name: str) -> bloody.storage.AuthorizedRoot fails { Problem } {
