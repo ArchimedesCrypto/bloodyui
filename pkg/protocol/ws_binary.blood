@@ -1,0 +1,131 @@
+namespace bloody.protocol
+
+@derive(Eq, Copy)
+pub enum LegacyFormat { Jpeg, Png }
+
+@derive(std.Json, Eq)
+pub struct PreviewMetadata {
+    pub node_id: str
+    pub prompt_id: str
+    pub display_node_id: str
+    pub parent_node_id: Option<str>
+    pub real_node_id: str
+    pub image_type: str
+}
+
+@derive(Eq)
+pub enum BinaryEvent {
+    Preview(LegacyFormat, Vec<u8>)
+    Text(Option<str>, str, str)
+    PreviewWithMetadata(PreviewMetadata, Vec<u8>)
+}
+
+@derive(Copy)
+pub enum FrameError { Truncated, Unsupported, InvalidText, InvalidMetadata, TooLong }
+
+priv fn push_field(mut out: std.bytes.Bytes, s: str) fails { FrameError } {
+    if s.len() > 4294967295 { fail .TooLong }
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn encode_binary(event: BinaryEvent) -> Vec<u8> fails { FrameError } {
+    let out = std.bytes.Bytes.new()
+    match event {
+        .Preview(format, image) => {
+            if image.is_empty() { fail .Truncated }
+            out.push_u32_be(1)
+            out.push_u32_be(if format == .Jpeg { 1 } else { 2 })
+            out.push_bytes(image)
+        }
+        .Text(prompt, node, text) => {
+            out.push_u32_be(3)
+            if prompt is .Some(id) { push_field(mut out, id)? }
+            push_field(mut out, node)?
+            out.push_str(text)
+        }
+        .PreviewWithMetadata(meta, image) => {
+            if image.is_empty() { fail .Truncated }
+            out.push_u32_be(4)
+            push_field(mut out, python_json(std.json.encode(meta)))?
+            out.push_bytes(image)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_utf8(mut r: std.bytes.Reader, n: u64) -> str fails { FrameError } {
+    let .Some(bytes) = r.take(n) else { fail .Truncated }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .InvalidText }
+}
+
+priv fn read_field(mut r: std.bytes.Reader) -> str fails { FrameError } {
+    let .Some(n) = r.u32_be() else { fail .Truncated }
+    read_utf8(mut r, n.to_u64())?
+}
+
+/// Event 3 has no discriminator for its two layouts. Use the negotiated flag.
+pub fn decode_binary(bytes: Vec<u8>, text_metadata: bool) -> BinaryEvent fails { FrameError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(tag) = r.u32_be() else { fail .Truncated }
+    match tag {
+        1 => {
+            let format: LegacyFormat = match r.u32_be() {
+                .Some(1) => .Jpeg
+                .Some(2) => .Png
+                .Some(_) => fail .Unsupported
+                .None => fail .Truncated
+            }
+            if r.is_empty() { fail .Truncated }
+            .Preview(format, bytes.slice(r.pos(), bytes.len()))
+        }
+        3 => {
+            let prompt: Option<str> = if text_metadata { .Some(read_field(mut r)?) } else { .None }
+            let node = read_field(mut r)?
+            let n = r.remaining()
+            .Text(move prompt, move node, read_utf8(mut r, n)?)
+        }
+        4 => {
+            let json = read_field(mut r)?
+            if r.is_empty() { fail .Truncated }
+            // Nullable parent must still be present on the wire.
+            let _ = std.json.Cursor.new(json).field("parent_node_id") catch {
+                std.json.Bad { .. } => fail .InvalidMetadata
+            }
+            let meta = std.json.decode<PreviewMetadata>(json) catch {
+                std.json.Bad { .. } => fail .InvalidMetadata
+            }
+            .PreviewWithMetadata(move meta, bytes.slice(r.pos(), bytes.len()))
+        }
+        _ => fail .Unsupported
+    }
+}
+
+/// Match json.dumps separators and ensure_ascii on compact JSON. Preserve
+/// punctuation inside strings and emit UTF-16 pairs for astral characters.
+pub fn python_json(compact: str) -> str {
+    let out = ""
+    let quoted = false
+    let escaped = false
+    for c in compact.chars() {
+        if c >= 127 {
+            if c > 65535 {
+                let pair = c.to_u64() - 65536
+                out.push("\\u")
+                out.push_hex_u64(55296 + pair / 1024, 4)
+                out.push("\\u")
+                out.push_hex_u64(56320 + pair % 1024, 4)
+            } else {
+                out.push("\\u")
+                out.push_hex_u64(c.to_u64(), 4)
+            }
+        } else {
+            out.push_byte(c.to_u8())
+        }
+        if escaped { escaped = false }
+        else if c == 92 { escaped = true }
+        else if c == 34 { quoted = !quoted }
+        else if !quoted && (c == 44 || c == 58) { out.push(" ") }
+    }
+    out
+}

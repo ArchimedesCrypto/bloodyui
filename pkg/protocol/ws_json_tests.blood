@@ -1,0 +1,40 @@
+namespace bloody.protocol
+
+test "lifecycle, error, replay and log messages roundtrip" {
+    let events: Vec<str> = [
+        r#"{"type":"status","data":{"status":{"exec_info":{"queue_remaining":0}}}}"#,
+        r#"{"type":"execution_cached","data":{"nodes":["3"],"prompt_id":"p","timestamp":1}}"#,
+        r#"{"type":"executed","data":{"node":"3","display_node":"3","output":{"images":[]},"prompt_id":"p","cached":true}}"#,
+        r#"{"type":"execution_error","data":{"prompt_id":"p","node_id":"3","node_type":"Test","executed":[],"exception_message":"bad","exception_type":"Error","traceback":["trace"],"current_inputs":{},"current_outputs":[],"timestamp":2}}"#,
+        r#"{"type":"execution_interrupted","data":{"prompt_id":"p","node_id":"3","node_type":"Test","executed":[],"timestamp":3}}"#,
+        r#"{"type":"logs","data":{"entries":[{"t":"now","m":"ok"}],"size":{"cols":80,"rows":24}}}"#
+    ]
+    for json in events { assert encode_ws(decode_ws(json)?) == json }
+    assert (try decode_ws(r#"{"type":"unknown","data":{}}"#)).is_err()
+    assert (try decode_ws(r#"{"type":"progress","data":{}}"#)).is_err()
+}
+
+test "progress_state omits pending while preserving fractional progress" {
+    let state = decode_ws(r#"{"type":"progress_state","data":{"prompt_id":"p","nodes":{"1":{"value":0,"max":1,"state":"pending","node_id":"1","prompt_id":"p","display_node_id":"1","parent_node_id":null,"real_node_id":"1"},"2":{"value":0.5,"max":1,"state":"running","node_id":"2","prompt_id":"p","display_node_id":"2","parent_node_id":null,"real_node_id":"2"}}}}"#)?
+    let nodes = std.json.Value.parse(encode_ws(state))?.get("data")?.get("nodes")?
+    assert nodes.len() == 1
+    assert nodes.get("2")?.get("value")?.as_f64() == .Some(0.5)
+}
+
+test "negotiation picks exactly one preview and independently selects text layout" {
+    let meta = PreviewMetadata {
+        node_id: "3", prompt_id: "p", display_node_id: "3",
+        parent_node_id: .None, real_node_id: "3", image_type: "image/png"
+    }
+    let legacy = ClientFeatureFlags {}
+    assert legacy.preview(meta, [42])? == .Preview(.Png, [42])
+    assert legacy.text("p", "3", "x") == .Text(.None, "3", "x")
+    let client = std.json.decode<ClientEvent>(r#"{"type":"feature_flags","data":{"supports_preview_metadata":true}}"#)?
+    let .FeatureFlags { data } = client else { assert false; return }
+    assert data.preview(meta, [42])? == .PreviewWithMetadata(meta.clone(), [42])
+    assert data.text("p", "3", "x") == .Text(.None, "3", "x")
+    let modern = ClientFeatureFlags { supports_progress_text_metadata: true }
+    assert modern.text("p", "3", "x") == .Text(.Some("p"), "3", "x")
+    meta.image_type = "image/webp"
+    assert (try legacy.preview(meta, [42])).is_err()
+}

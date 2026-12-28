@@ -1,0 +1,99 @@
+namespace bloody.protocol
+
+test "prompt submission validates canonical UUID and optional fields" {
+    let request = decode_prompt(r#"{"prompt":{"3":{}},"client_id":"c","prompt_id":"01234567-89ab-cdef-8012-3456789abcde","number":2.5,"front":true,"partial_execution_targets":["3"],"workflow_metadata":{"workflow_id":"w"}}"#)?
+    assert request.front == .Some(true)
+    assert request.number == .Some(2.5)
+    assert request.workflow_metadata.is_some()
+    assert !canonical_uuid("01234567-89AB-cdef-8012-3456789abcde")
+    assert !canonical_uuid("01234567_89ab-cdef-8012-3456789abcde")
+    assert !canonical_uuid("01234567-89ab-cdef-8012-3456789abcdg")
+    assert invalid_prompt(r#"{"prompt":{},"prompt_id":"p"}"#)
+    assert invalid_prompt("{}")
+    assert invalid_prompt(r#"{"prompt":[]}"#)
+    let accepted = std.json.decode<PromptAccepted>(r#"{"prompt_id":"p","number":1,"node_errors":{"3":{}}}"#)?
+    assert accepted.node_errors.contains("3")
+    let rejected = std.json.decode<PromptRejected>(r#"{"error":{"message":"bad"},"node_errors":{}}"#)?
+    assert rejected.error.get("message")? == .Str("bad")
+}
+
+test "workflow metadata limit includes separators and escaped Unicode" {
+    let text = ""
+    for _ in 0..247 { text.push("s") }
+    let object: Map<str, str> = Map.new()
+    object.insert("x", text.clone())
+    assert valid_workflow_metadata(std.json.Value.parse(std.json.encode(object))?)
+    text.push("s")
+    object.insert("x", move text)
+    assert !valid_workflow_metadata(std.json.Value.parse(std.json.encode(object))?)
+    assert python_json(r#"{"x":"a,\":é😀"}"#) == r#"{"x": "a,\":\u00e9\ud83d\ude00"}"#
+    let invalid = decode_prompt(r#"{"prompt":{},"extra_data":{"workflow_metadata":{}},"workflow_metadata":[]}"#)?
+    assert invalid.workflow_metadata.is_none()
+    assert !invalid.extra_data.contains("workflow_metadata")
+}
+
+test "public queue and history use five element tuples and never publish credentials" {
+    let request = decode_prompt(r#"{"prompt":{"3":{}},"extra_data":{"api_key_comfy_org":"secret","auth_token_comfy_org":"secret","client_id":"c"}}"#)?
+    let row = QueueTuple {
+        number: 1.0, prompt_id: "p", prompt: request.prompt.clone(),
+        extra_data: request.extra_data.clone(), outputs: ["3"]
+    }
+    let queue = QueueState { queue_running: [row.clone()], queue_pending: [row.clone()] }
+    let entry = HistoryEntry {
+        prompt: row.clone(), outputs: Map.new(), meta: Map.new(),
+        status: HistoryStatus { status_str: "success", completed: true, messages: [] }
+    }
+    let history = history_json([move entry])
+    let public = std.json.encode(queue)
+    let decoded = std.json.decode<QueueState>(public)?
+    assert decoded.queue_running[0].extra_data.len() == 1
+    assert (try std.json.decode<QueueTuple>(r#"[1,"p",{},{},[],0]"#)).is_err()
+    assert (try std.json.decode<QueueTuple>(r#"[1,"p",{},{}]"#)).is_err()
+    let payloads: Vec<str> = [history.clone(), public.clone()]
+    for json in payloads {
+        assert !json.contains("secret")
+        assert !json.contains("api_key_comfy_org")
+        assert !json.contains("auth_token_comfy_org")
+        assert json.contains("client_id")
+    }
+    let tuple = std.json.Value.parse(history)?.get("p")?.get("prompt")?
+    assert tuple.len() == 5
+    assert tuple.at(1)? == .Str("p")
+    assert tuple.at(4)?.at(0)? == .Str("3")
+    assert std.json.Value.parse(public)?.get("queue_pending")?.at(0)? == tuple
+    assert row.extra_data.len() == 3
+}
+
+test "jobs, controls, uploads and stats retain wire spellings" {
+    let statuses: Vec<JobStatus> = [.Pending, .InProgress, .Completed, .Failed, .Cancelled]
+    assert std.json.encode(statuses) == r#"["pending","in_progress","completed","failed","cancelled"]"#
+    let page = std.json.decode<JobsResponse>(r#"{"jobs":[],"pagination":{"offset":5,"total":5,"limit":5,"has_more":false}}"#)?
+    assert !page.pagination.has_more
+    assert std.json.encode(CancelResponse { cancelled: false }) == r#"{"cancelled":false}"#
+    assert std.json.decode<CancelJobs>(r#"{"job_ids":["a","b"]}"#)?.job_ids.len() == 2
+    assert std.json.decode<QueueControl>(r#"{"delete":["p"]}"#)?.delete.is_some()
+    assert std.json.decode<InterruptRequest>("{}")?.prompt_id.is_none()
+    assert std.json.decode<FreeRequest>(r#"{"free_memory":true}"#)?.free_memory
+    assert std.json.encode(UploadResponse { name: "x", subfolder: "", folder_type: "input" }) ==
+        r#"{"name":"x","subfolder":"","type":"input"}"#
+    let stats = std.json.decode<SystemStats>(r#"{"system":{"os":"win","ram_total":3,"ram_free":2,"comfyui_version":"0.50.0","blood_version":"0.0.25","argv":[]},"devices":[{"name":"gpu","type":"cuda","index":0,"vram_total":3,"vram_free":2,"torch_vram_total":0,"torch_vram_free":0}]}"#)?
+    assert stats.system.runtime == "Blood"
+    assert stats.devices[0].torch_vram_free == 0
+    assert stats.devices[0].torch_vram_total == 0
+}
+
+test "route aliases retain their method and avoid double prefixes" {
+    let table = routes()
+    assert table.contains(Route { method: "POST", path: "/api/prompt", canonical: "/prompt" })
+    assert table.contains(Route { method: "GET", path: "/queue", canonical: "/queue" })
+    assert table.contains(Route { method: "POST", path: "/api/jobs/cancel", canonical: "/api/jobs/cancel" })
+    for route in table {
+        assert !route.path.starts_with("/api/api/")
+        assert !route.path.starts_with("/api/internal/")
+    }
+}
+
+priv fn invalid_prompt(json: str) -> bool {
+    let parsed: Option<PromptRequest> = try decode_prompt(json)
+    parsed.is_none()
+}

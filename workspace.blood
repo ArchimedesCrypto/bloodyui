@@ -12,6 +12,7 @@ Workspace {
         "pkg/workflow"
         "pkg/graph"
         "pkg/storage"
+        "pkg/protocol"
         "pkg/preview_bridge"
         "pkg/ui_native"
         "pkg/verify_models"

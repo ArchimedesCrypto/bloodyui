@@ -1,0 +1,336 @@
+namespace bloody.protocol
+
+@derive(std.Json)
+pub struct PromptRequest {
+    pub prompt: Map<str, std.json.Value>
+    @std.Json(omit_empty)
+    pub client_id: Option<str>
+    @std.Json(omit_empty)
+    pub prompt_id: Option<str>
+    @std.Json(omit_empty)
+    pub number: Option<f64>
+    @std.Json(omit_empty)
+    pub front: Option<bool>
+    @std.Json(omit_empty)
+    pub partial_execution_targets: Option<Vec<str>>
+    @std.Json(omit_empty)
+    pub extra_data: Map<str, std.json.Value>
+    @std.Json(omit_empty)
+    pub workflow_metadata: Option<std.json.Value>
+}
+
+pub fn canonical_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if id.byte(i) != 45 { return false }
+        } else if !std.enc.is_lower_hex_byte(id.byte(i)) { return false }
+    }
+    true
+}
+
+/// Like the server, discard invalid metadata without rejecting the graph.
+pub fn valid_workflow_metadata(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    let compact = value.encode()
+    compact.len() <= 256 && python_json(compact).len() <= 256
+}
+
+@derive(Copy)
+pub struct InvalidPromptId {}
+
+pub fn decode_prompt(json: str) -> PromptRequest fails { std.json.Bad, InvalidPromptId } {
+    let request = std.json.decode<PromptRequest>(json)?
+    if request.prompt_id is .Some(id) {
+        if !canonical_uuid(id) { fail InvalidPromptId {} }
+    }
+    let _ = request.extra_data.remove("workflow_metadata")
+    if request.workflow_metadata is .Some(meta) {
+        if !valid_workflow_metadata(meta) { request.workflow_metadata = .None }
+    }
+    request
+}
+
+@derive(std.Json)
+pub struct PromptAccepted {
+    pub prompt_id: str
+    pub number: f64
+    pub node_errors: Map<str, std.json.Value>
+}
+
+@derive(std.Json)
+pub struct PromptRejected {
+    pub error: std.json.Value
+    pub node_errors: Map<str, std.json.Value>
+}
+
+@derive(std.Json, Copy)
+pub struct ExecInfo {
+    pub queue_remaining: u64
+}
+
+@derive(std.Json, Copy)
+pub struct QueueStatus {
+    pub exec_info: ExecInfo
+}
+
+@derive(std.Json)
+pub struct QueueControl {
+    @std.Json(omit_empty)
+    pub clear: Option<bool>
+    @std.Json(omit_empty)
+    pub delete: Option<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct InterruptRequest {
+    @std.Json(omit_empty)
+    pub prompt_id: Option<str>
+}
+
+@derive(std.Json, Copy)
+pub struct FreeRequest {
+    pub unload_models: bool = false
+    pub free_memory: bool = false
+}
+
+/// Private credentials stay available for execution. The JSON encoder strips them.
+pub struct QueueTuple {
+    pub number: f64
+    pub prompt_id: str
+    pub prompt: Map<str, std.json.Value>
+    pub extra_data: Map<str, std.json.Value>
+    pub outputs: Vec<str>
+}
+
+pub fn public_extra_data(data: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let clean = data.clone()
+    let _ = clean.remove("auth_token_comfy_org")
+    let _ = clean.remove("api_key_comfy_org")
+    clean
+}
+
+priv fn expect_token(bytes: [u8], mut at: u64, token: std.json.Token, label: str) fails { std.json.Bad } {
+    let start = at
+    let found = std.json.lex(bytes, mut at)
+    if found != token { fail std.json.Bad { at: start, expected: label.clone(), found: found } }
+}
+
+priv fn tuple_field<T: std.Json>(bytes: [u8], mut at: u64, depth: u64, first: bool) -> T fails { std.json.Bad } {
+    if !first { expect_token(bytes, mut at, .Comma, ",")? }
+    T.from_json_at(bytes, mut at, depth)?
+}
+
+/// Share the same sanitizing writer for standalone tuples, queues and history.
+impl std.Json for QueueTuple {
+    fn to_json(item: QueueTuple, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        item.number.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        item.prompt_id.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        item.prompt.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        public_extra_data(item.extra_data).to_json(mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        item.outputs.to_json(mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> QueueTuple fails { std.json.Bad } {
+        QueueTuple.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> QueueTuple fails { std.json.Bad } {
+        expect_token(bytes, mut at, .OpenList, "[")?
+        std.json.check_depth_at(bytes, at - 1, depth)?
+        let row = QueueTuple {
+            number: tuple_field<f64>(bytes, mut at, depth + 1, true)?,
+            prompt_id: tuple_field<str>(bytes, mut at, depth + 1, false)?,
+            prompt: tuple_field<Map<str, std.json.Value>>(bytes, mut at, depth + 1, false)?,
+            extra_data: tuple_field<Map<str, std.json.Value>>(bytes, mut at, depth + 1, false)?,
+            outputs: tuple_field<Vec<str>>(bytes, mut at, depth + 1, false)?
+        }
+        expect_token(bytes, mut at, .CloseList, "]")?
+        row
+    }
+
+    fn absent() -> QueueTuple fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "queue tuple", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct QueueState {
+    pub queue_running: Vec<QueueTuple>
+    pub queue_pending: Vec<QueueTuple>
+}
+
+@derive(std.Json, Copy)
+pub struct HistoryQuery {
+    @std.Json(omit_empty)
+    pub max_items: Option<u64>
+    @std.Json(omit_empty)
+    pub offset: Option<u64>
+}
+
+@derive(std.Json)
+pub struct HistoryStatus {
+    pub status_str: str
+    pub completed: bool
+    pub messages: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    pub prompt: QueueTuple
+    pub outputs: Map<str, std.json.Value>
+    pub status: HistoryStatus
+    pub meta: Map<str, std.json.Value>
+}
+
+pub fn history_json(entries: Vec<HistoryEntry>) -> str {
+    let history: Map<str, HistoryEntry> = Map.new()
+    for entry in entries { history.insert(entry.prompt.prompt_id.clone(), entry.clone()) }
+    std.json.encode(history)
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum JobStatus { Pending, InProgress, Completed, Failed, Cancelled }
+
+@derive(std.Json)
+pub struct JobsQuery {
+    @std.Json(omit_empty)
+    pub status: Option<str>
+    @std.Json(omit_empty)
+    pub workflow_id: Option<str>
+    @std.Json(omit_empty)
+    pub sort_by: Option<str>
+    @std.Json(omit_empty)
+    pub sort_order: Option<str>
+    @std.Json(omit_empty)
+    pub limit: Option<u64>
+    @std.Json(omit_empty)
+    pub offset: Option<u64>
+}
+
+@derive(std.Json)
+pub struct Job {
+    pub id: str
+    pub status: JobStatus
+    pub priority: f64
+    pub create_time: Option<u64>
+    pub outputs_count: u64
+    pub previewable_outputs_count: u64
+    pub workflow_id: Option<str>
+    @std.Json(omit_empty)
+    pub execution_start_time: Option<u64>
+    @std.Json(omit_empty)
+    pub execution_end_time: Option<u64>
+    @std.Json(omit_empty)
+    pub execution_error: Option<std.json.Value>
+    @std.Json(omit_empty)
+    pub preview_output: Option<std.json.Value>
+    @std.Json(omit_empty)
+    pub outputs: Option<std.json.Value>
+    @std.Json(omit_empty)
+    pub execution_status: Option<HistoryStatus>
+    @std.Json(omit_empty)
+    pub execution_meta: Option<std.json.Value>
+    @std.Json(omit_empty)
+    pub workflow: Option<std.json.Value>
+}
+
+@derive(std.Json, Copy)
+pub struct Pagination {
+    pub offset: u64
+    pub limit: Option<u64>
+    pub total: u64
+    pub has_more: bool
+}
+
+@derive(std.Json)
+pub struct JobsResponse {
+    pub jobs: Vec<Job>
+    pub pagination: Pagination
+}
+
+@derive(std.Json)
+pub struct CancelJobs {
+    pub job_ids: Vec<str>
+}
+
+@derive(std.Json, Copy)
+pub struct CancelResponse {
+    pub cancelled: bool
+}
+
+@derive(std.Json)
+pub struct DeviceStats {
+    pub name: str
+    @std.Json(rename: "type")
+    pub device_type: str
+    pub index: i64
+    pub vram_total: u64
+    pub vram_free: u64
+    pub torch_vram_total: u64
+    pub torch_vram_free: u64
+}
+
+@derive(std.Json)
+pub struct SystemInfo {
+    pub os: str
+    pub ram_total: u64
+    pub ram_free: u64
+    pub comfyui_version: str
+    pub blood_version: str
+    pub runtime: str = "Blood"
+    pub argv: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SystemStats {
+    pub system: SystemInfo
+    pub devices: Vec<DeviceStats>
+}
+
+@derive(std.Json)
+pub struct UploadResponse {
+    pub name: str
+    pub subfolder: str
+    @std.Json(rename: "type")
+    pub folder_type: str
+}
+
+@derive(std.Json, Copy)
+pub struct ManagerFeatures {
+    pub supports_v4: bool
+}
+
+@derive(std.Json, Copy)
+pub struct ExtensionFeatures {
+    pub manager: ManagerFeatures
+}
+
+@derive(std.Json)
+pub struct FeatureFlags {
+    pub show_signin_button: bool
+    pub enable_telemetry: bool
+    pub partner_run_gate_enabled: bool
+    pub partner_node_token: bool
+    pub local_web_sso: bool
+    pub local_mcp_connect: bool
+    pub asset_management: bool
+    pub asset_folders: bool
+    pub asset_search: bool
+    pub supports_preview_metadata: bool
+    pub supports_progress_text_metadata: bool
+    pub supports_model_type_tags: bool
+    pub max_upload_size: u64
+    pub extension: ExtensionFeatures
+    pub node_replacements: bool
+    pub assets: bool
+    pub server_boot_id: str
+    pub deploy_to_cloud: bool
+}
