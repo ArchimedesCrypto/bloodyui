@@ -1,6 +1,7 @@
 namespace bloody.executor
 
 pub struct Invocation {
+    pub names: Vec<str> = []
     pub source: bloody.graph.Source
     pub call_index: u32
     pub iteration: u32
@@ -162,7 +163,9 @@ fn resolve(run: bloody.graph.RunGraph, n: bloody.graph.Node, selected: Vec<str>)
 }
 
 fn invocation(s: Scheduler, i: u64, calls: Vec<bloody.graph.MappedCall>, k: u64) -> Invocation {
-    Invocation { source: s.run.plan.nodes[i].source.clone(), call_index: k.to_u32(),
+    let names: Vec<str> = []
+    for port in s.run.plan.nodes[i].spec.inputs { names.push(port.name.clone()) }
+    Invocation { names, source: s.run.plan.nodes[i].source.clone(), call_index: k.to_u32(),
         iteration: s.iterations.get_cloned(i) ?? 0, inputs: calls[k].inputs.clone(),
         selected: s.run.promoted.get_cloned(i) ?? [], generation: s.generation }
 }
@@ -404,4 +407,12 @@ pub fn PromptQueue.tick(mut q: PromptQueue, row: u64, mut s: Scheduler, mut cach
     if s.step(mut cache, job.token) { return true }
     let _ = q.finish(row, s.generation, s.status == .Completed)
     false
+}
+
+pub fn PromptQueue.new() -> PromptQueue { PromptQueue {} }
+
+pub fn Cache.new(mode: CacheMode) -> Cache { Cache { mode } }
+
+pub fn Scheduler.new(move registry: bloody.schema.NodeRegistrySnapshot, move plan: bloody.graph.ExecutionPlan) -> Scheduler {
+    Scheduler { registry, run: bloody.graph.RunGraph { plan } }
 }

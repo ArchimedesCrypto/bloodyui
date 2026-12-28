@@ -1,0 +1,12 @@
+Package {
+    name: "bloody_runtime"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Db, .Stdio]
+    deps: [
+        Dep { name: "bloody_executor", source: .Path { path: "../executor" }, caps: [] }
+        Dep { name: "bloody_nodes_core", source: .Path { path: "../nodes_core" }, caps: [.Fs, .Clock, .Db, .Stdio] }
+        Dep { name: "bloody_storage", source: .Path { path: "../storage" }, caps: [.Fs, .Clock, .Db, .Stdio] }
+        Dep { name: "bloody_protocol", source: .Path { path: "../protocol" }, caps: [] }
+        Dep { name: "bloody_tensor", source: .Path { path: "../tensor" }, caps: [] }
+    ]
+}

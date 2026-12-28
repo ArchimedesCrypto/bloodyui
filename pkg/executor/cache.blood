@@ -126,6 +126,19 @@ pub struct Cache {
     priv retired: Vec<ResultEntry> = []
 }
 
+/// Collect handles still owned by the cache once the scheduler has committed.
+pub fn Cache.live_handles(c: Cache) -> Set<u64> {
+    let ids: Set<u64> = []
+    for entry in c.entries.values_view() {
+        for slot in entry.values {
+            for item in slot {
+                if item is .OpaqueHandle { id, .. } { let _ = ids.insert(id) }
+            }
+        }
+    }
+    ids
+}
+
 pub fn Cache.len(c: Cache) -> u64 { c.keys.len() }
 pub fn Cache.pending_retirement(c: Cache) -> u64 { c.retired.len() }
 

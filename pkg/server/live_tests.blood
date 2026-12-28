@@ -1,0 +1,134 @@
+namespace bloody.server
+
+// Drive the production reactor between client reads, without sleeps for readiness.
+priv linear struct Harness {
+    listener: std.os.Fd
+    peers: Vec<Connection>
+    hub: Hub
+    server: Server
+    db: bloody.storage.persistence.StorageDb
+}
+
+priv fn Harness.close(move h: Harness) needs { std.sys.Net, std.sys.Fs } {
+    let Harness { listener, peers, hub: _, server: _, db } = move h
+    for peer in move peers { close(move peer) }
+    std.sys.Net.close_quiet(move listener)
+    bloody.storage.persistence.StorageDb.close(move db)
+}
+
+priv fn Harness.step(mut h: Harness) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.core.Hardware } {
+    let peers = std.mem.replace(mut h.peers,Vec.new_linear<Connection>())
+    let next = cycle(h.listener,move peers,mut h.hub,mut h.server,mut h.db)
+    let empty = std.mem.replace(mut h.peers,move next)
+    for peer in move empty { close(move peer) }
+}
+
+priv fn connect(h: Harness) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK),std.sys.Net.local_port(h.listener)?),.None)?
+}
+
+priv fn exchange(mut h: Harness, method: str, path: str, body: [u8], content: str)
+    -> Vec<u8> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.core.Hardware } fails { std.sys.IoError } {
+    let fd = connect(h)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd,"$method $path HTTP/1.1\r\nHost: localhost\r\nContent-Type: $content\r\nContent-Length: ${body.len}\r\n\r\n")?
+    if body.len > 0 { std.sys.Net.send(fd,body)? }
+    std.sys.Net.set_nonblocking(fd,true)?
+    let data = std.bytes.Bytes.new()
+    for _ in 0..256 {
+        h.step()
+        match (try std.sys.Net.recv_upto(fd,mut data,65536)) {
+            .Ok(n) => { if n == 0 { break } }
+            .Err(e) => { if e.kind != .WouldBlock { fail e } }
+        }
+    }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn call(mut h: Harness, method: str, path: str, body: str)
+    -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.core.Hardware } fails { std.sys.IoError } {
+    let raw = exchange(mut h,method,path,body,"application/json")?
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+priv fn packet(name: str, pixels: Vec<u8>, mask: bool) -> std.bytes.Bytes fails { Problem } {
+    let data = std.bytes.Bytes.new()
+    if mask {
+        data.push_str("--abc\r\nContent-Disposition: form-data; name=\"original_ref\"\r\n\r\n{\"filename\":\"base.png\",\"type\":\"input\"}\r\n")
+    }
+    data.push_str("--abc\r\nContent-Disposition: form-data; name=\"image\"; filename=\"$name\"\r\nContent-Type: image/png\r\n\r\n")
+    data.push_bytes(image.png.encode(image.Image { w: 1, h: 1, pixels: pixels.clone() }) ?? fail .BadRequest)
+    data.push_str("\r\n--abc--\r\n")
+    data
+}
+
+test "loopback HTTP and WS drive SD15, history, cache, interruption and confined uploads" {
+    provide { std.sys.Host, bloody.core.Hardware.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("bloody-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = start(Config { port: 0 })?
+        s.runtime.store.roots.input = std.path.join(dir.path(),"input")
+        s.runtime.store.roots.output = std.path.join(dir.path(),"output")
+        s.runtime.store.roots.userdata = std.path.join(dir.path(),"user")
+        let db = bloody.storage.persistence.StorageDb.open(std.path.join(dir.path(),"test.db"))?
+        let listener = http.listen_on(http.LOOPBACK,0) catch { e => { bloody.storage.persistence.StorageDb.close(move db); fail e } }
+        let h = Harness { listener, db, server: move s, hub: Hub {}, peers: Vec.new_linear<Connection>() }
+        defer Harness.close(move h)
+        std.sys.Net.set_nonblocking(h.listener,true)?
+        assert call(mut h,"GET","/features","")?.contains("supports_preview_metadata")
+        assert call(mut h,"GET","/api/system_stats","")?.contains("devices")
+        let info = call(mut h,"GET","/object_info","")?.split("\r\n\r\n")
+        assert std.json.Value.parse(info[1])?.len() == 43
+        assert call(mut h,"GET","/models","")?.contains("checkpoints")
+        assert call(mut h,"POST","/settings",r#"{"theme":"blue"}"#)?.contains("204")
+        assert call(mut h,"GET","/settings/theme","")?.contains("blue")
+        assert call(mut h,"POST","/userdata/workflows%2Fone.json","{}")?.contains("200 OK")
+        assert call(mut h,"GET","/userdata/workflows%2Fone.json","")?.ends_with("{}")
+        assert call(mut h,"GET","/view?filename=..%2Fsecret.png","")?.contains("400 Bad Request")
+        assert call(mut h,"GET","/api/unknown","")?.contains("404 Not Found")
+        let ws = connect(h)?
+        defer std.sys.Net.close_quiet(move ws)
+        std.sys.Net.send(ws,"GET /ws?clientId=test HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+        h.step()
+        let data = std.bytes.Bytes.new()
+        std.sys.Net.set_nonblocking(ws,true)?
+        for _ in 0..128 {
+            h.step()
+            if (try std.sys.Net.recv_upto(ws,mut data,65536)) is .Err(e) { assert e.kind == .WouldBlock }
+            if std.bytes.find(data.view_of(),0,data.len(),"status") < data.len() { break }
+        }
+        assert std.bytes.find(data.view_of(),0,data.len(),"101 Switching Protocols") < data.len()
+        assert std.bytes.find(data.view_of(),0,data.len(),"status") < data.len()
+        let prompt = "{\"client_id\":\"test\",\"prompt\":${bloody.runtime.sample_prompt()}}"
+        for i in 0..2 {
+            assert call(mut h,"POST","/api/prompt",prompt)?.contains("prompt_id")
+            let start_at = data.len()
+            for _ in 0..4096 {
+                h.step()
+                if (try std.sys.Net.recv_upto(ws,mut data,65536)) is .Err(e) { assert e.kind == .WouldBlock }
+                if std.bytes.find(data.view_of(),start_at,data.len(),"execution_success") < data.len() { break }
+            }
+            let raw = data.view_of()[start_at..data.len()]
+            for event in ["execution_start","executing","executed","execution_success"] {
+                assert std.bytes.find(raw,0,raw.len,event) < raw.len
+            }
+            if i == 0 {
+                let tag: [u8; 8] = [0,0,0,1,0,0,0,2]
+                assert std.bytes.find(raw,0,raw.len,tag) < raw.len
+            } else { assert std.bytes.find(raw,0,raw.len,"execution_cached") < raw.len }
+        }
+        assert call(mut h,"GET","/history","")?.contains("bloody_1.png")
+        let png = exchange(mut h,"GET","/view?filename=bloody_1.png","","")?
+        assert std.bytes.find(png,0,png.len(),"IHDR") < png.len()
+        assert call(mut h,"POST","/prompt",prompt)?.contains("prompt_id")
+        assert call(mut h,"POST","/interrupt","{}")?.contains("200 OK")
+        assert call(mut h,"GET","/api/jobs","")?.contains("cancelled")
+        let original = packet("base.png",[10,20,30,255],false)?
+        let mask = packet("mask.png",[0,0,0,77],true)?
+        let format = "multipart/form-data; boundary=abc"
+        assert std.text.from_utf8_slice(exchange(mut h,"POST","/upload/image",original.view_of(),format)?)?.contains("200 OK")
+        assert std.text.from_utf8_slice(exchange(mut h,"POST","/upload/mask",mask.view_of(),format)?)?.contains("200 OK")
+        let bytes = directory(h.server,"input")?.read(bloody.storage.RelativeAssetPath.new("mask.png")?)?
+        assert image.decode(bytes,image.Caps {})?.pixels == [10,20,30,77]
+    }
+}

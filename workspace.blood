@@ -2,6 +2,9 @@ Workspace {
     toolchain: "0.0.25"
     members: [
         "apps/cli"
+        "pkg/runtime"
+        "pkg/server"
+        "apps/server"
         "pkg/core"
         "pkg/gpu_hal"
         "pkg/gpu_cuda"

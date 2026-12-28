@@ -1,0 +1,10 @@
+Package {
+    name: "bloody_server_app"
+    version: "0.1.0"
+    entry: "bloody.server_app.main"
+    caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process, .Db, .Stdio, .Env]
+    deps: [
+        Dep { name: "bloody_server", source: .Path { path: "../../pkg/server" }, caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process, .Db, .Stdio, .Env] }
+        Dep { name: "bloody_gpu_cuda", source: .Path { path: "../../pkg/gpu_cuda" }, caps: [.Fs], allow_ffi: true }
+    ]
+}

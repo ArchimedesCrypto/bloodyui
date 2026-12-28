@@ -1,0 +1,98 @@
+namespace bloody.runtime
+
+pub fn EngineRuntime.queue_state(r: EngineRuntime) -> bloody.protocol.QueueState {
+    let state = bloody.protocol.QueueState { queue_running: [], queue_pending: [] }
+    for i in 0..r.tuples.len() {
+        match r.queue.rows[i].status {
+            .Pending => state.queue_pending.push(r.tuples[i].clone())
+            .InProgress => state.queue_running.push(r.tuples[i].clone())
+            _ => {}
+        }
+    }
+    state
+}
+
+pub fn EngineRuntime.cancel(mut r: EngineRuntime, id: str) -> bool {
+    for i in 0..r.tuples.len() {
+        if r.tuples[i].prompt_id != id { continue }
+        if r.queue.rows[i].status == .Pending {
+            r.queue.delete_pending(id)
+            let _ = r.plans.remove(i)
+            return true
+        }
+        if r.queue.rows[i].status == .InProgress {
+            r.queue.interrupt(.Some(id.clone()))
+            return true
+        }
+    }
+    false
+}
+
+pub fn EngineRuntime.clear_pending(mut r: EngineRuntime, request: bloody.protocol.QueueControl) {
+    for i in 0..r.tuples.len() {
+        if r.queue.rows[i].status != .Pending { continue }
+        let id = r.tuples[i].prompt_id.clone()
+        if (request.clear ?? false) || (request.delete ?? []).contains(id) { let _ = r.cancel(id) }
+    }
+}
+
+fn timestamp(t: u64) -> Option<u64> { if t == 0 { .None } else { .Some(t) } }
+
+pub fn EngineRuntime.jobs(r: EngineRuntime, id: str, filter: str, offset: u64, limit: u64) -> bloody.protocol.JobsResponse {
+    r.query_jobs(id, bloody.protocol.JobsQuery { status: .Some(filter.clone()), workflow_id: .None, sort_by: .None,
+        sort_order: .None, limit: .Some(limit), offset: .Some(offset) })
+}
+
+pub fn EngineRuntime.query_jobs(r: EngineRuntime, id: str, query: bloody.protocol.JobsQuery) -> bloody.protocol.JobsResponse {
+    let filter = query.status ?? ""
+    let offset = query.offset ?? 0
+    let limit = query.limit ?? 10000
+    let order = query.sort_order ?? "desc"
+    let indexed = r.queue.jobs(bloody.executor.JobsQuery { workflow_id: query.workflow_id.clone(),
+        by_priority: (query.sort_by ?? "") == "priority", descending: order != "asc" })
+    let page: Vec<bloody.protocol.Job> = []
+    let total: u64 = 0
+    for row in indexed {
+        let i = r.queue.index(row.id) ?? continue
+        if !id.is_empty() && id != row.id { continue }
+        let status: bloody.protocol.JobStatus = match row.status {
+            .Pending => .Pending
+            .InProgress => .InProgress
+            .Completed => .Completed
+            .Failed => .Failed
+            .Cancelled => .Cancelled
+        }
+        if !filter.is_empty() {
+            let allowed = filter.split(",")
+            if !allowed.contains(std.json.encode(status).replace("\"","")) { continue }
+        }
+        total += 1
+        if total <= offset || page.len() >= limit { continue }
+        let job = bloody.protocol.Job { id: row.id.clone(), status, priority: row.priority, create_time: .Some(r.created[i]),
+            outputs_count: 0, previewable_outputs_count: 0, workflow_id: .None, execution_start_time: timestamp(r.started[i]),
+            execution_end_time: timestamp(r.ended[i]), execution_error: .None, preview_output: .None, outputs: .None,
+            execution_status: .None, execution_meta: .None, workflow: .None }
+        if !row.workflow_id.is_empty() { job.workflow_id = .Some(row.workflow_id.clone()) }
+        if r.history.get_history(row.id) is .Some(entry) {
+            if entry.payload.get_view("status") is .Some(value) {
+                job.execution_status = try std.json.decode<bloody.protocol.HistoryStatus>(value.encode())
+            }
+            if entry.payload.get_view("meta") is .Some(value) { job.execution_meta = .Some(value.to_owned()) }
+            if entry.payload.get_view("outputs") is .Some(outputs) {
+                job.outputs = .Some(outputs.to_owned())
+                if outputs is .Object { keys, values } {
+                    job.outputs_count = keys.len()
+                    for j in 0..values.len() {
+                        if values[j].get_view("images") is .Some(images) && images.at_view(0) is .Some(first) {
+                            job.preview_output = .Some(first.to_owned())
+                            job.previewable_outputs_count += 1
+                        }
+                    }
+                }
+            }
+        }
+        page.push(move job)
+    }
+    bloody.protocol.JobsResponse { jobs: page.clone(), pagination: bloody.protocol.Pagination { offset, limit: .Some(limit), total,
+        has_more: offset < total && page.len() < total-offset } }
+}

@@ -71,6 +71,8 @@ fn insert_pending(mut q: PromptQueue, row: u64) {
     q.heap[i] = row
 }
 
+pub fn PromptQueue.index(q: PromptQueue, id: str) -> Option<u64> { q.ids.get_cloned(id) }
+
 pub fn PromptQueue.submit(mut q: PromptQueue, request: Submission) -> Option<u64> {
     if q.ids.contains(request.id) { return .None }
     let priority = q.next.to_f64()

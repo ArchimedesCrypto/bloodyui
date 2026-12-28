@@ -1,0 +1,119 @@
+namespace bloody.runtime
+
+pub struct Turn {
+    pub client: str = ""
+    pub prompt: str = ""
+    pub text: str = ""
+    pub node: str = ""
+    pub messages: Vec<str> = []
+    pub previews: Vec<Vec<u8>> = []
+    pub record: Option<bloody.storage.persistence.HistoryEntry> = .None
+}
+
+pub fn EngineRuntime.remaining(r: EngineRuntime) -> u64 {
+    let count: u64 = 0
+    for job in r.queue.rows { if job.status is .Pending | .InProgress { count += 1 } }
+    count
+}
+
+pub fn EngineRuntime.status(r: EngineRuntime) -> bloody.protocol.QueueStatus {
+    bloody.protocol.QueueStatus { exec_info: bloody.protocol.ExecInfo { queue_remaining: r.remaining() } }
+}
+
+fn message(event: bloody.executor.Event, id: str, now: u64, kind: str) -> bloody.protocol.WsEvent {
+    let node = event.id.clone()
+    let lifecycle = bloody.protocol.Lifecycle { prompt_id: id.clone(), timestamp: now }
+    match event.kind {
+        "execution_start" => .ExecutionStart { data: move lifecycle }
+        "execution_success" => .ExecutionSuccess { data: move lifecycle }
+        "execution_cached" => .ExecutionCached { data: bloody.protocol.ExecutionCached { nodes: [node.clone()], prompt_id: id.clone(), timestamp: now } }
+        "executing" => .Executing { data: bloody.protocol.Executing { node: .Some(node.clone()), display_node: .Some(node.clone()), prompt_id: id.clone() } }
+        "executed" => .Executed { data: bloody.protocol.Executed { node: node.clone(), display_node: node.clone(), prompt_id: id.clone(),
+            output: event.ui.get(0) ?? .Null, cached: .None } }
+        "execution_interrupted" => .ExecutionInterrupted { data: bloody.protocol.ExecutionInterrupted { prompt_id: id.clone(), node_id: .Some(node.clone()),
+            node_type: .Some(kind.clone()), executed: [], timestamp: now } }
+        _ => .ExecutionError { data: bloody.protocol.ExecutionError { prompt_id: id.clone(), node_id: .Some(node.clone()), node_type: .Some(kind.clone()),
+            executed: [], timestamp: now, exception_message: event.message.clone(), exception_type: "ExecutionError", traceback: [],
+            current_inputs: .Null, current_outputs: .Null } }
+    }
+}
+
+pub fn EngineRuntime.tick(mut r: EngineRuntime, now: u64) -> Turn needs { std.sys.Fs } {
+    let turn = Turn {}
+    if r.active is .None {
+        let .Some(next) = r.queue.dispatch() else { return turn }
+        r.active = .Some(next)
+        r.started[next] = now
+        r.store.prompt = std.json.encode(r.tuples[next].prompt)
+        r.store.workflow = "{}"
+        if r.tuples[next].extra_data.get_view("extra_pnginfo") is .Some(info) && info.get_view("workflow") is .Some(w) {
+            r.store.workflow = w.encode()
+        }
+    }
+    let .Some(row) = r.active else { return turn }
+    let .Some(plan) = r.plans.remove(row) else { return turn }
+    let id = r.tuples[row].prompt_id.clone()
+    turn.prompt = id.clone()
+    if r.tuples[row].extra_data.get_view("client_id") is .Some(.Str(sid)) { turn.client = sid.clone() }
+    let mutex = std.sync.Mutex.new(std.mem.replace(mut r.store, bloody.nodes_core.NodeValueStore.new()))
+    let running = run_step(mutex, mut r.queue, row, mut plan, mut r.cache)
+    r.store = std.sync.Mutex.into_inner(move mutex)
+    for event in plan.events {
+        if event.kind == "executing" { r.current = event.id.clone() }
+        if !event.ui.is_empty() { r.outputs.insert(event.id.clone(), event.ui[0].clone()) }
+        let kind = ""
+        if plan.run.plan.indices.get_cloned(event.id) is .Some(i) { kind = plan.run.plan.nodes[i.to_u64()].source.class_type.clone() }
+        let wire = bloody.protocol.encode_ws(message(event, id, now, kind))
+        if event.kind.starts_with("execution_") {
+            let envelope = std.json.Value.parse(wire) ?? .Null
+            if envelope.get_view("data") is .Some(data) {
+                let pair = std.buf.new<std.json.Value>()
+                pair.push(.Str(event.kind.clone()))
+                pair.push(data.to_owned())
+                r.messages.push(.List(move pair))
+            }
+        }
+        turn.messages.push(move wire)
+        if event.kind == "executing" || event.kind == "executed" {
+            let done = event.kind == "executed"
+            if !done { turn.text = kind.clone() }
+            let .Number(value) = std.json.Value.from_u64(if done { 1 } else { 0 }) else { continue }
+            let .Number(max) = std.json.Value.from_u64(1) else { continue }
+            let nodes: Map<str,bloody.protocol.NodeProgress> = []
+            nodes.insert(event.id.clone(),bloody.protocol.NodeProgress { value: value.clone(), max: max.clone(),
+                state: if done { .Finished } else { .Running }, node_id: event.id.clone(), prompt_id: id.clone(),
+                display_node_id: event.id.clone(), parent_node_id: .None, real_node_id: event.id.clone() })
+            turn.messages.push(bloody.protocol.encode_ws(.ProgressState { data: bloody.protocol.ProgressState { prompt_id: id.clone(), nodes } }))
+            turn.messages.push(bloody.protocol.encode_ws(.Progress { data: bloody.protocol.Progress { value: value.clone(), max: max.clone(),
+                prompt_id: id.clone(), node: event.id.clone() } }))
+        }
+    }
+    turn.node = r.current.clone()
+    turn.previews = std.mem.take(mut r.store.previews)
+    if running {
+        plan.events = []
+        r.plans.insert(row, move plan)
+        return turn
+    }
+    let ok = plan.status == .Completed
+    let entry = bloody.protocol.HistoryEntry { prompt: r.tuples[row].clone(), outputs: std.mem.take(mut r.outputs), meta: [],
+        status: bloody.protocol.HistoryStatus { completed: ok, messages: std.mem.take(mut r.messages), status_str: if ok { "success" } else { "error" } } }
+    let record = bloody.storage.persistence.HistoryEntry { id: id.clone(), payload: std.json.Value.parse(std.json.encode(entry)) ?? .Null }
+    r.history.record(record)
+    turn.record = .Some(move record)
+    turn.messages.push(bloody.protocol.encode_ws(.Executing { data: bloody.protocol.Executing { node: .None, display_node: .None, prompt_id: id.clone() } }))
+    r.current = ""
+    r.active = .None
+    r.ended[row] = now
+    if r.release_requested || r.cache.mode == .None { r.free() }
+    else {
+        r.cache.pressure(1024)
+        r.store.retain_cached(r.cache.live_handles())
+    }
+    turn
+}
+
+fn run_step(mutex: std.sync.Mutex<bloody.nodes_core.NodeValueStore>, mut queue: bloody.executor.PromptQueue,
+    row: u64, mut plan: bloody.executor.Scheduler, mut cache: bloody.executor.Cache) -> bool needs { std.sys.Fs } {
+    provide { CoreRunner(mutex) } { queue.tick(row, mut plan, mut cache) }
+}
