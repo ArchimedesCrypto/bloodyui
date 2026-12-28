@@ -1,0 +1,85 @@
+namespace bloody.plugin_host
+
+priv fn quota() -> bloody.plugin_abi.WasmQuota {
+    bloody.plugin_abi.WasmQuota { max_memory_bytes: 8388608, max_fuel: 10000, timeout_ms: 5000,
+        max_output_bytes: 1024, max_concurrent_calls: 1 }
+}
+
+priv fn context() -> Broker {
+    Broker { owner: bloody.plugin_abi.HandleOwner { plugin: 5, invocation: 9 }, handles: bloody.plugin_abi.HandleTable.new() }
+}
+
+priv fn fixture(imported: bool, body: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0,97,115,109,1,0,0,0, 1,10,1,96,5,127,127,127,127,127,1,127]
+    if imported {
+        for v in b"\x02\x1f\x01\x0ebloody_host_v1\x0ctensor.shape\0\0" { b.push(v) }
+    }
+    for v in b"\x03\x02\x01\0\x05\x03\x01\0\x01\x07\x25\x02\x06memory\x02\0\x18bloody_plugin_execute_v1\0" { b.push(v) }
+    b.push(if imported { 1 } else { 0 })
+    b.push(10)
+    b.push((body.len()+2).to_u8())
+    b.push(1)
+    b.push(body.len().to_u8())
+    for v in body { b.push(v) }
+    b
+}
+
+test "Wasm header, import authorization, memory, deadline and infinite loop quotas" {
+    provide { std.sys.Host } {
+        let caps = bloody.plugin_abi.Capabilities {}
+        let q = quota()
+        let broker = context()
+        let bytes = fixture(false, [0,3,64,12,0,11,65,0,11])
+        let m = decode(bytes, q, caps)?
+        assert (try m.execute(mut broker, [], 4)) is .Err(.QuotaExceeded)
+        q.max_memory_bytes = 100
+        assert (try decode(bytes, q, caps)) is .Err(.QuotaExceeded)
+        q = quota()
+        q.timeout_ms = 0
+        assert (try decode(bytes, q, caps)?.execute(mut broker, [], 4)) is .Err(.QuotaExceeded)
+        assert (try decode(fixture(true, [0,65,0,11]), q, caps)) is .Err(.DeniedCapability)
+        bytes[0] = 1
+        assert (try decode(bytes, q, caps)) is .Err(.AbiMismatch)
+    }
+}
+
+test "Wasm imports tensor shape by handle and revokes on return" {
+    provide { std.sys.Host } {
+        let b = fixture(true, [0,32,0,32,1,32,2,32,3,32,4,16,0,11])
+        let m = decode(b, quota(), bloody.plugin_abi.Capabilities { tensor_ops: ["tensor.shape"] })?
+        let broker = context()
+        broker.shapes.push([32,64])
+        let owner = broker.owner
+        let h = broker.handles.issue(owner, bloody.plugin_abi.TENSOR, bloody.plugin_abi.READ, 0)?
+        let req = Vec.filled(20, 0u8)
+        put(mut req, 0, 4, h.kind.to_u64())?
+        put(mut req, 4, 8, h.id)?
+        put(mut req, 12, 4, h.gen.to_u64())?
+        put(mut req, 16, 4, h.issuer_plugin.to_u64())?
+        let reply = m.execute(mut broker, req, 8)?
+        assert reply.status == 0 && little(reply.bytes, 4, 4)? == 64
+        assert (try m.execute(mut broker, req, 8)) is .Err(.StaleHandle)
+        let asset = broker.handles.issue(owner, bloody.plugin_abi.ASSET, bloody.plugin_abi.READ, 31)?
+        assert broker.resolve(asset, bloody.plugin_abi.ASSET)? == 31
+        asset.issuer_plugin = 6
+        assert (try broker.resolve(asset, bloody.plugin_abi.ASSET)) is .Err(.StaleHandle)
+    }
+}
+
+test "compiled Blood Wasm example" {
+    provide { std.sys.Host } {
+        let bad = fixture(false, [0,65,1,64,0,26,65,0,11])
+        let limit = quota()
+        limit.max_memory_bytes = 65536
+        let bounded = decode(bad, limit, bloody.plugin_abi.Capabilities {})?
+        let ctx = context()
+        assert (try bounded.execute(mut ctx, [], 4)) is .Err(.QuotaExceeded)
+        if std.sys.Env.var("BLOODY_PLUGIN_EXAMPLES") is .Some(_) {
+            let b = std.sys.Fs.read("plugins/examples/wasm_math_node/node.wasm")?
+            let m = decode(b, quota(), bloody.plugin_abi.Capabilities {})?
+            let broker = context()
+            let reply = m.execute(mut broker, [17], 1)?
+            assert reply.status == 0 && reply.bytes.len() == 1 && reply.bytes[0] == 238
+        }
+    }
+}

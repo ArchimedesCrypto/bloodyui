@@ -1,0 +1,20 @@
+manifest_version = 1
+[package]
+id = "org.example.gain"
+name = "gain"
+version = "0.1.0"
+license = "MIT"
+[compatibility]
+sdk = 1
+host_abi = 1
+schema = 1
+[runtime]
+kind = "native"
+entry = "node.dll"
+[limits]
+memory_mib = 8
+timeout_ms = 1000
+max_concurrent_calls = 2
+[[nodes]]
+id = "gain"
+schema = "schema.json"

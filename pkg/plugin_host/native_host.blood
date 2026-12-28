@@ -1,0 +1,143 @@
+namespace bloody.plugin_host
+
+pub extern service Loader {
+    fn open(path: [u8]) -> u64 = "bloody_loader_open";
+    fn call(token: u64, op: u32, id: u64, node: [u8], input: [u8],
+        mut output: [u8], mut written: u64) -> u32 = "bloody_loader_call";
+    fn close(token: u64) = "bloody_loader_close";
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostError { InvalidArg, DeniedCapability, QuotaExceeded, StaleHandle, Trap,
+    AbiMismatch, Cancelled, Conflict, BuildFailed }
+
+pub struct Reply { pub status: u32, pub bytes: Vec<u8> = [] }
+
+@derive(Copy, Eq)
+pub enum Operation { Execute, Describe, Cancel, Shutdown }
+
+pub struct Request {
+    pub op: Operation = .Execute
+    pub invocation: u64 = 0
+    pub node: str = ""
+    pub input: Vec<u8> = []
+    pub capacity: u64 = 65536
+}
+
+priv enum Backend { Dynamic(u64), Static(str) }
+
+priv struct Instance {
+    key: u64
+    backend: Backend
+    path: str
+    calls: u64 = 0
+    draining: bool = false
+}
+
+priv struct Libraries {
+    next: u64 = 1
+    entries: Vec<Instance> = []
+}
+
+pub service StaticPlugins {
+    fn dispatch_static(name: str, req: Request) -> Reply
+}
+
+pub layer NoStatic: StaticPlugins {
+    fn dispatch_static(_name: str, _req: Request) -> Reply { Reply { status: 1 } }
+}
+
+pub service Native {
+    fn load(path: str, approved: bool) -> u64 fails { HostError }
+    fn register(name: str, approved: bool) -> u64 fails { HostError }
+    fn invoke(key: u64, req: Request) -> Reply fails { HostError }
+    fn retire(key: u64)
+}
+
+priv fn dispatch(backend: Backend, req: Request) -> Reply needs { Loader, StaticPlugins } {
+    match backend.clone() {
+        .Static(f) => StaticPlugins.dispatch_static(f, req)
+        .Dynamic(token) => {
+            let op: u32 = match req.op { .Execute => 0, .Describe => 1, _ => 2 }
+            let out = Vec.filled(req.capacity, 0u8)
+            let written: u64 = 0
+            let status = Loader.call(token, op, req.invocation, req.node, req.input, mut out, mut written)
+            if status != 0 { return Reply { status } }
+            Reply { status, bytes: out[0..written].to_vec() }
+        }
+    }
+}
+
+priv fn finish(mut libs: Libraries, key: u64, release: bool) -> Option<Backend> {
+    for i in 0..libs.entries.len() {
+        if libs.entries[i].key != key { continue }
+        if release { libs.entries[i].calls -= 1 } else { libs.entries[i].draining = true }
+        if libs.entries[i].draining && libs.entries[i].calls == 0 {
+            let old = libs.entries.remove(i) ?? return .None
+            return .Some(old.backend)
+        }
+        break
+    }
+    .None
+}
+
+priv fn shutdown(old: Option<Backend>) needs { Loader, StaticPlugins } {
+    match old {
+        .Some(.Dynamic(token)) => Loader.close(token)
+        .Some(.Static(f)) => { let _ = StaticPlugins.dispatch_static(f, Request { op: .Shutdown }) }
+        .None => {}
+    }
+}
+
+pub layer NativeHost: Native needs { Loader, StaticPlugins } {
+    let state: std.sync.Mutex<Libraries> = std.sync.Mutex.new(Libraries {})
+
+    fn load(path: str, approved: bool) -> u64 fails { HostError } {
+        if !approved { fail .DeniedCapability }
+        let key = state.with { mut libs =>
+            for entry in libs.entries {
+                if entry.path == path { return 0u64 }
+            }
+            let token = Loader.open(path)
+            if token == 0 { return 0u64 }
+            let id = libs.next
+            libs.next += 1
+            libs.entries.push(Instance { key: id, backend: .Dynamic(token), path: path.clone() })
+            id
+        }
+        if key == 0 { fail .AbiMismatch }
+        key
+    }
+
+    fn register(name: str, approved: bool) -> u64 fails { HostError } {
+        if !approved { fail .DeniedCapability }
+        state.with { mut libs =>
+            let id = libs.next
+            libs.next += 1
+            libs.entries.push(Instance { key: id, backend: .Static(name.clone()), path: "" })
+            id
+        }
+    }
+
+    fn invoke(key: u64, req: Request) -> Reply fails { HostError } {
+        if req.op == .Shutdown || req.capacity > 16777216 { fail .InvalidArg }
+        let selected: Option<Backend> = state.with { mut libs =>
+            for i in 0..libs.entries.len() {
+                if libs.entries[i].key == key && !libs.entries[i].draining {
+                    libs.entries[i].calls += 1
+                    return .Some(libs.entries[i].backend.clone())
+                }
+            }
+            .None
+        }
+        let .Some(backend) = selected else { fail .StaleHandle }
+        let response = dispatch(backend, req)
+        shutdown(state.with { mut libs => finish(mut libs, key, true) })
+        if response.bytes.len() > req.capacity || response.status > 7 { fail .Trap }
+        response
+    }
+
+    fn retire(key: u64) {
+        shutdown(state.with { mut libs => finish(mut libs, key, false) })
+    }
+}

@@ -1,0 +1,91 @@
+namespace bloody.plugin_host
+
+priv layer ExampleStatic: StaticPlugins {
+    fn dispatch_static(name: str, req: Request) -> Reply {
+        if name == "echo" { return Reply { status: 0, bytes: req.input.clone() } }
+        Reply { status: 1 }
+    }
+}
+
+test "retirement waits for the last active native call" {
+    let libs = Libraries {}
+    libs.entries.push(Instance { key: 1, path: "", backend: .Static("echo"), calls: 2 })
+    assert finish(mut libs, 1, false) is .None
+    assert libs.entries[0].draining
+    assert finish(mut libs, 1, true) is .None
+    assert finish(mut libs, 1, true) is .Some(.Static(_))
+    assert libs.entries.is_empty()
+}
+
+test "trusted static package registration and retirement" {
+    provide { Loader, ExampleStatic, NativeHost } {
+        assert (try Native.load("missing.dll", false)) is .Err(.DeniedCapability)
+        assert (try Native.register("echo", false)) is .Err(.DeniedCapability)
+        let key = Native.register("echo", true)?
+        let req = Request { input: [15] }
+        let response = Native.invoke(key, req)?
+        assert response.bytes[0] == 15
+        Native.retire(key)
+        assert (try Native.invoke(key, req)) is .Err(.StaleHandle)
+    }
+}
+
+priv fn example_policy() -> Policy {
+    Policy { versions: bloody.plugin_abi.Compatibility { sdk: "1", host_abi: "1", schema: "1" },
+        host: bloody.plugin_abi.Capabilities {}, admin: bloody.plugin_abi.Capabilities {},
+        user: bloody.plugin_abi.Capabilities {}, authority: bloody.plugin_abi.Capabilities {},
+        ceiling: quota(), staging: "target" }
+}
+
+test "compiled Blood native plugin and atomic reload with pinned old prompt" {
+    provide { std.sys.Host, Loader, NoStatic, NativeHost, AtomicRegistry } {
+        let dirs = scan(["plugins/examples"])?
+        assert dirs.contains(std.path.join("plugins/examples", "native_gain_node"))
+        let temp = std.r#test.TempDir.with_prefix("plugin-host")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for file in ["bloody-node.toml", "schema.json"] {
+            let source = std.sys.Fs.read(std.path.join("plugins/examples/wasm_math_node", file))?
+            std.sys.Fs.write(std.path.join(dir, file), source)?
+        }
+        std.sys.Fs.write(std.path.join(dir, "node.wasm"), fixture(false, [0,65,0,11]))?
+        let _ = Registry.publish([dir.clone()], example_policy())?
+        let old = Registry.pin()?
+        assert (try Registry.publish([dir.clone(), dir.clone()], example_policy())) is .Err(.Conflict)
+        let _ = Registry.publish([], example_policy())?
+        assert Registry.nodes(old)?.contains("math")
+        Registry.release(old)
+        assert (try Registry.nodes(old)) is .Err(.StaleHandle)
+        if std.sys.Env.var("BLOODY_PLUGIN_EXAMPLES") is .Some(_) {
+            let root = "plugins/examples/native_gain_node"
+            let wasm = "plugins/examples/wasm_math_node"
+            let path = std.path.join(root, "node.dll")
+            let key = Native.load(path, true)?
+            let desc = Native.invoke(key, Request { op: .Describe })?
+            assert std.text.from_utf8_slice(desc.bytes)? == "gain"
+            assert Native.invoke(key, Request { op: .Cancel, invocation: 3 })?.status == 0
+            Native.retire(key)
+            let policy = example_policy()
+            assert (try Registry.publish([root.clone()], policy)) is .Err(.DeniedCapability)
+            policy.trusted.push(path)
+            let _ = Registry.publish([root], policy)?
+            let ticket = Registry.pin()?
+            assert (try Registry.publish([wasm.clone(), wasm.clone()], policy)) is .Err(.Conflict)
+            let check = Registry.pin()?
+            assert Registry.nodes(check)?.contains("gain")
+            Registry.release(check)
+            let _ = Registry.publish([wasm], policy)?
+            let fresh = Registry.pin()?
+            let broker = context()
+            let req = Request { input: [12], node: "gain", capacity: 1 }
+            assert Registry.execute(ticket, req, mut broker)?.bytes[0] == 24
+            assert (try Registry.execute(fresh, req, mut broker)) is .Err(.InvalidArg)
+            Registry.release(ticket)
+            assert (try Registry.execute(ticket, req, mut broker)) is .Err(.StaleHandle)
+            req.node = "math"
+            assert Registry.execute(fresh, req, mut broker)?.bytes[0] == 243
+            Registry.release(fresh)
+            let _ = Registry.publish([], policy)?
+        }
+    }
+}

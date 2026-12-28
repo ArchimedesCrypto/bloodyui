@@ -1,0 +1,257 @@
+namespace bloody.plugin_host
+
+priv const MASK: u64 = 4294967295
+
+pub struct Broker {
+    pub handles: bloody.plugin_abi.HandleTable
+    pub owner: bloody.plugin_abi.HandleOwner
+    pub shapes: Vec<Vec<u32>> = []
+}
+
+pub fn Broker.resolve(mut broker: Broker, h: bloody.plugin_abi.OpaqueHandle, kind: u32) -> u64 fails { HostError } {
+    if h.issuer_plugin != broker.owner.plugin { fail .StaleHandle }
+    broker.handles.resolve(broker.owner, h, kind, bloody.plugin_abi.READ) catch {
+        bloody.plugin_abi.HandleError.StaleHandle => fail .StaleHandle
+        _ => fail .DeniedCapability
+    }
+}
+
+pub fn little(data: [u8], at: u64, width: u64) -> u64 fails { HostError } {
+    if at > data.len() || width > 8 || width > data.len() - at { fail .Trap }
+    let value: u64 = 0
+    for i in 0..width { value |= data[at+i].to_u64() << (8*i) }
+    value
+}
+
+pub fn put(mut data: [u8], at: u64, width: u64, value: u64) fails { HostError } {
+    if at > data.len() || width > 8 || width > data.len() - at { fail .Trap }
+    for i in 0..width { data[at+i] = ((value >> (8*i)) & 255).to_u8() }
+}
+
+priv fn pop32(mut stack: Vec<u64>) -> u64 fails { HostError } {
+    (stack.pop() ?? fail .Trap) & MASK
+}
+
+priv fn host_call(mut broker: Broker, mut mem: Vec<u8>, mut stack: Vec<u64>,
+    quota: bloody.plugin_abi.WasmQuota) fails { HostError } {
+    let written = pop32(mut stack)?
+    let cap = pop32(mut stack)?
+    let out = pop32(mut stack)?
+    let size = pop32(mut stack)?
+    let start = pop32(mut stack)?
+    let call = bloody.plugin_abi.WasmCallV1 { request_offset: start.to_u32(), request_len: size.to_u32(),
+        response_offset: out.to_u32(), response_capacity: cap.to_u32(), written_offset: written.to_u32() }
+    if call.validate(mem.len(), quota) != .Ok || size != 20 { fail .InvalidArg }
+    let h = bloody.plugin_abi.OpaqueHandle { kind: little(mem, start, 4)?.to_u32(), id: little(mem, start+4, 8)?,
+        gen: little(mem, start+12, 4)?.to_u32(), issuer_plugin: little(mem, start+16, 4)?.to_u32() }
+    let resource = broker.resolve(h, bloody.plugin_abi.TENSOR)?
+    if resource >= broker.shapes.len() { fail .StaleHandle }
+    let dims = broker.shapes[resource]
+    if dims.len() > 64 || dims.len()*4 > cap { fail .QuotaExceeded }
+    for i in 0..dims.len() { put(mut mem, out+i*4, 4, dims[i].to_u64())? }
+    put(mut mem, written, 4, dims.len()*4)?
+    stack.push(0)
+}
+
+@derive(Copy)
+priv struct Instruction { op: u8, arg: u64 = 0, end: u64 = 0 }
+
+priv fn compile_body(b: [u8], mut locals: Vec<u64>) -> Vec<Instruction> fails { HostError } {
+    if b.len() > 262144 { fail .QuotaExceeded }
+    let p: u64 = 0
+    let groups = index(b, mut p)?
+    for _ in 0..groups {
+        let n = index(b, mut p)?
+        let ty = byte(b, mut p)?
+        if ty != 127 && ty != 126 { fail .Trap }
+        if n + locals.len() > 4096 { fail .QuotaExceeded }
+        for _ in 0..n { locals.push(0) }
+    }
+    let code: Vec<Instruction> = []
+    let open: Vec<u64> = []
+    while p < b.len() {
+        let op = byte(b, mut p)?
+        let ins = Instruction { op }
+        match op {
+            2 | 3 => {
+                if byte(b, mut p)? != 64 { fail .Trap }
+                open.push(code.len())
+            }
+            11 => {
+                if open.is_empty() {
+                    if p != b.len() { fail .Trap }
+                    code.push(ins)
+                    return code
+                }
+                let start = open.pop() ?? fail .Trap
+                code[start].end = code.len()
+            }
+            12 | 13 | 16 | 32 | 33 | 34 => { ins.arg = index(b, mut p)? }
+            40 | 41 | 45 | 47 | 54 | 55 | 58 | 59 => {
+                let _ = index(b, mut p)?
+                ins.arg = index(b, mut p)?
+            }
+            63 | 64 => { if byte(b, mut p)? != 0 { fail .Trap } }
+            65 | 66 => { ins.arg = leb(b, mut p, if op == 65 { 32 } else { 64 }, true)? }
+            0 | 1 | 15 | 26 | 27 | 69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 79 |
+                86 | 90 | 106 | 107 | 108 | 113 | 114 | 115 | 116 | 118 | 124 | 125 | 126 | 167 | 173 => {}
+            _ => fail .Trap
+        }
+        code.push(ins)
+    }
+    fail .Trap
+}
+
+@overflow(wrap)
+priv fn binary(op: u8, left: u64, right: u64) -> u64 fails { HostError } {
+    let a = left & MASK
+    let b = right & MASK
+    match op {
+        106 => (a+b) & MASK
+        107 => (a-b) & MASK
+        108 => (a*b) & MASK
+        113 => a & b
+        114 => a | b
+        115 => a ^ b
+        116 => (a << (b & 31)) & MASK
+        118 => a >> (b & 31)
+        124 => left+right
+        125 => left-right
+        126 => left*right
+        _ => {
+            let yes = match op {
+                70 => a == b
+                71 => a != b
+                72 => (a ^ 2147483648) < (b ^ 2147483648)
+                73 => a < b
+                74 => (a ^ 2147483648) > (b ^ 2147483648)
+                75 => a > b
+                76 => (a ^ 2147483648) <= (b ^ 2147483648)
+                77 => a <= b
+                78 => (a ^ 2147483648) >= (b ^ 2147483648)
+                79 => a >= b
+                86 => left > right
+                90 => left >= right
+                _ => fail .Trap
+            }
+            if yes { 1 } else { 0 }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Label { start: u64, height: u64 }
+
+priv fn run(m: Module, mut broker: Broker, input: [u8], capacity: u64) -> Reply
+    needs { std.sys.Clock } fails { HostError } {
+    let start = std.sys.Clock.now()
+    let q = m.quota
+    if capacity > q.max_output_bytes || q.max_concurrent_calls == 0 ||
+        capacity > m.initial.len() || input.len() > m.initial.len() { fail .QuotaExceeded }
+    let mem = m.initial.clone()
+    let out = 16 + input.len()
+    if out + capacity > mem.len() { fail .QuotaExceeded }
+    for i in 0..input.len() { mem[16+i] = input[i] }
+    put(mut mem, 8, 4, 0)?
+    let locals: Vec<u64> = [16, input.len(), out, capacity, 8]
+    let code = compile_body(m.functions[m.entry], mut locals)?
+    let stack: Vec<u64> = []
+    let labels: Vec<Label> = []
+    let pc: u64 = 0
+    let fuel = q.max_fuel
+    while pc < code.len() {
+        if fuel == 0 || stack.len() > 65536 || (std.sys.Clock.now()-start)/1000000 >= q.timeout_ms {
+            fail .QuotaExceeded
+        }
+        fuel -= 1
+        let ins = code[pc]
+        let op = ins.op
+        let arg = ins.arg
+        pc += 1
+        match op {
+            0 => fail .Trap
+            1 => {}
+            2 | 3 => { labels.push(Label { start: pc-1, height: stack.len() }) }
+            11 => {
+                if labels.is_empty() { break }
+                let label = labels.pop() ?? fail .Trap
+                if stack.len() != label.height { fail .Trap }
+            }
+            12 | 13 => {
+                if op == 13 && pop32(mut stack)? == 0 { continue }
+                if arg > labels.len() { fail .Trap }
+                if arg == labels.len() { break }
+                let target = labels[labels.len()-1-arg]
+                if stack.len() < target.height { fail .Trap }
+                while stack.len() > target.height { let _ = stack.pop() ?? fail .Trap }
+                for _ in 0..(arg+1) { let _ = labels.pop() ?? fail .Trap }
+                pc = if code[target.start].op == 3 { target.start } else { code[target.start].end+1 }
+            }
+            15 => { break }
+            16 => {
+                if arg >= m.imports.len() { fail .Trap }
+                host_call(mut broker, mut mem, mut stack, q)?
+            }
+            26 => { let _ = stack.pop() ?? fail .Trap }
+            27 => {
+                let c = pop32(mut stack)?
+                let b = stack.pop() ?? fail .Trap
+                let a = stack.pop() ?? fail .Trap
+                stack.push(if c == 0 { b } else { a })
+            }
+            32 | 33 | 34 => {
+                if arg >= locals.len() { fail .Trap }
+                if op != 32 { locals[arg] = stack.pop() ?? fail .Trap }
+                if op != 33 { stack.push(locals[arg]) }
+            }
+            40 | 41 | 45 | 47 | 54 | 55 | 58 | 59 => {
+                let width: u64 = match op { 45 | 58 => 1, 47 | 59 => 2, 41 | 55 => 8, _ => 4 }
+                if op >= 54 {
+                    let value = stack.pop() ?? fail .Trap
+                    let addr = pop32(mut stack)? + arg
+                    put(mut mem, addr, width, value)?
+                } else {
+                    let addr = pop32(mut stack)? + arg
+                    stack.push(little(mem, addr, width)?)
+                }
+            }
+            63 => { stack.push(mem.len()/65536) }
+            64 => {
+                let pages = pop32(mut stack)?
+                let old = mem.len()/65536
+                if pages + old > m.pages { fail .QuotaExceeded }
+                for _ in 0..pages {
+                    if (std.sys.Clock.now()-start)/1000000 >= q.timeout_ms { fail .QuotaExceeded }
+                    for _ in 0..65536 { mem.push(0) }
+                }
+                stack.push(old)
+            }
+            65 | 66 => { stack.push(arg) }
+            69 => {
+                let v = pop32(mut stack)?
+                stack.push(if v == 0 { 1 } else { 0 })
+            }
+            167 | 173 => {
+                let v = pop32(mut stack)?
+                stack.push(v)
+            }
+            _ => {
+                let b = stack.pop() ?? fail .Trap
+                let a = stack.pop() ?? fail .Trap
+                stack.push(binary(op, a, b)?)
+            }
+        }
+    }
+    let status = pop32(mut stack)?
+    let n = little(mem, 8, 4)?
+    if status > 7 || n > capacity { fail .Trap }
+    if status != 0 { return Reply { status: status.to_u32() } }
+    Reply { status: 0, bytes: mem[out..(out+n)].to_vec() }
+}
+
+pub fn Module.execute(m: Module, mut broker: Broker, input: [u8], capacity: u64) -> Reply
+    needs { std.sys.Clock } fails { HostError } {
+    let owner = broker.owner
+    defer broker.handles.end_invocation(owner)
+    run(m, mut broker, input, capacity)?
+}

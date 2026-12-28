@@ -1,0 +1,173 @@
+namespace bloody.plugin_host
+
+priv fn byte(b: [u8], mut pos: u64) -> u8 fails { HostError } {
+    if pos >= b.len() { fail .Trap }
+    let value = b[pos]
+    pos += 1
+    value
+}
+
+priv fn leb(b: [u8], mut pos: u64, bits: u64, signed: bool) -> u64 fails { HostError } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while shift < bits {
+        let v = byte(b, mut pos)?.to_u64()
+        let width = std.num.min(bits - shift, 7)
+        let mask = (1u64 << width) - 1
+        let negative = signed && (v & (1u64 << (width - 1))) != 0
+        let padding = if negative { 127 - mask } else { 0 }
+        if (v & (127 - mask)) != padding { fail .Trap }
+        value |= (v & mask) << shift
+        shift += width
+        if v < 128 {
+            if negative && shift < bits {
+                let all = if bits == 32 { 4294967295u64 } else { std.u64.MAX }
+                value |= all - ((1u64 << shift) - 1)
+            }
+            return value
+        }
+    }
+    fail .Trap
+}
+
+priv fn index(b: [u8], mut pos: u64) -> u64 fails { HostError } {
+    leb(b, mut pos, 32, false)?
+}
+
+priv fn name(b: [u8], mut pos: u64) -> str fails { HostError } {
+    let size = index(b, mut pos)?
+    if size > 4096 || pos + size > b.len() { fail .Trap }
+    let start = pos
+    pos += size
+    std.text.from_utf8_slice(b[start..pos]) ?? fail .Trap
+}
+
+priv fn limits(b: [u8], mut pos: u64, max: u64) -> (u64, u64) fails { HostError } {
+    let flags = byte(b, mut pos)?
+    if flags > 1 { fail .Trap }
+    let low = index(b, mut pos)?
+    let high = if flags == 1 { index(b, mut pos)? } else { max }
+    if low > max || high > max { fail .QuotaExceeded }
+    if high < low { fail .Trap }
+    (low, high)
+}
+
+pub struct Module {
+    priv quota: bloody.plugin_abi.WasmQuota
+    priv initial: Vec<u8> = []
+    priv memory_export: bool = false
+    priv pages: u64 = 0
+    priv imports: Vec<str> = []
+    priv functions: Vec<Vec<u8>> = []
+    priv entry: u64 = std.u64.MAX
+}
+
+priv fn read_section(mut m: Module, kind: u8, b: [u8], mut types: Vec<bool>,
+    mut funcs: Vec<u64>, caps: bloody.plugin_abi.Capabilities) fails { HostError } {
+    let p: u64 = 0
+    let count = index(b, mut p)?
+    if count > 65536 { fail .QuotaExceeded }
+    if kind == 5 && count != 1 { fail .Trap }
+    if kind == 10 && count != funcs.len() { fail .Trap }
+    for _ in 0..count {
+        match kind {
+            1 => {
+                if byte(b, mut p)? != 96 { fail .Trap }
+                let args = index(b, mut p)?
+                let valid = args == 5
+                for _ in 0..args {
+                    let ty = byte(b, mut p)?
+                    if ty != 127 { valid = false }
+                    if ty < 124 || ty > 127 { fail .Trap }
+                }
+                let results = index(b, mut p)?
+                if results > 1 { fail .Trap }
+                if results == 0 || byte(b, mut p)? != 127 { valid = false }
+                types.push(valid)
+            }
+            2 => {
+                let module_name = name(b, mut p)?
+                let op = name(b, mut p)?
+                if module_name != bloody.plugin_abi.WASM_MODULE_V1 || byte(b, mut p)? != 0 ||
+                    !bloody.plugin_abi.wasm_imports_v1().contains(op) || !caps.tensor_ops.contains(op) ||
+                    op != "tensor.shape" { fail .DeniedCapability }
+                let ty = index(b, mut p)?
+                if ty >= types.len() || !types[ty] { fail .AbiMismatch }
+                m.imports.push(op)
+            }
+            3 => {
+                let ty = index(b, mut p)?
+                if ty >= types.len() { fail .Trap }
+                funcs.push(ty)
+            }
+            4 => {
+                if count > 1 || byte(b, mut p)? != 112 { fail .Trap }
+                let _ = limits(b, mut p, 4294967295)?
+            }
+            5 => {
+                let (low, high) = limits(b, mut p, std.num.min(m.quota.max_memory_bytes / 65536, 4096))?
+                m.initial = Vec.filled(low * 65536, 0u8)
+                m.pages = high
+            }
+            6 => {
+                if byte(b, mut p)? != 127 || byte(b, mut p)? > 1 || byte(b, mut p)? != 65 { fail .Trap }
+                let _ = leb(b, mut p, 32, true)?
+                if byte(b, mut p)? != 11 { fail .Trap }
+            }
+            7 => {
+                let key = name(b, mut p)?
+                let tag = byte(b, mut p)?
+                let id = index(b, mut p)?
+                if key == "memory" {
+                    if tag != 2 || id != 0 || m.memory_export { fail .AbiMismatch }
+                    m.memory_export = true
+                }
+                if key == bloody.plugin_abi.WASM_EXECUTE_V1 {
+                    if m.entry != std.u64.MAX || tag != 0 || id < m.imports.len() { fail .AbiMismatch }
+                    m.entry = id - m.imports.len()
+                    if m.entry >= funcs.len() || !types[funcs[m.entry]] { fail .AbiMismatch }
+                }
+            }
+            10 => {
+                let size = index(b, mut p)?
+                if size == 0 || p + size > b.len() || b[p + size - 1] != 11 { fail .Trap }
+                m.functions.push(b[p..(p + size)].to_vec())
+                p += size
+            }
+            11 => {
+                if index(b, mut p)? != 0 || byte(b, mut p)? != 65 { fail .Trap }
+                let addr = leb(b, mut p, 32, true)?
+                if byte(b, mut p)? != 11 { fail .Trap }
+                let n = index(b, mut p)?
+                if p + n > b.len() || addr + n > m.initial.len() { fail .Trap }
+                for j in 0..n { m.initial[addr + j] = b[p + j] }
+                p += n
+            }
+            _ => fail .Trap
+        }
+    }
+    if p != b.len() { fail .Trap }
+}
+
+pub fn decode(b: [u8], quota: bloody.plugin_abi.WasmQuota, caps: bloody.plugin_abi.Capabilities) -> Module fails { HostError } {
+    if b.len() > 16777216 { fail .QuotaExceeded }
+    if b.len() < 8 || b[0..8] != b"\0asm\x01\0\0\0" { fail .AbiMismatch }
+    let m = Module { quota }
+    let types: Vec<bool> = []
+    let funcs: Vec<u64> = []
+    let p: u64 = 8
+    let last: u8 = 0
+    while p < b.len() {
+        let kind = byte(b, mut p)?
+        let n = index(b, mut p)?
+        if p + n > b.len() { fail .Trap }
+        if kind != 0 {
+            if kind <= last || kind > 11 || kind is 8 | 9 { fail .Trap }
+            last = kind
+            read_section(mut m, kind, b[p..(p + n)], mut types, mut funcs, caps)?
+        }
+        p += n
+    }
+    if !m.memory_export || m.entry >= m.functions.len() || m.initial.is_empty() { fail .AbiMismatch }
+    m
+}

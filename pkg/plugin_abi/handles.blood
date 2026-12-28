@@ -78,3 +78,5 @@ pub fn HandleTable.end_invocation(mut t: HandleTable, owner: HandleOwner) {
         if t.slots[i].permissions != 0 && t.slots[i].owner == owner { invalidate(mut t, i) }
     }
 }
+
+pub fn HandleTable.new() -> HandleTable { HandleTable {} }

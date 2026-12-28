@@ -1,0 +1,53 @@
+namespace example.gain
+
+@repr(C) @derive(Copy)
+pub struct Info { pub abi: u32, pub size: u32, pub sdk: u32, pub schema: u32 }
+@repr(C) @derive(Copy)
+pub struct Buffer { pub address: u64, pub length: u64 }
+@repr(C) @derive(Copy)
+pub struct Request { pub invocation: u64, pub node: Buffer, pub input: Buffer }
+@repr(C) @derive(Copy)
+pub struct Response { pub output: Buffer, pub written: u64 }
+
+@export("bloody_plugin_query_v1")
+pub fn query(mut info: Info) -> u32 {
+    info = Info { abi: 1, size: 16, sdk: 1, schema: 1 }
+    0
+}
+
+@export("bloody_plugin_init_v1")
+pub fn init(host: Info) -> u32 {
+    if host.abi == 1 && host.size == 16 { 0 } else { 7 }
+}
+
+@export("bloody_plugin_describe_v1")
+pub fn describe(mut resp: Response) -> u32 {
+    if resp.output.length < 4 || resp.output.address == 0 { return 1 }
+    provide { std.Unsafe } {
+        let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(resp.output.address)
+        for i in 0..4 { p.write_at(i, b"gain"[i]) }
+    }
+    resp.written = 4
+    0
+}
+
+@export("bloody_plugin_execute_v1")
+pub fn execute(req: Request, mut resp: Response) -> u32 {
+    if req.input.length != 1 || req.input.address == 0 || resp.output.length < 1 ||
+        resp.output.address == 0 || req.node.length != 4 || req.node.address == 0 { return 1 }
+    provide { std.Unsafe } {
+        let node: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(req.node.address)
+        for i in 0..4 { if node.read_at(i) != b"gain"[i] { return 1 } }
+        let input: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(req.input.address)
+        let output: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(resp.output.address)
+        output.write(std.num.min(input.read().to_u32() * 2, 255).to_u8())
+    }
+    resp.written = 1
+    0
+}
+
+@export("bloody_plugin_cancel_v1")
+pub fn cancel(_invocation: u64) -> u32 { 0 }
+
+@export("bloody_plugin_shutdown_v1")
+pub fn shutdown() -> u32 { 0 }

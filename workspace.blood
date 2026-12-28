@@ -13,6 +13,8 @@ Workspace {
         "pkg/samplers"
         "pkg/schema"
         "pkg/plugin_abi"
+        "pkg/plugin_host"
+        "apps/plugin_worker"
         "pkg/workflow"
         "pkg/graph"
         "pkg/executor"

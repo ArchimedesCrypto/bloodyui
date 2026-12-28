@@ -1,0 +1,9 @@
+namespace example.math
+
+@export("bloody_plugin_execute_v1")
+pub fn execute(input: [u8], mut output: [u8], mut written: u32) -> u32 {
+    if input.len() != 1 || output.is_empty() { return 1 }
+    output[0] = input[0] ^ 255
+    written = 1
+    0
+}
