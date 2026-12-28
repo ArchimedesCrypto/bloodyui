@@ -1,0 +1,419 @@
+namespace bloody.gpu_cuda
+
+priv fn samples(n: u64, period: u64) -> Vec<f32> {
+    let xs: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        xs.push(((i % period).to_f64() - 8.0).to_f32() * 0.125)
+    }
+    xs
+}
+
+priv fn upload_values(xs: [f32], s: CudaStream) -> CudaBuffer needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let b = CudaBuffer.alloc(xs.len() * 4)?
+    errdefer CudaBuffer.free(move b)
+    b.upload(f32_to_le_bytes(xs), s)?
+    b
+}
+
+priv fn compare(out: CudaBuffer, s: CudaStream, expected: [f32]) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let bytes: Vec<u8> = Vec.filled(expected.len() * 4, 0u8)
+    out.download(mut bytes, s)?
+    let actual = le_bytes_to_f32(bytes)
+    for i in 0..expected.len() {
+        assert abs_f32(actual[i] - expected[i]) <= 1e-5 + 1e-4 * abs_f32(expected[i])
+    }
+}
+
+priv fn exact_gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + std.f32.erf(x / std.f32.sqrt(2.0)))
+}
+
+priv fn check_pointwise(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let n: u64 = 323
+    let x = samples(n, 19)
+    let y = samples(n, 13)
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let b = upload_values(y, s)?
+    defer CudaBuffer.free(move b)
+    let out = CudaBuffer.alloc(n * 4)?
+    defer CudaBuffer.free(move out)
+    let ref_values: Vec<f32> = Vec.filled(n, 0.0f32)
+    m.add_f32(s, a, b, out, n)?
+    for i in 0..n { ref_values[i] = x[i] + y[i] }
+    compare(out, s, ref_values)?
+
+    m.mul_f32(s, a, b, out, n)?
+    for i in 0..n { ref_values[i] = x[i] * y[i] }
+    compare(out, s, ref_values)?
+
+    m.scale_f32(s, a, out, n, -0.75)?
+    for i in 0..n { ref_values[i] = x[i] * -0.75 }
+    compare(out, s, ref_values)?
+
+    m.add_bias_2d_f32(s, a, b, out, 19, 17)?
+    for i in 0..n { ref_values[i] = x[i] + y[i % 17] }
+    compare(out, s, ref_values)?
+
+    m.silu_f32(s, a, out, n)?
+    for i in 0..n { ref_values[i] = x[i] / (1.0 + std.f32.exp(-x[i])) }
+    compare(out, s, ref_values)?
+
+    m.gelu_tanh_f32(s, a, out, n)?
+    for i in 0..n { ref_values[i] = 0.5 * x[i] * (1.0 + std.f32.tanh(0.79788456 * (x[i] + 0.044715 * x[i] * x[i] * x[i]))) }
+    compare(out, s, ref_values)?
+
+    m.gelu_exact_f32(s, a, out, n)?
+    for i in 0..n { ref_values[i] = exact_gelu(x[i]) }
+    compare(out, s, ref_values)?
+
+    m.quick_gelu_f32(s, a, out, n)?
+    for i in 0..n { ref_values[i] = x[i] / (1.0 + std.f32.exp(-1.702 * x[i])) }
+    compare(out, s, ref_values)?
+
+    m.geglu_f32(s, a, b, out, n)?
+    for i in 0..n { ref_values[i] = x[i] * exact_gelu(y[i]) }
+    compare(out, s, ref_values)?
+
+    m.swiglu_f32(s, a, b, out, n)?
+    for i in 0..n { ref_values[i] = x[i] * y[i] / (1.0 + std.f32.exp(-y[i])) }
+    compare(out, s, ref_values)?
+
+    assert (try m.cast_f32_to_f16(s, a, a, n)) is .Err(.InvalidBinding)
+    assert (try m.add_f32(s, a, b, out, n + 1)) is .Err(.InvalidShape)
+    assert (try m.add_bias_2d_f32(s, a, b, out, std.u64.MAX, 3)) is .Err(.InvalidShape)
+    assert (try m.group_norm_f32(s, a, b, b, out, 1, 7, 3, 2, 1e-5)) is .Err(.InvalidShape)
+}
+
+priv fn check_casts(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    // Exact encodings including signed zero and two ties rounded to even.
+    let x: [f32; 7] = [0.0, -0.0, 1.0, -2.5, 0.125, 1.00048828125, 1.00390625]
+    let half: [u16; 7] = [0, 32768, 15360, 49408, 12288, 15360, 15364]
+    let bf: [u16; 7] = [0, 32768, 16256, 49184, 15872, 16256, 16256]
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let packed = CudaBuffer.alloc(14)?
+    defer CudaBuffer.free(move packed)
+    let out = CudaBuffer.alloc(28)?
+    defer CudaBuffer.free(move out)
+    let bytes: Vec<u8> = Vec.filled(14, 0u8)
+    let expanded: Vec<u8> = Vec.filled(28, 0u8)
+    for mode in 0..2 {
+        if mode == 0 {
+            m.cast_f32_to_f16(s, a, packed, 7)?
+            m.cast_f16_to_f32(s, packed, out, 7)?
+        } else {
+            m.cast_f32_to_bf16(s, a, packed, 7)?
+            m.cast_bf16_to_f32(s, packed, out, 7)?
+        }
+        packed.download(mut bytes, s)?
+        out.download(mut expanded, s)?
+        let actual = le_bytes_to_f32(expanded)
+        for i in 0..7 {
+            let bits = bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)
+            let expected = if mode == 0 { half[i] } else { bf[i] }
+            assert bits == expected
+            let value = if i == 5 || (i == 6 && mode == 1) { 1.0f32 } else { x[i] }
+            assert actual[i].to_bits() == value.to_bits()
+        }
+    }
+}
+
+test "P0 CUDA live parity and module cache" {
+    provide { std.sys.Host, CudaSys } {
+        let ctx = CudaContext.open(0)?
+        defer CudaContext.close(move ctx)
+        let s = CudaStream.open()?
+        defer CudaStream.close(move s)
+        let ptx = std.sys.Fs.read("target/p0_kernels_sm86.ptx")?
+        let cache = PipelineCache.open()
+        defer PipelineCache.close(move cache)
+        let (first, hit) = cache.acquire(ptx, .AddF32, "nvcc")?
+        assert !hit
+        cache.release(move first)
+        let (m, reused) = cache.acquire(ptx, .AddF32, "nvcc")?
+        defer CudaModule.unload(move m)
+        assert reused
+        run_parity(m, s)?
+        s.sync()?
+        let (before, _) = ctx.mem_info()?
+        for _ in 0..4 { run_parity(m, s)? }
+        s.sync()?
+        let (after, _) = ctx.mem_info()?
+        assert after >= before
+        let fallback = std.sys.Fs.read("target/p0_kernels_compute80.ptx")?
+        let (portable, fallback_hit) = cache.acquire(fallback, .AddF32, "nvcc")?
+        assert !fallback_hit
+        errdefer CudaModule.unload(move portable)
+        run_parity(portable, s)?
+        cache.release(move portable)
+    }
+}
+
+priv fn run_parity(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    check_pointwise(m, s)?
+    check_casts(m, s)?
+    check_gemm(m, s)?
+    check_reductions(m, s)?
+    check_attention(m, s, false, 7)?
+    check_attention(m, s, true, 7)?
+    check_attention(m, s, false, 129)?
+    check_conv(m, s, true)?
+    check_conv(m, s, false)?
+    check_spatial(m, s)?
+}
+
+priv fn check_gemm(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let rows: u64 = 17
+    let cols: u64 = 19
+    let inner: u64 = 21
+    let x = samples(2 * rows * inner, 23)
+    let y = samples(2 * inner * cols, 17)
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let b = upload_values(y, s)?
+    defer CudaBuffer.free(move b)
+    let out = CudaBuffer.alloc(2 * rows * cols * 4)?
+    defer CudaBuffer.free(move out)
+    let expected: Vec<f32> = Vec.new()
+    for batch in 0..2 {
+        for r in 0..rows {
+            for c in 0..cols {
+                let sum: f32 = 0.0
+                for k in 0..inner {
+                    sum += x[(batch * rows + r) * inner + k] * y[(batch * inner + k) * cols + c]
+                }
+                expected.push(sum)
+            }
+        }
+    }
+    m.batched_matmul_f32(s, a, b, out, 2, rows, cols, inner)?
+    compare(out, s, expected)?
+    m.matmul_tiled_f32(s, a, b, a, out, rows, cols, inner, GemmOptions { use_bias: false, transpose_b: false })?
+    compare(out, s, expected[0..(rows * cols)])?
+    for r in 0..rows {
+        for c in 0..cols {
+            let sum = x[c]
+            for k in 0..inner { sum += x[r * inner + k] * y[c * inner + k] }
+            expected[r * cols + c] = sum
+        }
+    }
+    m.matmul_tiled_f32(s, a, b, a, out, rows, cols, inner, GemmOptions { use_bias: true, transpose_b: true })?
+    compare(out, s, expected[0..(rows * cols)])?
+}
+
+priv fn cpu_norm(x: [f32], w: [f32], bias: [f32], width: u64, channels: u64, spatial: u64, rms: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for row in 0..(x.len() / width) {
+        let mean: f32 = 0.0
+        let base = row * width
+        if !rms {
+            for i in 0..width { mean += x[base + i] }
+            mean = mean / width.to_f32()
+        }
+        let variance: f32 = 0.0
+        for i in 0..width {
+            let v = x[base + i] - mean
+            variance += v * v
+        }
+        let denom = std.f32.sqrt(variance / width.to_f32() + 1e-5)
+        for i in 0..width {
+            let c = (base + i) / spatial % channels
+            let shift = if rms { 0.0f32 } else { bias[c] }
+            out.push((x[base + i] - mean) / denom * w[c] + shift)
+        }
+    }
+    out
+}
+
+priv fn cpu_softmax(x: [f32]) -> Vec<f32> {
+    let mx = x[0]
+    for v in x { if v > mx { mx = v } }
+    let sum: f32 = 0.0
+    for v in x { sum += std.f32.exp(v - mx) }
+    let out: Vec<f32> = Vec.new()
+    for v in x { out.push(std.f32.exp(v - mx) / sum) }
+    out
+}
+
+priv fn check_reductions(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let width: u64 = 259
+    let n = 4 * width
+    let x = samples(n, 23)
+    let w = samples(width, 13)
+    let bias = samples(width, 11)
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let weight = upload_values(w, s)?
+    defer CudaBuffer.free(move weight)
+    let b = upload_values(bias, s)?
+    defer CudaBuffer.free(move b)
+    let out = CudaBuffer.alloc(n * 4)?
+    defer CudaBuffer.free(move out)
+    m.layer_norm_f32(s, a, weight, b, out, 4, width, 1e-5)?
+    compare(out, s, cpu_norm(x, w, bias, width, width, 1, false))?
+    m.rms_norm_f32(s, a, weight, out, 4, width, 1e-5)?
+    compare(out, s, cpu_norm(x, w, bias, width, width, 1, true))?
+    m.group_norm_f32(s, a, weight, b, out, 2, 14, 37, 2, 1e-5)?
+    compare(out, s, cpu_norm(x, w, bias, width, 14, 37, false))?
+    let logits: Vec<f32> = Vec.new()
+    for v in x { logits.push(1000.0 + v) }
+    a.upload(f32_to_le_bytes(logits), s)?
+    m.softmax_last_dim_f32(s, a, out, 4, width)?
+    let expected: Vec<f32> = Vec.new()
+    for row in 0..4 {
+        let probs = cpu_softmax(logits[(row * width)..((row + 1) * width)])
+        for p in probs { expected.push(p) }
+    }
+    compare(out, s, expected)?
+}
+
+priv fn check_attention(m: CudaModule, s: CudaStream, causal: bool, depth: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let queries: u64 = 35
+    let keys: u64 = 37
+    let q = samples(2 * queries * depth, 23)
+    let k = samples(2 * keys * depth, 17)
+    let v = samples(2 * keys * depth, 13)
+    let dq = upload_values(q, s)?
+    defer CudaBuffer.free(move dq)
+    let dk = upload_values(k, s)?
+    defer CudaBuffer.free(move dk)
+    let dv = upload_values(v, s)?
+    defer CudaBuffer.free(move dv)
+    let out = CudaBuffer.alloc(q.len() * 4)?
+    defer CudaBuffer.free(move out)
+    m.sdpa_f32(s, dq, dk, dv, out, 2, queries, keys, depth, causal)?
+    let expected: Vec<f32> = Vec.new()
+    for h in 0..2 {
+        for r in 0..queries {
+            let count = if causal { r + 1 } else { keys }
+            let scores: Vec<f32> = Vec.new()
+            for j in 0..count {
+                let dot: f32 = 0.0
+                for d in 0..depth {
+                    dot += q[(h * queries + r) * depth + d] * k[(h * keys + j) * depth + d]
+                }
+                scores.push(dot / std.f32.sqrt(depth.to_f32()))
+            }
+            let probs = cpu_softmax(scores)
+            for d in 0..depth {
+                let sum: f32 = 0.0
+                for j in 0..count { sum += probs[j] * v[(h * keys + j) * depth + d] }
+                expected.push(sum)
+            }
+        }
+    }
+    compare(out, s, expected)?
+}
+
+priv fn check_conv(m: CudaModule, s: CudaStream, use_bias: bool) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let c = Conv2d { batches: 2, inputs: 2, height: 5, width: 7, outputs: 3,
+        kernel_h: 3, kernel_w: 2, stride: 2, padding: 1 }
+    let x = samples(140, 21)
+    let weights = samples(36, 13)
+    let bias = samples(3, 17)
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let w = upload_values(weights, s)?
+    defer CudaBuffer.free(move w)
+    let b = upload_values(bias, s)?
+    defer CudaBuffer.free(move b)
+    let out = CudaBuffer.alloc(72 * 4)?
+    defer CudaBuffer.free(move out)
+    m.conv2d_nchw_f32(s, a, w, b, out, c, use_bias)?
+    let expected: Vec<f32> = Vec.new()
+    for batch in 0..2 {
+        for channel in 0..3 {
+            for row in 0..3 {
+                for col in 0..4 {
+                    let sum = if use_bias { bias[channel] } else { 0.0f32 }
+                    for input in 0..2 {
+                        for r in 0..3 {
+                            for j in 0..2 {
+                                let y = row * 2 + r
+                                let z = col * 2 + j
+                                if y > 0 && y <= 5 && z > 0 && z <= 7 {
+                                    let pixel = (batch * 2 + input) * 35 + (y - 1) * 7 + z - 1
+                                    let weight = (channel * 2 + input) * 6 + r * 2 + j
+                                    sum += x[pixel] * weights[weight]
+                                }
+                            }
+                        }
+                    }
+                    expected.push(sum)
+                }
+            }
+        }
+    }
+    compare(out, s, expected)?
+}
+
+priv fn interp_axis(i: u64, src: u64, dst: u64) -> (u64, u64, f32) {
+    let coord = (i.to_f32() + 0.5) * src.to_f32() / dst.to_f32() - 0.5
+    if coord <= 0.0 { return (0, 0, 0.0) }
+    if coord >= (src - 1).to_f32() { return (src - 1, src - 1, 0.0) }
+    let lo = coord.to_u64()
+    (lo, lo + 1, coord - lo.to_f32())
+}
+
+priv fn check_spatial(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let x = samples(30, 19)
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let out = CudaBuffer.alloc(2 * 7 * 9 * 4)?
+    defer CudaBuffer.free(move out)
+    let nearest: Vec<f32> = Vec.new()
+    let linear_values: Vec<f32> = Vec.new()
+    for plane in 0..2 {
+        let base = plane * 15
+        for y in 0..7 {
+            let (y0, y1, dy) = interp_axis(y, 3, 7)
+            for col in 0..9 {
+                nearest.push(x[base + (y * 3 / 7) * 5 + col * 5 / 9])
+                let (x0, x1, dx) = interp_axis(col, 5, 9)
+                let top = x[base + y0 * 5 + x0] * (1.0 - dx) + x[base + y0 * 5 + x1] * dx
+                let bottom = x[base + y1 * 5 + x0] * (1.0 - dx) + x[base + y1 * 5 + x1] * dx
+                linear_values.push(top + (bottom - top) * dy)
+            }
+        }
+    }
+    m.upsample_nearest_2d_f32(s, a, out, 2, 3, 5, 7, 9)?
+    compare(out, s, nearest)?
+    m.upsample_bilinear_2d_f32(s, a, out, 2, 3, 5, 7, 9)?
+    compare(out, s, linear_values)?
+
+    let tokens: [u32; 5] = [5, 2, 0, 6, 2]
+    let bytes = std.bytes.Bytes.new()
+    let gathered: Vec<f32> = Vec.new()
+    for id in tokens {
+        bytes.push_u32_le(id)
+        for j in 0..5 {
+            gathered.push(if id < 6 { x[id.to_u64() * 5 + j] } else { 0.0f32 })
+        }
+    }
+    let ids = CudaBuffer.alloc(bytes.len())?
+    defer CudaBuffer.free(move ids)
+    ids.upload(bytes, s)?
+    m.embedding_gather_f32(s, a, ids, out, 5, 6, 5)?
+    compare(out, s, gathered)?
+}
+
+test "P0 BLAKE3 key separation and atomic disk cache repair" {
+    provide { std.sys.Host } {
+        let ptx = std.sys.Fs.read("target/p0_kernels_compute80.ptx")?
+        let kernel = kernel_spec(.AddF32)
+        let tag = "test-driver/nvcc"
+        let key = pipeline_key(ptx, kernel, 8, 6, tag)
+        assert key.len() == 64
+        assert key != pipeline_key(ptx, kernel_spec(.MulF32), 8, 6, tag)
+        assert key != pipeline_key(ptx, kernel, 8, 0, tag)
+        assert key != pipeline_key(ptx, kernel, 8, 6, "updated")
+        assert key != pipeline_key(ptx[1..ptx.len()], kernel, 8, 6, tag)
+        let changed = kernel_spec(.AddF32)
+        changed.dtypes = "f16,f16->f16"
+        assert key != pipeline_key(ptx, changed, 8, 6, tag)
+        std.sys.Fs.write_atomic("target/$key.ptx", [0u8])?
+        assert !persist_pipeline("target", ptx, kernel, 8, 6, tag)?
+        assert persist_pipeline("target", ptx, kernel, 8, 6, tag)?
+    }
+}

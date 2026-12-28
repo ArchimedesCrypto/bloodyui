@@ -23,6 +23,8 @@ Package {
             "bloody_cuda_module_unload",
             "bloody_cuda_launch_vec_add",
             "bloody_cuda_launch_matmul",
+            "bloody_cuda_launch_p0",
+            "bloody_cuda_cache_device",
             "bloody_cuda_stream_create",
             "bloody_cuda_stream_destroy",
             "bloody_cuda_stream_sync",
