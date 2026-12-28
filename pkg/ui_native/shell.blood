@@ -4,6 +4,9 @@ pub struct BackendReply {
     pub job: str = ""
     pub message: str
     pub memory: str = ""
+    pub running: bool = false
+    pub frames: Vec<Vec<u8>> = []
+    pub outputs: Vec<str> = []
 }
 
 pub service DocumentFiles {
@@ -12,6 +15,7 @@ pub service DocumentFiles {
 }
 
 pub service DesktopBackend {
+    fn advance() -> BackendReply
     fn dispatch(network: bool, prompt: str, interrupt: str) -> BackendReply
 }
 
@@ -35,7 +39,11 @@ pub struct Desktop {
     priv dropdown: str = ""
     priv search: str = ""
     priv message: str = "Ready"
-    priv memory: str = "VRAM unavailable"
+    pub memory: str = "VRAM unavailable"
+    pub running: bool = false
+    pub outputs: Vec<str> = []
+    pub models: Vec<str> = []
+    priv display: ui.ImageId = ui.ImageId.none()
     priv log: Vec<str> = []
     priv tabs: Vec<WorkflowDocument> = []
     priv histories: Vec<History> = []
@@ -80,9 +88,23 @@ priv fn rebuild(mut app: Desktop) {
     if app.editor.zoom >= 0.2 { highlight_ports(mut app) }
 }
 
-pub fn desktop() -> Desktop fails { bloody.schema.DuplicateNode } {
-    let schemas = bloody.schema.core_catalog(bloody.schema.Tier0Files {})?
+pub struct Inventory {
+    pub checkpoints: Vec<str> = []
+    pub diffusion_models: Vec<str> = []
+    pub text_encoders: Vec<str> = []
+    pub vae: Vec<str> = []
+    pub loras: Vec<str> = []
+}
+
+pub fn desktop(files: Inventory = Inventory {}) -> Desktop fails { bloody.schema.DuplicateNode } {
+    let schemas = bloody.schema.core_catalog(bloody.schema.Tier0Files {
+        checkpoints: files.checkpoints.clone(), diffusion_models: files.diffusion_models.clone(),
+        text_encoders: files.text_encoders.clone(), vae: files.vae.clone(), loras: files.loras.clone()
+    })?
     let app = Desktop { schemas: move schemas, preview: previews(0, [1, 2, 3], bloody.preview_bridge.PreviewCaps {}) }
+    for list in [files.checkpoints.clone(), files.diffusion_models.clone(), files.text_encoders.clone(), files.vae.clone(), files.loras.clone()] {
+        for name in list { app.models.push(name.clone()) }
+    }
     if bloody.schema.object_info(app.schemas) is .Object { keys, .. } {
         for i in 0..keys.len() { app.names.push(keys.get(i).clone()) }
     }
@@ -191,15 +213,19 @@ priv fn file_action(mut a: Desktop, save: bool) needs { DocumentFiles } {
 }
 
 priv fn submit(mut a: Desktop, stop: bool) needs { DesktopBackend } {
+    if a.running && !stop { a.message = "Interrupt the active workflow first"; return }
     let prompt = a.doc.api() ?? ""
     if !stop && prompt.is_empty() { a.message = "Invalid workflow"; return }
     let id = if stop { a.execution.job.clone() } else { "" }
     if stop && id.is_empty() { a.message = "No active job"; return }
     let reply = DesktopBackend.dispatch(a.preview.remote, prompt, id)
+    a.running = reply.running
     a.message = reply.message.clone()
     if !reply.memory.is_empty() { a.memory = reply.memory.clone() }
     a.log.push(a.message.clone())
-    if !reply.job.is_empty() && !stop && a.execution.preview.is_none() {
+    if !reply.job.is_empty() && !stop {
+        let _ = a.preview.retire(mut a.execution, a.preview.serial)
+        a.outputs = []
         a.execution = submitted(prompt, reply.job)
         for n in a.doc.nodes {
             a.execution.progress.insert(n.id, Progress { status: "Queued", fraction: 0.0 })
@@ -257,7 +283,12 @@ priv fn update(mut a: Desktop, msg: Action) {
             a.editor.selection.clear()
         }
         .Remote => {
-            if a.preview.switch_mode(mut a.execution, !a.preview.remote, 0) { a.execution = ExecutionSession {} }
+            if a.running { a.message = "Interrupt the active workflow first"; return }
+            if a.preview.switch_mode(mut a.execution, !a.preview.remote, a.preview.serial) {
+                a.execution = ExecutionSession {}
+                a.memory = "VRAM unavailable"
+                a.message = "Ready"
+            }
         }
         .Queue => a.pending = .Some(false)
         .Interrupt => a.pending = .Some(true)

@@ -2,6 +2,8 @@ namespace bloody.ui_native
 
 pub struct EmbeddedPreviewSession {
     pub pool: bloody.preview_bridge.PreviewRing
+    priv frames: [Option<image.Image>; 3] = [.None, .None, .None]
+    pub serial: u64 = 0
     priv local: bloody.preview_bridge.PreviewMode
     pub remote: bool = false
 }
@@ -11,12 +13,16 @@ pub fn previews(device: u64, handles: [u64; 3], caps: bloody.preview_bridge.Prev
 }
 
 pub fn EmbeddedPreviewSession.diagnostic(s: EmbeddedPreviewSession) -> str {
-    if s.remote { return "Remote encoded" }
-    match s.local {
-        .SharedGpuTexture => "Shared GPU texture"
-        .GpuConvertShared => "GPU convert + shared"
-        .PooledStaging => "Pooled staging"
-        .RemoteEncoded => "Remote encoded"
+    if s.remote { return "RemoteEncoded" }
+    mode_name(s.local)
+}
+
+priv fn mode_name(mode: bloody.preview_bridge.PreviewMode) -> str {
+    match mode {
+        .SharedGpuTexture => "SharedGpuTexture"
+        .GpuConvertShared => "GpuConvertShared"
+        .PooledStaging => "PooledStaging"
+        .RemoteEncoded => "RemoteEncoded"
     }
 }
 
@@ -48,5 +54,35 @@ pub fn preview_smoke() -> bool {
         if !s.pool.publish(ticket, i) { return false }
     }
     s.pool.dropped == 1 && s.present(mut job, 4) && s.switch_mode(mut job, true, 1) &&
-        job.preview.is_none() && s.diagnostic() == "Remote encoded"
+        job.preview.is_none() && s.diagnostic() == "RemoteEncoded"
+}
+
+// replace_image copies pixels synchronously before the next tick retires a lease.
+pub fn Desktop.consume(mut a: Desktop, move reply: BackendReply) -> bool {
+    a.running = reply.running
+    a.message = reply.message.clone()
+    if !reply.memory.is_empty() { a.memory = reply.memory.clone() }
+    if !a.running { a.log.push(a.message.clone()) }
+    for path in reply.outputs { a.outputs.push(path.clone()); a.log.push(path.clone()) }
+    if a.preview.remote || reply.frames.is_empty() { return false }
+    for bytes in reply.frames {
+        let frame = image.decode(bytes, image.Caps { max_pixels: 16777216 }) ?? continue
+        let .Some(slot) = a.preview.pool.reserve(a.preview.serial, a.preview.serial) else { continue }
+        a.preview.frames[slot.slot()] = .Some(move frame)
+        a.preview.serial += 1
+        if !a.preview.pool.publish(slot, a.preview.serial) { return false }
+    }
+    let changed = false
+    while a.preview.pool.acquire(a.preview.serial) is .Some(next) {
+        if !a.preview.retire(mut a.execution, a.preview.serial) { return false }
+        a.execution.preview = .Some(next)
+        changed = true
+    }
+    changed
+}
+
+pub fn Desktop.probe(a: Desktop, offscreen: bool) -> str needs { bloody.preview_bridge.Native } {
+    let .Some(lease) = a.execution.preview else { return "Missing preview" }
+    let .Some(frame) = a.preview.frames[lease.slot()] else { return "Missing frame" }
+    mode_name(bloody.preview_bridge.probe(frame.w, frame.h, frame.pixels, offscreen))
 }

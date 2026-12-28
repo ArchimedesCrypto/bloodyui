@@ -1,0 +1,84 @@
+namespace bloody.desktop
+
+// Three real HTTP requests on an ephemeral loopback socket. Keep the fixture
+// independent of the server package and feed the received bytes to a fresh engine.
+priv fn exchange(listener: std.os.Fd, mut engine: bloody.runtime.EngineRuntime, post: bool) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
+    for i in 0..5000 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                if e.kind != .WouldBlock { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        let socket = http.Socket.from_fd(move fd) ?? return false
+        defer socket.close_before(deadline)
+        let raw = std.bytes.Bytes.new()
+        let end = 0u64
+        loop {
+            if raw.len() > 65536 { return false }
+            let n = socket.read(mut raw, 4096, deadline) ?? return false
+            if n == 0 { return false }
+            let split = std.bytes.find(raw.view_of(), 0, raw.len(), "\r\n\r\n")
+            if split < raw.len() { end = split+4; break }
+        }
+        let head = http.parse_head(raw.view_of(), end) ?? return false
+        let path = http.path(raw.view_of(), head)
+        let reply = "{}"
+        if post {
+            if path != "/api/prompt" || head.method != .Post || head.content_length > 65536 { return false }
+            let total = end+head.content_length
+            while raw.len() < total {
+                let got = socket.read(mut raw, total-raw.len(), deadline) ?? return false
+                if got == 0 { return false }
+            }
+            let body = std.text.from_utf8_slice(raw.view_of()[end..total]) ?? return false
+            let request = std.json.Value.parse(body) ?? return false
+            let .Some(graph) = request.get_view("prompt") else { return false }
+            let expected = std.json.Value.parse(bloody.runtime.sample_prompt()) ?? return false
+            if graph.encode() != expected.encode() { return false }
+            let job = engine.submit_prompt(body, "unexpected", 1) ?? return false
+            reply = std.json.encode(job)
+        } else if path != "/api/features" { return false }
+        socket.write_all("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\n\r\n$reply", deadline) ?? return false
+        return true
+    }
+    false
+}
+
+priv fn serve(listener: std.os.Fd, output: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let engine = bloody.runtime.EngineRuntime.new([]) ?? return ""
+    engine.store.roots.output = output.clone()
+    if !exchange(listener, mut engine, false) || !exchange(listener, mut engine, true) { return "" }
+    if !exchange(listener, mut engine, false) { return "" }
+    for i in 0..128 {
+        let turn = engine.tick(i+2)
+        if turn.record.is_some() { return output_paths(turn, output).get(0) ?? "" }
+    }
+    ""
+}
+
+fn loopback(prompt: str, output: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots } {
+    let listener = http.listen_on(http.LOOPBACK, 0) ?? return ""
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? return ""
+    let port = std.sys.Net.local_port(listener) ?? return ""
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let id = "01234567-89ab-4def-8012-3456789abcde"
+    let (accepted, path) = scope {
+        let task: std.tasks.Task<str, std.tasks.NoError> = fork { serve(listener, output) }
+        let sent = provide { http.LiteralLookup, http.ClientFetch(config),
+            bloody.client.LiveTransport("http://127.0.0.1:$port"), bloody.client.RemoteSession("desktop") } {
+            (try bloody.client.RemoteControl.connect()).is_ok() &&
+            (bloody.client.submit_json(prompt, id) ?? "") == id &&
+            (try bloody.client.RemoteControl.connect()) is .Ok(next) && next.generation == 2 &&
+            (try bloody.client.RemoteControl.receive_text(1, "{}")) is .Err(.StaleConnection) &&
+            bloody.client.RemoteControl.prompt_state(id) == .Some(.Accepted)
+        }
+        (sent, std.tasks.Task.join_ok<str>(move task))
+    }
+    if accepted { path } else { "" }
+}

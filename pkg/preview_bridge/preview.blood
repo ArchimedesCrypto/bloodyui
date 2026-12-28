@@ -36,6 +36,8 @@ pub struct PreviewLease {
     pub ready_fence: u64 = 0
 }
 
+pub fn PreviewLease.slot(lease: PreviewLease) -> u64 { lease.index }
+
 @derive(Copy)
 priv struct Slot {
     state: State = .Free

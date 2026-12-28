@@ -184,6 +184,9 @@ priv fn draw_desktop(a: Desktop, mut v: ui.View<Action>) {
                     })
                     v.field("search", "Search nodes", a.search, ui.FieldSpec {}, |move q| { Action.Search(move q) })
                     v.scroll("nodes", ui.Box { h: .Fill, gap: 4.0 }, |mut v| {
+                        if a.category == "model" {
+                            for name in palette(a.models, a.search) { v.label(name) }
+                        }
                         for name in palette(a.names, a.search) {
                             if !a.category.is_empty() {
                                 let .Some(schema) = a.schemas.lookup(name) else { continue }
@@ -209,6 +212,10 @@ priv fn draw_desktop(a: Desktop, mut v: ui.View<Action>) {
             })
             if a.editor.inspector {
                 v.col("side", ui.Box { w: .Fixed(270.0), h: .Fill, style: panel, gap: 8.0 }, |mut v| {
+                    if a.execution.preview is .Some(lease) && a.preview.frames[lease.slot()] is .Some(frame) && !a.display.is_none() {
+                        let scale = 224.0 / std.f32.max(frame.w.to_f32(), frame.h.to_f32())
+                        v.image("preview", ui.Size { w: frame.w.to_f32()*scale, h: frame.h.to_f32()*scale }, a.display)
+                    }
                     v.row("sections", ui.Box { gap: 4.0 }, |mut v| {
                         v.button("node", "Node", .Section(0))
                         v.button("mask", "Mask", .Section(1))
@@ -238,7 +245,7 @@ priv fn draw_desktop(a: Desktop, mut v: ui.View<Action>) {
     })
 }
 
-pub fn run_desktop(move app: Desktop) -> u8 needs { ui.WindowHost, DesktopBackend, DocumentFiles } {
+pub fn run_desktop(move app: Desktop) -> u8 needs { ui.WindowHost, DesktopBackend, DocumentFiles, bloody.preview_bridge.Native } {
     let window = ui.Window.open(1440.0, 900.0, "bloodyUI", .Dark, .Standard {})
     if !window.is_open() { return 2 }
     defer window.close()
@@ -258,6 +265,17 @@ pub fn run_desktop(move app: Desktop) -> u8 needs { ui.WindowHost, DesktopBacken
             submit(mut app, stop)
             scene.invalidate()
         }
+        if app.running {
+            if app.consume(DesktopBackend.advance()) && app.execution.preview is .Some(lease) &&
+                app.preview.frames[lease.slot()] is .Some(frame) {
+                if app.preview.serial == 1 {
+                    let capability = app.probe(false)
+                    app.log.push("D3D12/CUDA $capability, window ${app.preview.diagnostic()}")
+                }
+                app.display = window.replace_image(app.display, frame.pixels, frame.w.to_u64(), frame.h.to_u64())
+            }
+            scene.invalidate()
+        }
     }
     0
 }
@@ -265,8 +283,10 @@ pub fn run_desktop(move app: Desktop) -> u8 needs { ui.WindowHost, DesktopBacken
 pub fn headless(mut app: Desktop) -> bool {
     let scene = ui.Scene.open<Action>(4096, 1440.0, 900.0)
     let shell = ui.FakeShell {}
+    if app.execution.preview is .Some(lease) { app.display = ui.ImageId { raw: lease.tex_handle.to_u32() } }
     scene.prefer(.Instant)
     let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_desktop)
+    if app.execution.preview.is_some() && scene.rect_of(ui.Id.root().child("root").child("main").child("side").child("preview")).is_none() { return false }
     if scene.slab.shown.tris.is_empty() { return false }
     let id = ui.Id.root().child("root").child("top").child("new")
     let .Some(r) = scene.rect_of(id) else { return false }

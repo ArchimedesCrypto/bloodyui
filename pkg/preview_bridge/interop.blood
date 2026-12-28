@@ -1,0 +1,90 @@
+namespace bloody.preview_bridge
+
+pub shareable extern service Native {
+    fn windows() -> i32 = "bloody_preview_windows";
+    fn open(w: u32, h: u32, offscreen: u32, mut pool: u64) -> i32 = "bloody_preview_open";
+    fn handle(pool: u64, index: u32) -> u64 = "bloody_preview_handle";
+    fn write(pool: u64, texture: u64, @ptr rgba: [u8], size: u64) -> u64 = "bloody_preview_write";
+    fn verify(pool: u64, texture: u64, @ptr rgba: [u8], size: u64) -> i32 = "bloody_preview_verify";
+    fn close(pool: u64) -> i32 = "bloody_preview_close";
+}
+
+pub linear struct PreviewInterop {
+    priv native: u64
+    priv ring: PreviewRing
+    priv ready: u64 = 0
+    priv status: i32
+}
+
+pub fn PreviewInterop.open(w: u32, h: u32, offscreen: bool = false) -> PreviewInterop needs { Native } {
+    let id = 0u64
+    let status = Native.open(w, h, if offscreen { 1 } else { 0 }, mut id)
+    let handles = if status == 1 {
+        [Native.handle(id, 0), Native.handle(id, 1), Native.handle(id, 2)]
+    } else { [1u64, 2u64, 3u64] }
+    PreviewInterop { native: id, ring: PreviewRing.new(id, handles), status }
+}
+
+pub fn PreviewInterop.close(move p: PreviewInterop) -> bool needs { Native } {
+    let PreviewInterop { native, ring: _, ready: _, status: _ } = move p
+    Native.close(native) == 0
+}
+
+pub fn PreviewInterop.mode(p: PreviewInterop) -> PreviewMode {
+    choose_mode(PreviewCaps { same_adapter: p.status != 0, import_ok: p.status == 1 && p.ready > 0 })
+}
+
+/// Producer completion is checked on the D3D12 side before publication.
+/// The consumer must supply its completed display fence before reuse.
+pub fn PreviewInterop.upload(mut p: PreviewInterop, rgba: [u8], done: u64) -> bool needs { Native } {
+    if p.status != 1 { return false }
+    let .Some(slot) = p.ring.reserve(p.ready, done) else { return false }
+    let fence = Native.write(p.native, slot.tex_handle, rgba, rgba.len)
+    if fence == 0 { p.status = -1; return false }
+    p.ready = fence
+    p.ring.publish(slot, fence)
+}
+
+pub fn PreviewInterop.acquire(mut p: PreviewInterop) -> Option<PreviewLease> { p.ring.acquire(p.ready) }
+pub fn PreviewInterop.release(mut p: PreviewInterop, lease: PreviewLease, fence: u64) -> bool {
+    p.ring.release(lease, fence)
+}
+
+pub fn probe(w: u32, h: u32, rgba: [u8], offscreen: bool = false) -> PreviewMode needs { Native } {
+    let pool = PreviewInterop.open(w, h, offscreen)
+    let mode = PreviewMode.PooledStaging
+    if pool.upload(rgba, 0) && pool.acquire() is .Some(lease) {
+        let valid = !offscreen || Native.verify(pool.native, lease.tex_handle, rgba, rgba.len) == 1
+        if pool.release(lease, 1) && valid { mode = pool.mode() }
+    }
+    if !PreviewInterop.close(move pool) { return .PooledStaging }
+    mode
+}
+
+priv fn recycle(mut p: PreviewInterop) -> bool needs { Native } {
+    let rgba: Vec<u8> = []
+    for i in 0..16384 { rgba.push((i%251).to_u8()) }
+    if p.status == 0 { return p.mode() == .PooledStaging }
+    for i in 0..3 { if !p.upload(rgba, 0) { return false } }
+    let .Some(first) = p.acquire() else { return false }
+    if first.ready_fence != 2 || !p.release(first, 9) { return false }
+    let .Some(b) = p.acquire() else { return false }
+    let .Some(c) = p.acquire() else { return false }
+    rgba[0] = 255
+    if p.upload(rgba, 8) || !p.upload(rgba, 9) { return false }
+    let .Some(last) = p.acquire() else { return false }
+    Native.verify(p.native, last.tex_handle, rgba, rgba.len()) == 1 &&
+        p.mode() == .SharedGpuTexture && last.tex_handle == first.tex_handle && last.ready_fence == 8 &&
+        !p.release(first, 10) && p.release(b, 10) && p.release(c, 10) && p.release(last, 10)
+}
+
+test "D3D12 CUDA shared RGBA8 imports, fence 1 to 8 and lease recycle" {
+    provide { Native } {
+        for i in 0..3 {
+            let p = PreviewInterop.open(64, 64, true)
+            let passed = recycle(mut p)
+            assert PreviewInterop.close(move p)
+            assert passed
+        }
+    }
+}

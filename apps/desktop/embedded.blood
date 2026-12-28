@@ -1,0 +1,94 @@
+namespace bloody.desktop
+
+struct EmbeddedRuntime {
+    engine: bloody.runtime.EngineRuntime
+    interrupted: bool = false
+}
+
+fn EmbeddedRuntime.inventory(mut local: EmbeddedRuntime) -> bloody.ui_native.Inventory needs { std.sys.Fs } {
+    let files = bloody.ui_native.Inventory {}
+    files.checkpoints = local.engine.store.catalog.list_models("checkpoints") ?? []
+    files.checkpoints.push("tiny-sd15")
+    files.checkpoints.push("tiny-sdxl")
+    files.diffusion_models = local.engine.store.catalog.list_models("diffusion_models") ?? []
+    files.text_encoders = local.engine.store.catalog.list_models("text_encoders") ?? []
+    files.vae = local.engine.store.catalog.list_models("vae") ?? []
+    files.loras = local.engine.store.catalog.list_models("loras") ?? []
+    files
+}
+
+fn memory() -> str needs { bloody.core.Hardware } {
+    let device = bloody.core.Hardware.probe()
+    if device.total == 0 { return "VRAM unavailable" }
+    "VRAM ${device.free/1048576} MiB free / ${device.total/1048576} MiB"
+}
+
+fn EmbeddedRuntime.dispatch(mut local: EmbeddedRuntime, prompt: str, interrupt: str) -> bloody.ui_native.BackendReply
+    needs { std.sys.Fs, bloody.core.Hardware } {
+    if !interrupt.is_empty() {
+        local.interrupted = local.engine.cancel(interrupt)
+        return bloody.ui_native.BackendReply { running: local.engine.remaining() > 0,
+            message: if local.interrupted { "Interrupt requested" } else { "No active job" } }
+    }
+    if local.engine.remaining() > 0 { return bloody.ui_native.BackendReply { running: true, message: "Busy" } }
+    let now = std.perf.now_ns()
+    let job = local.engine.submit_prompt("{\"prompt\":$prompt}", "local-$now", now/1000000) catch {
+        e => return bloody.ui_native.BackendReply { message: "Invalid workflow: ${e.code}" }
+    }
+    local.interrupted = false
+    bloody.ui_native.BackendReply { job: job.prompt_id.clone(), message: "Queued ${job.prompt_id}", running: true, memory: memory() }
+}
+
+// The runner drains store.saved into the job's history before tick returns.
+fn output_paths(turn: bloody.runtime.Turn, root: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let .Some(record) = turn.record else { return paths }
+    let .Some(.Object { values, .. }) = record.payload.get_view("outputs") else { return paths }
+    for i in 0..values.len() {
+        let .Some(images) = values[i].get_view("images") else { continue }
+        for j in 0..images.len() {
+            let .Some(item) = images.at_view(j) else { continue }
+            let .Some(.Str(name)) = item.get_view("filename") else { continue }
+            let .Some(.Str(folder)) = item.get_view("subfolder") else { continue }
+            let relative = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+            if relative.contains(":") || relative.contains("\\") || relative.starts_with("/") ||
+                relative.split("/").contains("..") || !relative.ends_with(".png") { continue }
+            paths.push(std.path.join(root, relative))
+        }
+    }
+    paths
+}
+
+// One scheduler turn per event pump. Cancellation is observed between nodes.
+fn EmbeddedRuntime.advance(mut local: EmbeddedRuntime) -> bloody.ui_native.BackendReply needs { std.sys.Fs, bloody.core.Hardware } {
+    let turn = local.engine.tick(std.perf.now_ns()/1000000)
+    let reply = bloody.ui_native.BackendReply { running: local.engine.remaining() > 0, message: "Running ${turn.node}" }
+    reply.frames = std.mem.take(mut turn.previews)
+    reply.outputs = output_paths(turn, local.engine.store.roots.output)
+    for path in reply.outputs {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)) is .Ok(png) {
+            reply.frames.push(std.bytes.Bytes.into_vec(move png))
+        }
+    }
+    if !reply.running {
+        reply.memory = memory()
+        let ok = local.engine.jobs(turn.prompt, "", 0, 1).jobs
+        reply.message = if local.interrupted { "Interrupted" }
+            else if !ok.is_empty() && ok[0].status == .Completed { "Completed ${turn.prompt}" }
+            else { "Execution failed" }
+    }
+    reply
+}
+
+fn embedded_smoke(mut local: EmbeddedRuntime, mut app: bloody.ui_native.Desktop) -> bool needs { std.sys.Fs, bloody.core.Hardware } {
+    let prompt = bloody.runtime.sample_prompt()
+    let queued = local.dispatch(prompt, "")
+    if !queued.running || queued.job.is_empty() || !app.models.contains("tiny-sd15") { return false }
+    app.execution = bloody.ui_native.submitted(prompt, queued.job)
+    for i in 0..128 {
+        let _ = app.consume(local.advance())
+        if !app.running { break }
+    }
+    !app.running && app.execution.preview.is_some() && app.preview.serial >= 2 &&
+        app.outputs.len() == 1 && app.outputs[0].ends_with(".png") && app.memory.contains("MiB")
+}

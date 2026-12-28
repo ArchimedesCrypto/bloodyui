@@ -1,6 +1,7 @@
 namespace bloody.ui_native
 
 priv layer Demo: DesktopBackend {
+    fn advance() -> BackendReply { BackendReply { message: "Done" } }
     fn dispatch(network: bool, prompt: str, interrupt: str) -> BackendReply {
         BackendReply { job: "job", message: "Queued" }
     }
