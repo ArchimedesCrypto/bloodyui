@@ -1,0 +1,231 @@
+namespace bloody.weights
+
+@derive(Copy, Eq, Show)
+pub enum PatchError { InvalidShape, InvalidPatch, ZeroDirection, RequiresMerge }
+
+/// One immutable checkpoint tensor. The owner retains its mapped bytes.
+@derive(Copy, Eq, Show)
+pub struct BaseWeight {
+    pub checkpoint_id: u64
+    pub tensor_index: u64
+    pub rows: u64
+    pub cols: u64
+}
+
+/// Inclusive sigma interval in either sampling direction. Last match wins.
+@derive(Copy)
+pub struct HookKeyframe {
+    pub start_sigma: f32
+    pub end_sigma: f32
+    pub strength: f32
+}
+
+/// patch_id identifies immutable adapter content (including alpha).
+/// index is only a lookup hint in the caller's shared adapter table.
+pub struct PatchRef {
+    pub patch_id: u64
+    pub index: u64
+    pub strength: f32
+    pub hooks: Vec<HookKeyframe>
+}
+
+pub struct PatchChain {
+    priv ordered: Vec<PatchRef>
+}
+
+pub struct ModelInstance {
+    priv base: BaseWeight
+    priv chain: PatchChain
+}
+
+pub fn ModelInstance.new(base: BaseWeight) -> ModelInstance {
+    ModelInstance { base, chain: PatchChain { ordered: [] } }
+}
+
+pub fn ModelInstance.weight(model: ModelInstance) -> BaseWeight { model.base }
+
+/// Fork only the small ordered reference list. Neither base nor adapter
+/// buffers are fields of the instance.
+pub fn ModelInstance.with_patch(model: ModelInstance, move patch: PatchRef) -> ModelInstance {
+    let branch = model.clone()
+    branch.chain.ordered.push(move patch)
+    branch
+}
+
+priv fn effective(p: PatchRef, sigma: f32) -> f32 {
+    if p.hooks.len() == 0 { return p.strength }
+    let s: f32 = 0.0
+    for h in p.hooks {
+        if (sigma >= h.start_sigma && sigma <= h.end_sigma) ||
+           (sigma <= h.start_sigma && sigma >= h.end_sigma) {
+            s = p.strength * h.strength
+        }
+    }
+    s
+}
+
+/// Hash resolved strengths so identical plateaus reuse a materialization.
+pub fn ModelInstance.cache_key(model: ModelInstance, sigma: f32, dtype: bloody.core.DType, layout: str) -> [u8; 32] {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("bloody.weights.v1")
+    bytes.push_u64_le(model.base.checkpoint_id)
+    bytes.push_u64_le(model.base.tensor_index)
+    bytes.push_u64_le(model.base.rows)
+    bytes.push_u64_le(model.base.cols)
+    let kind = "${dtype}"
+    bytes.push_u64_le(kind.len())
+    bytes.push_str(kind)
+    bytes.push_u64_le(layout.len())
+    bytes.push_str(layout)
+    for p in model.chain.ordered {
+        bytes.push_u64_le(p.patch_id)
+        bytes.push_u32_le(effective(p, sigma).to_bits())
+    }
+    std.hash.blake3(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// A[rank,cols], B[rows,rank], both row-major.
+pub struct LowRank {
+    pub rank: u64
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+}
+
+pub enum Patch {
+    LoRA(LowRank, f32)
+    LoHa(LowRank, LowRank)
+    LoKr { left: Vec<f32>, right: Vec<f32>, left_rows: u64, left_cols: u64 }
+    DoRA { direction: LowRank, alpha: f32, magnitude: Vec<f32> }
+    WeightDiff(Vec<f32>)
+}
+
+pub struct Adapter {
+    pub id: u64
+    pub patch: Patch
+}
+
+priv fn validate_base(w: BaseWeight, data: [f32]) fails { PatchError } {
+    if w.rows == 0 || w.cols == 0 || data.len() % w.cols != 0 || data.len() / w.cols != w.rows {
+        fail .InvalidShape
+    }
+}
+
+priv fn validate_rank(w: BaseWeight, f: LowRank) fails { PatchError } {
+    if f.rank == 0 || f.a.len() % f.rank != 0 || f.a.len() / f.rank != w.cols ||
+       f.b.len() % f.rank != 0 || f.b.len() / f.rank != w.rows { fail .InvalidShape }
+}
+
+priv fn product_at(f: LowRank, cols: u64, row: u64, col: u64) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..f.rank { sum += f.b[row * f.rank + k] * f.a[k * cols + col] }
+    sum
+}
+
+priv fn merge_patch(mut out: [f32], w: BaseWeight, patch: Patch, s: f32) fails { PatchError } {
+    match patch {
+        .WeightDiff(diff) => {
+            if diff.len() != out.len() { fail .InvalidShape }
+            for i in 0..out.len() { out[i] += s * diff[i] }
+        }
+        .LoRA(f, alpha) => {
+            validate_rank(w, f)?
+            let scale = s * alpha / f.rank.to_f32()
+            for i in 0..out.len() { out[i] += scale * product_at(f, w.cols, i / w.cols, i % w.cols) }
+        }
+        .LoHa(first, second) => {
+            validate_rank(w, first)?
+            validate_rank(w, second)?
+            for i in 0..out.len() {
+                let a = product_at(first, w.cols, i / w.cols, i % w.cols)
+                let b = product_at(second, w.cols, i / w.cols, i % w.cols)
+                out[i] += s * a * b
+            }
+        }
+        .LoKr { left, right, left_rows, left_cols } => {
+            if left_rows == 0 || left_cols == 0 || w.rows % left_rows != 0 || w.cols % left_cols != 0 {
+                fail .InvalidShape
+            }
+            let r = w.rows / left_rows
+            let c = w.cols / left_cols
+            if left.len() != left_rows * left_cols || right.len() != r * c { fail .InvalidShape }
+            for i in 0..w.rows {
+                for j in 0..w.cols {
+                    out[i * w.cols + j] += s * left[(i / r) * left_cols + j / c] * right[(i % r) * c + j % c]
+                }
+            }
+        }
+        .DoRA { direction, alpha, magnitude } => {
+            validate_rank(w, direction)?
+            if magnitude.len() != w.rows { fail .InvalidShape }
+            let scale = alpha / direction.rank.to_f32()
+            let row: Vec<f32> = Vec.filled(w.cols, 0.0)
+            for i in 0..w.rows {
+                let norm: f32 = 0.0
+                for j in 0..w.cols {
+                    row[j] = out[i * w.cols + j] + scale * product_at(direction, w.cols, i, j)
+                    norm += row[j] * row[j]
+                }
+                if norm == 0.0 { fail .ZeroDirection }
+                let factor = magnitude[i] / std.f32.sqrt(norm)
+                // ComfyUI blends strength after normalizing the full update.
+                for j in 0..w.cols {
+                    let k = i * w.cols + j
+                    out[k] = (1.0 - s) * out[k] + s * row[j] * factor
+                }
+            }
+        }
+    }
+}
+
+pub fn ModelInstance.materialize(model: ModelInstance, base: [f32], adapters: [Adapter], sigma: f32)
+    -> Vec<f32> fails { PatchError }
+{
+    validate_base(model.base, base)?
+    let out: Vec<f32> = []
+    for v in base { out.push(v) }
+    for p in model.chain.ordered {
+        if p.index >= adapters.len() || adapters[p.index].id != p.patch_id { fail .InvalidPatch }
+        let s = effective(p, sigma)
+        if s != 0.0 { merge_patch(mut out, model.base, adapters[p.index].patch, s)? }
+    }
+    out
+}
+
+/// X[batch,cols] W^T plus each active LoRA projection. Scratch space is
+/// one rank vector, independent of weight size and batch count.
+pub fn ModelInstance.forward_lora(model: ModelInstance, base: [f32], adapters: [Adapter], sigma: f32, x: [f32])
+    -> Vec<f32> fails { PatchError }
+{
+    let w = model.base
+    validate_base(w, base)?
+    if x.len() == 0 || x.len() % w.cols != 0 { fail .InvalidShape }
+    let batch = x.len() / w.cols
+    let n = batch.checked_mul(w.rows) catch { _ => fail .InvalidShape }
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    for m in 0..batch {
+        for i in 0..w.rows {
+            for j in 0..w.cols { y[m * w.rows + i] += x[m * w.cols + j] * base[i * w.cols + j] }
+        }
+    }
+    for p in model.chain.ordered {
+        if p.index >= adapters.len() || adapters[p.index].id != p.patch_id { fail .InvalidPatch }
+        let s = effective(p, sigma)
+        if s == 0.0 { continue }
+        let .LoRA(f, alpha) = adapters[p.index].patch else { fail .RequiresMerge }
+        validate_rank(w, f)?
+        let scale = s * alpha / f.rank.to_f32()
+        let z: Vec<f32> = Vec.filled(f.rank, 0.0)
+        for m in 0..batch {
+            for k in 0..f.rank {
+                z[k] = 0.0
+                for j in 0..w.cols { z[k] += x[m * w.cols + j] * f.a[k * w.cols + j] }
+            }
+            for i in 0..w.rows {
+                let sum: f32 = 0.0
+                for k in 0..f.rank { sum += z[k] * f.b[i * f.rank + k] }
+                y[m * w.rows + i] += scale * sum
+            }
+        }
+    }
+    y
+}

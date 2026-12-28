@@ -1,0 +1,45 @@
+namespace bloody.weights
+
+/// Logical shape is outermost first. Both offsets are absolute, end exclusive.
+pub struct GgufTensorEntry {
+    pub name: str
+    pub dtype: bloody.core.DType
+    pub shape: Vec<u64>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+/// The upstream parser checks dimensions, whole blocks per row, checked
+/// block counts, alignment and file bounds. Check names and overlap locally
+/// so a final block without trailing alignment padding is still accepted.
+pub fn parse_gguf_bytes(bytes: [u8]) -> Vec<GgufTensorEntry> fails { WeightError } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() { fail .InvalidTensorMeta }
+    let entries: Vec<GgufTensorEntry> = Vec.with_capacity(info.tensor_count)
+    let names: Set<str> = Set.new()
+    let spans: Vec<(u64, u64)> = []
+    let it = gguf.TensorIter.new(info)
+    while it.remaining() > 0 {
+        let .Some(t) = it.next(bytes) else { fail .InvalidTensorMeta }
+        let dtype: bloody.core.DType = match t.elem_type {
+            0 => .F32
+            1 => .F16
+            8 => .Q8_0
+            12 => .Q4_K
+            _ => fail .InvalidDType
+        }
+        let .Some(name) = t.name.to_str(bytes) else { fail .InvalidUtf8Header }
+        if names.contains(name) { fail .DuplicateTensorKey }
+        let _ = names.insert(name.clone())
+        let .Some(span) = gguf.tensor_data_span(info, t) else { fail .InvalidOffsets }
+        spans.push((span.offset, span.offset + span.len))
+        let shape: Vec<u64> = []
+        let rank = t.n_dims.to_u64()
+        for i in 0..rank { shape.push(t.dims[rank - 1 - i]) }
+        entries.push(GgufTensorEntry {
+            name, dtype, shape, data_start: span.offset, data_end: span.offset + span.len
+        })
+    }
+    validate_spans(move spans, bytes.len())?
+    entries
+}
