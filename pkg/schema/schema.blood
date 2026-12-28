@@ -1,0 +1,194 @@
+namespace bloody.schema
+
+@derive(Copy, Eq, Show)
+pub enum HiddenInputKind {
+    Prompt
+    DynPrompt
+    ExtraPngInfo
+    UniqueId
+    AuthTokenComfyOrg
+    ApiKeyComfyOrg
+    ComfyUsageSource
+    ExecutionList
+}
+
+pub fn HiddenInputKind.wire_name(k: HiddenInputKind) -> str {
+    match k {
+        .Prompt => "PROMPT"
+        .DynPrompt => "DYNPROMPT"
+        .ExtraPngInfo => "EXTRA_PNGINFO"
+        .UniqueId => "UNIQUE_ID"
+        .AuthTokenComfyOrg => "AUTH_TOKEN_COMFY_ORG"
+        .ApiKeyComfyOrg => "API_KEY_COMFY_ORG"
+        .ComfyUsageSource => "COMFY_USAGE_SOURCE"
+        .ExecutionList => "EXECUTION_LIST"
+    }
+}
+
+@derive(Eq, Show)
+pub enum SocketType {
+    Model
+    Clip
+    Vae
+    Conditioning
+    Latent
+    Image
+    Mask
+    Noise
+    Guider
+    Sampler
+    Sigmas
+    Int
+    Float
+    String
+    Boolean
+    Combo
+    Any
+    Union { types: str }
+    MatchType { template_id: str, allowed_types: str }
+    Custom { name: str }
+    Hidden { kind: HiddenInputKind }
+}
+
+pub fn socket(name: str) -> SocketType {
+    match name {
+        "MODEL" => .Model
+        "CLIP" => .Clip
+        "VAE" => .Vae
+        "CONDITIONING" => .Conditioning
+        "LATENT" => .Latent
+        "IMAGE" => .Image
+        "MASK" => .Mask
+        "NOISE" => .Noise
+        "GUIDER" => .Guider
+        "SAMPLER" => .Sampler
+        "SIGMAS" => .Sigmas
+        "INT" => .Int
+        "FLOAT" => .Float
+        "STRING" => .String
+        "BOOLEAN" => .Boolean
+        "COMBO" => .Combo
+        "*" => .Any
+        _ => if name.contains(",") { .Union(name.clone()) } else { .Custom(name.clone()) }
+    }
+}
+
+pub fn SocketType.wire_name(t: SocketType) -> str {
+    match t {
+        .Model => "MODEL"
+        .Clip => "CLIP"
+        .Vae => "VAE"
+        .Conditioning => "CONDITIONING"
+        .Latent => "LATENT"
+        .Image => "IMAGE"
+        .Mask => "MASK"
+        .Noise => "NOISE"
+        .Guider => "GUIDER"
+        .Sampler => "SAMPLER"
+        .Sigmas => "SIGMAS"
+        .Int => "INT"
+        .Float => "FLOAT"
+        .String => "STRING"
+        .Boolean => "BOOLEAN"
+        .Combo => "COMBO"
+        .Any => "*"
+        .Union(types) => types.clone()
+        .MatchType { .. } => "COMFY_MATCHTYPE_V3"
+        .Custom(name) => name.clone()
+        .Hidden(kind) => kind.wire_name()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Section { Required, Optional, Hidden }
+
+/// Integer metadata stays exact even for unsigned 64-bit seeds.
+pub struct WidgetMeta {
+    pub min: Option<std.json.Value> = .None
+    pub max: Option<std.json.Value> = .None
+    pub step: Option<std.json.Value> = .None
+    pub round: Option<f64> = .None
+    pub default_value: Option<std.json.Value> = .None
+    pub display: Option<str> = .None
+    pub multiline: bool = false
+    pub dynamic_prompts: bool = false
+    pub control_after_generate: bool = false
+    pub options: Vec<str> = []
+    pub multiselect: bool = false
+    pub image_upload: bool = false
+}
+
+pub struct InputSpec {
+    pub name: str
+    pub socket_type: SocketType
+    pub section: Section = .Required
+    pub lazy: bool = false
+    pub raw_link: bool = false
+    pub force_input: bool = false
+    pub tooltip: Option<str> = .None
+    pub advanced: bool = false
+    pub widget: Option<WidgetMeta> = .None
+}
+
+pub struct OutputSpec {
+    pub socket_type: SocketType
+    pub name: str = ""
+    pub is_list: bool = false
+    pub tooltip: Option<str> = .None
+    pub match_type: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum CachePolicy { Pure, Seeded, External, PerRun, Effectful, Never }
+
+@derive(Copy)
+pub struct NodeFlags {
+    pub output_node: bool = false
+    pub has_intermediate_output: bool = false
+    pub is_input_list: bool = false
+    pub deprecated: bool = false
+    pub experimental: bool = false
+    pub dev_only: bool = false
+    pub api_node: bool = false
+    pub not_idempotent: bool = false
+    pub enable_expand: bool = false
+    pub accept_all_inputs: bool = false
+}
+
+pub struct NodeSchema {
+    pub id: str
+    pub display_name: str = ""
+    pub description: str = ""
+    pub category: str = "sd"
+    pub python_module: str = "nodes"
+    pub inputs: Vec<InputSpec> = []
+    pub outputs: Vec<OutputSpec> = []
+    pub flags: NodeFlags = NodeFlags {}
+    pub cache_policy: CachePolicy = .Pure
+    pub search_aliases: Vec<str> = []
+    pub essentials_category: Option<str> = .None
+    /// Legacy Python descriptors omit unset fields and use bare hidden tokens.
+    pub legacy: bool = false
+}
+
+pub struct NodeRegistrySnapshot {
+    priv nodes: Vec<NodeSchema>
+}
+
+pub struct DuplicateNode { pub id: str }
+
+pub fn snapshot(move nodes: Vec<NodeSchema>) -> NodeRegistrySnapshot fails { DuplicateNode } {
+    let seen: Set<str> = []
+    for n in nodes {
+        if seen.contains(n.id) { fail DuplicateNode { id: n.id.clone() } }
+        let _ = seen.insert(n.id.clone())
+    }
+    NodeRegistrySnapshot { nodes: move nodes }
+}
+
+pub fn NodeRegistrySnapshot.lookup(r: NodeRegistrySnapshot, id: str) -> Option<NodeSchema> {
+    for n in r.nodes {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}

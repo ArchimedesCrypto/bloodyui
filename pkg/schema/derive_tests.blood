@@ -1,0 +1,20 @@
+namespace bloody.schema
+
+@derive(node.Node)
+@node.Node(category: "examples")
+priv struct Example {
+    text: str
+    @node.Node(optional)
+    steps: u64
+    @node.Node(output, socket: "IMAGE")
+    image: str
+}
+
+test "derive generates descriptors from annotated fields" {
+    let n = Example.schema()
+    assert n.id == "Example"
+    assert n.category == "examples"
+    assert n.inputs[0].socket_type == .String
+    assert n.inputs[1].section == .Optional
+    assert n.outputs[0].socket_type == .Image
+}

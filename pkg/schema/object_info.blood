@@ -1,0 +1,158 @@
+namespace bloody.schema
+
+priv fn strings(xs: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs { items.push(.Str(x.clone())) }
+    .List(move items)
+}
+
+priv fn nullable(x: Option<str>) -> std.json.Value {
+    match x {
+        .Some(s) => .Str(s.clone())
+        .None => .Null
+    }
+}
+
+priv fn input_value(p: InputSpec, legacy: bool) -> std.json.Value {
+    let meta = std.json.object()
+    let tag = std.json.Value.Str(p.socket_type.wire_name())
+    if p.section == .Hidden && legacy { return tag }
+    if p.socket_type is .MatchType { template_id: id, allowed_types: allowed } {
+        let template = std.json.object()
+        template.push("template_id", .Str(id.clone()))
+        template.push("allowed_types", .Str(allowed.clone()))
+        meta.push("template", std.json.ObjectBuilder.finish(move template))
+    }
+    if p.tooltip is .Some(s) { meta.push("tooltip", .Str(s.clone())) }
+    if p.lazy { meta.push("lazy", .Bool(true)) }
+    if p.raw_link { meta.push("rawLink", .Bool(true)) }
+    if p.force_input { meta.push("forceInput", .Bool(true)) }
+    if p.advanced { meta.push("advanced", .Bool(true)) }
+    if p.widget is .Some(w) {
+        if w.default_value is .Some(v) { meta.push("default", v) }
+        if w.min is .Some(v) { meta.push("min", v) }
+        if w.max is .Some(v) { meta.push("max", v) }
+        if w.step is .Some(v) { meta.push("step", v) }
+        if w.round is .Some(v) { meta.push("round", std.json.Value.from_f64(v)) }
+        if w.display is .Some(v) { meta.push("display", .Str(v.clone())) }
+        if w.multiline { meta.push("multiline", .Bool(true)) }
+        if w.dynamic_prompts { meta.push("dynamicPrompts", .Bool(true)) }
+        if w.control_after_generate { meta.push("control_after_generate", .Bool(true)) }
+        if w.image_upload { meta.push("image_upload", .Bool(true)) }
+        if p.socket_type is .Combo {
+            if legacy { tag = strings(w.options) } else { meta.push("options", strings(w.options)) }
+            if !legacy || w.multiselect { meta.push("multiselect", .Bool(w.multiselect)) }
+        }
+    }
+    let items = std.buf.new<std.json.Value>()
+    items.push(move tag)
+    let options = std.json.ObjectBuilder.finish(move meta)
+    if options.len() > 0 || (!legacy && p.section != .Hidden) { items.push(move options) }
+    .List(move items)
+}
+
+priv fn implicit_hidden(n: NodeSchema, name: str, kind: HiddenInputKind,
+    mut group: std.json.ObjectBuilder, mut names: Vec<str>) {
+    for p in n.inputs {
+        if p.section == .Hidden && p.socket_type == .Hidden(kind) { return }
+    }
+    let p = InputSpec { name: name.clone(), section: .Hidden, socket_type: .Hidden(kind) }
+    group.push(name, input_value(p, false))
+    names.push(name.clone())
+}
+
+priv fn section_inputs(n: NodeSchema, section: Section, key: str,
+    mut inputs: std.json.ObjectBuilder, mut order: std.json.ObjectBuilder) {
+    let group = std.json.object()
+    let names: Vec<str> = []
+    for p in n.inputs {
+        if p.section == section {
+            group.push(p.name, input_value(p, n.legacy))
+            names.push(p.name.clone())
+        }
+    }
+    if section == .Hidden && !n.legacy {
+        if n.flags.api_node {
+            implicit_hidden(n, "auth_token_comfy_org", .AuthTokenComfyOrg, mut group, mut names)
+            implicit_hidden(n, "api_key_comfy_org", .ApiKeyComfyOrg, mut group, mut names)
+            implicit_hidden(n, "comfy_usage_source", .ComfyUsageSource, mut group, mut names)
+        }
+        if n.flags.output_node {
+            implicit_hidden(n, "prompt", .Prompt, mut group, mut names)
+            implicit_hidden(n, "extra_pnginfo", .ExtraPngInfo, mut group, mut names)
+        }
+    }
+    if section == .Required || names.len() > 0 {
+        inputs.push(key, std.json.ObjectBuilder.finish(move group))
+        order.push(key, strings(names))
+    }
+}
+
+/// ComfyUI v0.50.0 server.node_info and Schema.get_v1_info projections.
+pub fn node_info(n: NodeSchema) -> std.json.Value {
+    let info = std.json.object()
+    let inputs = std.json.object()
+    let order = std.json.object()
+    section_inputs(n, .Required, "required", mut inputs, mut order)
+    section_inputs(n, .Optional, "optional", mut inputs, mut order)
+    section_inputs(n, .Hidden, "hidden", mut inputs, mut order)
+    info.push("input", std.json.ObjectBuilder.finish(move inputs))
+    info.push("input_order", std.json.ObjectBuilder.finish(move order))
+    info.push("is_input_list", .Bool(n.flags.is_input_list))
+
+    let types: Vec<str> = []
+    let names: Vec<str> = []
+    let lists = std.buf.new<std.json.Value>()
+    let tips = std.buf.new<std.json.Value>()
+    let matches = std.buf.new<std.json.Value>()
+    let has_tip = false
+    let has_match = false
+    for p in n.outputs {
+        let tag = p.socket_type.wire_name()
+        types.push(tag.clone())
+        if p.name != "" { names.push(p.name.clone()) }
+        else if p.socket_type is .MatchType { .. } { names.push("MATCHTYPE") }
+        else { names.push(tag.clone()) }
+        lists.push(.Bool(p.is_list))
+        tips.push(nullable(p.tooltip))
+        if p.tooltip is .Some(_) { has_tip = true }
+        if p.socket_type is .MatchType { template_id: id, .. } {
+            matches.push(.Str(id.clone()))
+            has_match = true
+        } else {
+            matches.push(nullable(p.match_type))
+            if p.match_type is .Some(_) { has_match = true }
+        }
+    }
+    info.push("output", strings(types))
+    info.push("output_is_list", .List(move lists))
+    info.push("output_name", strings(names))
+    if has_tip || !n.legacy { info.push("output_tooltips", .List(move tips)) }
+    if has_match { info.push("output_matchtypes", .List(move matches)) }
+    else if !n.legacy { info.push("output_matchtypes", .Null) }
+    info.push("name", .Str(n.id.clone()))
+    if n.display_name == "" && !n.legacy { info.push("display_name", .Null) }
+    else { info.push("display_name", .Str(n.display_name.clone())) }
+    info.push("description", .Str(n.description.clone()))
+    info.push("python_module", .Str(n.python_module.clone()))
+    info.push("category", .Str(n.category.clone()))
+    info.push("output_node", .Bool(n.flags.output_node))
+    info.push("has_intermediate_output", .Bool(n.flags.has_intermediate_output))
+    if !n.legacy || n.flags.deprecated { info.push("deprecated", .Bool(n.flags.deprecated)) }
+    if !n.legacy || n.flags.experimental { info.push("experimental", .Bool(n.flags.experimental)) }
+    if !n.legacy || n.flags.dev_only { info.push("dev_only", .Bool(n.flags.dev_only)) }
+    if !n.legacy || n.flags.api_node { info.push("api_node", .Bool(n.flags.api_node)) }
+    if !n.legacy { info.push("price_badge", .Null) }
+    if !n.legacy && n.search_aliases.len() == 0 { info.push("search_aliases", .Null) }
+    else { info.push("search_aliases", strings(n.search_aliases)) }
+    if !n.legacy || n.essentials_category is .Some(_) {
+        info.push("essentials_category", nullable(n.essentials_category))
+    }
+    std.json.ObjectBuilder.finish(move info)
+}
+
+pub fn object_info(r: NodeRegistrySnapshot) -> std.json.Value {
+    let info = std.json.object()
+    for n in r.nodes { info.push(n.id, node_info(n)) }
+    std.json.ObjectBuilder.finish(move info)
+}

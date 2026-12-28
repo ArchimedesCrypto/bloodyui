@@ -1,0 +1,75 @@
+namespace node
+
+pub struct Attrs {
+    pub id: str = ""
+    pub category: str = ""
+    pub socket: str = ""
+    pub output: bool = false
+    pub optional: bool = false
+}
+
+/// Generate a pure descriptor from a record of input and output sockets.
+@deriver(node.derive_node, attrs: node.Attrs, uses: [node.descriptor, node.add_port])
+pub trait Node {
+    fn schema() -> bloody.schema.NodeSchema
+}
+
+pub fn descriptor(id: str, category: str, description: str) -> bloody.schema.NodeSchema {
+    bloody.schema.NodeSchema {
+        id: id.clone(), display_name: id.clone(), category: category.clone(), description: description.clone()
+    }
+}
+
+pub fn add_port(base: bloody.schema.NodeSchema, name: str, kind: str, section: str) -> bloody.schema.NodeSchema {
+    let n = base.clone()
+    if section == "output" {
+        n.outputs.push(bloody.schema.OutputSpec { name: name.clone(), socket_type: bloody.schema.socket(kind) })
+    } else {
+        n.inputs.push(bloody.schema.InputSpec {
+            name: name.clone(), socket_type: bloody.schema.socket(kind),
+            section: if section == "optional" { .Optional } else { .Required }
+        })
+    }
+    n
+}
+
+pub fn derive_node(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "Node requires a struct" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let b = std.meta.builder(s)
+    let id = std.meta.str_lit(mut b, std.meta.attr_str(attrs, "id", info.name)?)
+    let category = std.meta.str_lit(mut b, std.meta.attr_str(attrs, "category", "sd")?)
+    let doc = std.meta.str_lit(mut b, info.doc)
+    let body = std.meta.fn_call(mut b, std.meta.declared_use(s, "node.descriptor")?, [
+        std.meta.read_arg(id), std.meta.read_arg(category), std.meta.read_arg(doc)
+    ])
+    for f in fields {
+        let inferred = match std.meta.ty_node(s, f.ty) {
+            .Bool => "BOOLEAN"
+            .Str => "STRING"
+            .Scalar(k) => match k {
+                .F16 | .F32 | .F64 => "FLOAT"
+                .Bool => "BOOLEAN"
+                _ => "INT"
+            }
+            .Named { def, .. } => std.meta.def_info(s, def).name
+            _ => ""
+        }
+        let kind = std.meta.attr_str(f.attrs, "socket", inferred)?
+        if kind == "" { fail std.meta.Refused { field: f.name.clone(), reason: "Specify @node.Node(socket: ...)" } }
+        let name = std.meta.str_lit(mut b, f.name)
+        let tag = std.meta.str_lit(mut b, kind)
+        let output = std.meta.attr_bool(f.attrs, "output")?
+        let optional = std.meta.attr_bool(f.attrs, "optional")?
+        let section = if output { "output" } else if optional { "optional" } else { "required" }
+        let role = std.meta.str_lit(mut b, section)
+        body = std.meta.fn_call(mut b, std.meta.declared_use(s, "node.add_port")?, [
+            std.meta.read_arg(body), std.meta.read_arg(name), std.meta.read_arg(tag),
+            std.meta.read_arg(role)
+        ])
+    }
+    std.meta.emit_one(b, "schema", .Default, body)
+}
