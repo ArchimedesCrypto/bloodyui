@@ -1,0 +1,153 @@
+namespace bloody.samplers
+
+@derive(Copy, Eq)
+pub enum RngProfile { ComfyCpu, BloodPortable }
+
+/// torch.Generator accepts a u64 seed but uses MT19937 with 32-bit words.
+pub struct ComfyCpuRng {
+    priv state: Vec<u64>
+    priv cursor: u64
+    priv spare: Option<f64>
+}
+
+pub fn ComfyCpuRng.new(seed: u64) -> ComfyCpuRng {
+    let state: Vec<u64> = [seed & 0xffffffff]
+    for i in 1..624 {
+        let prev = state[i - 1]
+        state.push((1812433253 * (prev ^ (prev >> 30)) + i) & 0xffffffff)
+    }
+    ComfyCpuRng { state, cursor: 624, spare: .None }
+}
+
+fn word(mut rng: ComfyCpuRng) -> u64 {
+    if rng.cursor == 624 {
+        for i in 0..624 {
+            let pair = (rng.state[i] & 0x80000000) | (rng.state[(i + 1) % 624] & 0x7fffffff)
+            rng.state[i] = rng.state[(i + 397) % 624] ^ (pair >> 1) ^ ((pair & 1) * 0x9908b0df)
+        }
+        rng.cursor = 0
+    }
+    let x = rng.state[rng.cursor]
+    rng.cursor += 1
+    x = x ^ (x >> 11)
+    x = x ^ ((x << 7) & 0x9d2c5680)
+    x = x ^ ((x << 15) & 0xefc60000)
+    x ^ (x >> 18)
+}
+
+fn uniform53(mut rng: ComfyCpuRng) -> f64 {
+    let hi = word(mut rng) & 0x1fffff
+    ((hi << 32) | word(mut rng)).to_f64() / 9007199254740992.0
+}
+
+fn scalar_normal(mut rng: ComfyCpuRng) -> f32 {
+    if rng.spare is .Some(value) {
+        rng.spare = .None
+        return value.to_f32()
+    }
+    let theta = std.f64.TAU * uniform53(mut rng)
+    let radius = std.f64.sqrt(-2.0 * std.f64.log1p(-uniform53(mut rng)))
+    rng.spare = .Some(radius * std.f64.sin(theta))
+    (radius * std.f64.cos(theta)).to_f32()
+}
+
+fn fill_uniform(mut rng: ComfyCpuRng, mut out: Vec<f32>, start: u64) {
+    for i in start..out.len() { out[i] = (word(mut rng) & 0xffffff).to_f32() / 16777216.0 }
+}
+
+fn transform_block(mut out: Vec<f32>, start: u64) {
+    for i in start..(start + 8) {
+        let radius = std.f32.sqrt(-2.0 * std.f32.ln(1.0 - out[i]))
+        let theta = std.f32.TAU * out[i + 8]
+        out[i] = radius * std.f32.cos(theta)
+        out[i + 8] = radius * std.f32.sin(theta)
+    }
+}
+
+/// A call is one contiguous torch.randn draw. ATen regenerates the entire
+/// final 16 lanes when the tail overlaps a previously transformed block.
+pub fn ComfyCpuRng.randn_f32(mut rng: ComfyCpuRng, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    if count < 16 {
+        for i in 0..count { out[i] = scalar_normal(mut rng) }
+        return out
+    }
+    fill_uniform(mut rng, mut out, 0)
+    for block in 0..(count / 16) { transform_block(mut out, block * 16) }
+    if count % 16 != 0 {
+        fill_uniform(mut rng, mut out, count - 16)
+        transform_block(mut out, count - 16)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct BloodPortableRng {
+    priv seed: u64
+    priv offset: u64
+}
+
+pub fn BloodPortableRng.new(seed: u64) -> BloodPortableRng {
+    BloodPortableRng { seed, offset: 0 }
+}
+
+@overflow(wrap)
+fn splitmix(seed: u64, counter: u64) -> f64 {
+    let z = seed + (counter + 1) * 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    ((z ^ (z >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Absolute sample offsets allow independent tiles in arbitrary execution order.
+pub fn BloodPortableRng.normal_at(rng: BloodPortableRng, index: u64) -> f32 {
+    let base = index - index % 2
+    let radius = std.f64.sqrt(-2.0 * std.f64.log1p(-splitmix(rng.seed, base)))
+    let theta = std.f64.TAU * splitmix(rng.seed, base + 1)
+    let unit = if index % 2 == 0 { std.f64.cos(theta) } else { std.f64.sin(theta) }
+    (radius * unit).to_f32()
+}
+
+pub fn BloodPortableRng.randn_f32(mut rng: BloodPortableRng, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { out.push(rng.normal_at(rng.offset + i)) }
+    rng.offset += count
+    out
+}
+
+pub struct SamplingSession {
+    priv profile: RngProfile
+    priv cpu: ComfyCpuRng
+    priv portable: BloodPortableRng
+}
+
+pub fn SamplingSession.new(profile: RngProfile, seed: u64) -> SamplingSession {
+    SamplingSession { profile, cpu: ComfyCpuRng.new(seed), portable: BloodPortableRng.new(seed) }
+}
+
+fn draw(mut session: SamplingSession, count: u64) -> Vec<f32> {
+    if session.profile == .ComfyCpu { return session.cpu.randn_f32(count) }
+    session.portable.randn_f32(count)
+}
+
+/// Empty indices select one whole-batch draw. Indexed batches advance the
+/// generator once per source row, even for rows omitted from the result.
+pub fn SamplingSession.prepare_noise(mut session: SamplingSession, latent: bloody.tensor.engine.HostTensor, indices: [u64]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let shape = latent.descriptor().shape
+    if indices.is_empty() { return bloody.tensor.engine.HostTensor.new(move shape, draw(mut session, latent.len()))? }
+    if shape.is_empty() || shape[0] != indices.len() { fail .InvalidShape }
+    let width = latent.len() / indices.len()
+    let last: u64 = 0
+    for index in indices { last = std.num.max(last, index) }
+    if last == std.u64.MAX { fail .InvalidValue }
+    let data: Vec<f32> = Vec.filled(latent.len(), 0.0)
+    for source in 0..(last + 1) {
+        let row = draw(mut session, width)
+        for target in 0..indices.len() {
+            if indices[target] == source {
+                for i in 0..width { data[target * width + i] = row[i] }
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}

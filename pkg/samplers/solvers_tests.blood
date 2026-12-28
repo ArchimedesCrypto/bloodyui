@@ -1,0 +1,63 @@
+namespace bloody.samplers
+
+test "five solvers recover x0 and cancellation preserves the intermediate state" {
+    let kinds: Vec<SamplerKind> = [.Euler, .EulerAncestral, .Heun, .Dpmpp2m, .Ddim]
+    let target = bloody.tensor.engine.HostTensor.new([2], [1.0, -2.0])?
+    let noisy = bloody.tensor.engine.HostTensor.new([2], [7.0, 4.0])?
+    let schedule: Vec<f32> = [4.0, 2.0, 1.0, 0.0]
+    for kind in kinds {
+        let session = SamplingSession.new(.BloodPortable, 5)
+        let count: u64 = 0
+        let result = session.sample(kind, noisy, schedule, SampleOptions {},
+            { _, _ => target.clone() },
+            { step, total, preview =>
+                assert step == count && total == 3 && preview.len() == 2
+                count += 1
+            },
+            { _ => false })?
+        assert !result.cancelled && result.steps_done == 3 && count == 3
+        near(result.latent.at(0)?, 1.0)
+        near(result.latent.at(1)?, -2.0)
+        let partial = session.sample(kind, noisy, schedule, SampleOptions { disable_noise: true },
+            { _, _ => target.clone() }, { _, _, _ => () }, { step => step == 2 })?
+        assert partial.cancelled && partial.steps_done == 2
+        if kind != .EulerAncestral { near(partial.latent.at(0)?, 2.5) }
+    }
+}
+
+test "initial noise respects model maximum, start step and immediate cancellation" {
+    let latent = bloody.tensor.engine.HostTensor.new([1], [1.0])?
+    let schedule: Vec<f32> = [2.0, 1.0, 0.0]
+    let session = SamplingSession.new(.ComfyCpu, 42)
+    let full = SampleOptions { sigma_max: .Some(2.0) }
+    let stop = session.sample(.Euler, latent, schedule, full,
+        { x, _ => x.clone() }, { _, _, _ => () }, { _ => true })?
+    assert stop.cancelled && stop.steps_done == 0
+    near(stop.latent.at(0)?, 1.0)
+    let result = session.sample(.Euler, latent, schedule, full,
+        { x, _ => x.clone() }, { _, _, _ => () }, { _ => false })?
+    near(result.latent.at(0)?, 1.0 + std.f32.sqrt(5.0) * 0.33669037)
+    let partial = session.sample(.Euler, latent, schedule, SampleOptions { start_step: 1, sigma_max: .Some(2.0) },
+        { x, _ => x.clone() }, { _, _, _ => () }, { _ => false })?
+    near(partial.latent.at(0)?, 1.12880941)
+}
+
+test "solver-specific updates before the terminal projection" {
+    let kinds: Vec<SamplerKind> = [.Euler, .EulerAncestral, .Heun, .Dpmpp2m, .Ddim]
+    let initial = bloody.tensor.engine.HostTensor.new([1], [8.0])?
+    let unit = bloody.tensor.engine.HostTensor.new([1], [1.0])?
+    for kind in kinds {
+        let session = SamplingSession.new(.ComfyCpu, 42)
+        let steps: u64 = if kind == .Dpmpp2m { 2 } else { 1 }
+        let options = SampleOptions { add_noise: false, end_step: steps, return_with_leftover_noise: true }
+        let result = session.sample(kind, initial, [4.0, 2.0, 1.0, 0.0], options,
+            { _, sigma => bloody.tensor.engine.scale(unit, sigma) }, { _, _, _ => () }, { _ => false })?
+        let expected: f32 = match kind {
+            .Euler | .Ddim => 6.0
+            .Heun => 5.0
+            .EulerAncestral => 5.0 + std.f32.sqrt(3.0) * 0.33669037
+            .Dpmpp2m => 3.5
+        }
+        near(result.latent.at(0)?, expected)
+    }
+}

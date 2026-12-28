@@ -1,0 +1,17 @@
+namespace bloody.samplers
+
+test "all prediction adapters recover clean latent and scale model inputs" {
+    let kinds: Vec<PredictionType> = [.Eps, .VPred, .ConstFlow, .X0]
+    let x = bloody.tensor.engine.HostTensor.new([1], [3.0])?
+    let norm = std.f32.sqrt(1.25)
+    for kind in kinds {
+        let value: f32 = match kind {
+            .Eps | .ConstFlow => 2.0
+            .VPred => (3.0 / 1.25 - 2.0) * norm / 0.5
+            .X0 => 2.0
+        }
+        let output = bloody.tensor.engine.HostTensor.new([1], [value])?
+        near(kind.calculate_input(0.5, x).at(0)?, if kind == .ConstFlow { 3.0 } else { 3.0 / norm })
+        near(kind.calculate_denoised(0.5, output, x)?.at(0)?, 2.0)
+    }
+}

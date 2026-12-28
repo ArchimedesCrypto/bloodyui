@@ -1,0 +1,107 @@
+namespace bloody.samplers
+
+/// ComfyUI's legacy "ddim" sampler runs Euler. DdimUniform is a
+/// separate schedule choice and is never implicitly selected here.
+@derive(Copy, Eq)
+pub enum SamplerKind { Euler, EulerAncestral, Heun, Dpmpp2m, Ddim }
+
+pub struct SampleOptions {
+    pub add_noise: bool = true
+    pub disable_noise: bool = false
+    pub start_step: u64 = 0
+    pub end_step: u64 = std.u64.MAX
+    pub return_with_leftover_noise: bool = false
+    /// Set to the model's training maximum to enable full-denoise scaling.
+    pub sigma_max: Option<f32> = .None
+    pub batch_indices: Vec<u64> = []
+}
+
+pub struct SampleResult {
+    pub latent: bloody.tensor.engine.HostTensor
+    pub steps_done: u64
+    pub cancelled: bool
+}
+
+fn euler(x: bloody.tensor.engine.HostTensor, denoised: bloody.tensor.engine.HostTensor, ratio: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    combine(x, ratio, denoised, 1.0 - ratio)?
+}
+
+fn ancestral(mut session: SamplingSession, x: bloody.tensor.engine.HostTensor, denoised: bloody.tensor.engine.HostTensor, sigma: f32, next: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let ratio = next / sigma
+    let down = ratio * ratio
+    let up = next * std.f32.sqrt(1.0 - down)
+    let drift = euler(x, denoised, down)?
+    let noise = session.prepare_noise(x, [])?
+    combine(drift, 1.0, noise, up)?
+}
+
+/// Denoiser callback (unscaled latent, sigma) -> predicted clean latent.
+/// Progress receives the zero-based local step and first x0 prediction.
+/// Cancellation receives the number of completed steps before each update.
+/// disable_noise suppresses initial noise only, as in KSamplerAdvanced.
+pub fn SamplingSession.sample(
+    mut session: SamplingSession,
+    kind: SamplerKind,
+    latent: bloody.tensor.engine.HostTensor,
+    schedule: [f32],
+    options: SampleOptions,
+    denoiser: (bloody.tensor.engine.HostTensor, f32) -> bloody.tensor.engine.HostTensor,
+    progress: (u64, u64, bloody.tensor.engine.HostTensor) -> (),
+    cancelled: u64 -> bool
+) -> SampleResult fails { bloody.tensor.engine.Error } {
+    let sigmas = slice_sigmas(schedule, options.start_step, options.end_step, options.return_with_leftover_noise)?
+    let total = sigmas.len() - 1
+    for i in 0..total {
+        if !(std.f32.is_finite(sigmas[i]) && sigmas[i] > 0.0 && sigmas[i + 1] >= 0.0 && sigmas[i + 1] <= sigmas[i]) {
+            fail .InvalidValue
+        }
+    }
+    let x = latent.clone()
+    let previous: Option<bloody.tensor.engine.HostTensor> = .None
+    let last_h: f32 = 0.0
+    for i in 0..total {
+        if cancelled(i) { return SampleResult { latent: x, steps_done: i, cancelled: true } }
+        let sigma = sigmas[i]
+        let next = sigmas[i + 1]
+        if i == 0 && options.add_noise && !options.disable_noise {
+            let noise = session.prepare_noise(x, options.batch_indices)?
+            let scale = sigma
+            if options.sigma_max is .Some(maximum) {
+                if sigma >= maximum * 0.99999 { scale = std.f32.sqrt(1.0 + sigma * sigma) }
+            }
+            x = combine(x, 1.0, noise, scale)?
+        }
+        let clean = denoiser(x, sigma)
+        if clean.descriptor().shape != x.descriptor().shape { fail .InvalidShape }
+        progress(i, total, clean)
+        if next == 0.0 {
+            x = clean
+        } else if next < sigma {
+            let ratio = next / sigma
+            match kind {
+                .Euler | .Ddim => { x = euler(x, clean, ratio)? }
+                .EulerAncestral => { x = ancestral(mut session, x, clean, sigma, next)? }
+                .Heun => {
+                    let predictor = euler(x, clean, ratio)?
+                    let corrected = denoiser(predictor, next)
+                    let slope = combine(predictor, 1.0 / next, corrected, -1.0 / next)?
+                    let midpoint = combine(x, 0.5, predictor, 0.5)?
+                    x = combine(midpoint, 1.0, slope, (next - sigma) * 0.5)?
+                }
+                .Dpmpp2m => {
+                    let h = -std.f32.ln(ratio)
+                    if previous is .Some(old) {
+                        let adjustment = 0.5 * h / last_h
+                        let estimate = combine(clean, 1.0 + adjustment, old, -adjustment)?
+                        x = euler(x, estimate, ratio)?
+                    } else {
+                        x = euler(x, clean, ratio)?
+                    }
+                    last_h = h
+                    previous = .Some(clean)
+                }
+            }
+        }
+    }
+    SampleResult { latent: x, steps_done: total, cancelled: false }
+}

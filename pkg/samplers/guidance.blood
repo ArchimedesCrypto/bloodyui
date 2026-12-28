@@ -1,0 +1,94 @@
+namespace bloody.samplers
+
+/// Area and mask weights are optional full latent maps or shared spatial
+/// planes (last two dimensions). Predictions are full-sized, in entry order.
+pub struct CondEntry {
+    pub embedding: bloody.tensor.engine.HostTensor
+    pub pooled: Option<bloody.tensor.engine.HostTensor> = .None
+    pub area: Option<bloody.tensor.engine.HostTensor> = .None
+    pub mask: Option<bloody.tensor.engine.HostTensor> = .None
+    pub strength: f32 = 1.0
+    pub start_sigma: f32 = std.f32.MAX
+    pub end_sigma: f32 = 0.0
+}
+
+pub fn CondEntry.active(entry: CondEntry, sigma: f32) -> bool {
+    sigma <= entry.start_sigma && sigma >= entry.end_sigma && entry.strength != 0.0
+}
+
+fn check_map(weights: Option<bloody.tensor.engine.HostTensor>, shape: [u64]) fails { bloody.tensor.engine.Error } {
+    if weights is .Some(w) {
+        let dims = w.descriptor().shape
+        let n = shape.len()
+        if dims == shape { return }
+        if n < 2 || dims.len() != 2 || dims[0] != shape[n - 2] || dims[1] != shape[n - 1] {
+            fail .InvalidShape
+        }
+    }
+}
+
+fn weight_at(weights: Option<bloody.tensor.engine.HostTensor>, index: u64) -> f32 fails { bloody.tensor.engine.Error } {
+    if weights is .Some(w) { return w.at(index % w.len())? }
+    1.0
+}
+
+/// Normalize overlapping regions independently at each position. Uncovered
+/// positions retain the caller's fallback (e.g. the global prediction).
+pub fn compose(entries: [CondEntry], predictions: [bloody.tensor.engine.HostTensor], sigma: f32, fallback: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    if entries.len() != predictions.len() { fail .InvalidShape }
+    let shape = fallback.descriptor().shape
+    let data: Vec<f32> = Vec.filled(fallback.len(), 0.0)
+    let weights: Vec<f32> = Vec.filled(fallback.len(), 0.0)
+    for j in 0..entries.len() {
+        if !entries[j].active(sigma) { continue }
+        if predictions[j].descriptor().shape != shape { fail .InvalidShape }
+        check_map(entries[j].area, shape)?
+        check_map(entries[j].mask, shape)?
+        for i in 0..fallback.len() {
+            let w = entries[j].strength * weight_at(entries[j].area, i)? * weight_at(entries[j].mask, i)?
+            weights[i] += w
+            data[i] += w * predictions[j].at(i)?
+        }
+    }
+    for i in 0..fallback.len() {
+        data[i] = if weights[i] == 0.0 { fallback.at(i)? } else { data[i] / weights[i] }
+    }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}
+
+fn centered_sum(x: bloody.tensor.engine.HostTensor, start: u64, count: u64) -> f64 fails { bloody.tensor.engine.Error } {
+    let mean: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..count {
+        let value = x.at(start + i)?.to_f64()
+        let delta = value - mean
+        mean += delta / (i + 1).to_f64()
+        sum += delta * (value - mean)
+    }
+    sum
+}
+
+/// Lazy unconditional evaluation. Rescale blends toward matching the
+/// conditional standard deviation independently for each batch item.
+pub fn guidance(cond: bloody.tensor.engine.HostTensor, guidance_scale: f32, rescale: f32, uncond: () -> bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    if !(rescale >= 0.0 && rescale <= 1.0) { fail .InvalidValue }
+    if guidance_scale == 1.0 { return cond.clone() }
+    let negative = uncond()
+    let guided = combine(negative, 1.0 - guidance_scale, cond, guidance_scale)?
+    if rescale == 0.0 || cond.len() == 0 { return guided }
+    let shape = cond.descriptor().shape
+    let batch = if shape.len() > 1 { shape[0] } else { 1 }
+    let width = cond.len() / batch
+    let data: Vec<f32> = Vec.with_capacity(cond.len())
+    for b in 0..batch {
+        let start = b * width
+        let variance = centered_sum(guided, start, width)?
+        let factor: f32 = 1.0
+        if variance > 0.0 {
+            let ratio = std.f64.sqrt(centered_sum(cond, start, width)? / variance)
+            factor = std.f32.lerp(1.0, ratio.to_f32(), rescale)
+        }
+        for i in start..(start + width) { data.push(factor * guided.at(i)?) }
+    }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}

@@ -1,0 +1,66 @@
+namespace bloody.samplers
+
+fn near(actual: f32, expected: f32) {
+    let diff = actual - expected
+    assert diff >= -0.00001 && diff <= 0.00001
+}
+
+test "torch CPU seed 42 scalar cache, contiguous vector and overlapping tail" {
+    let a = ComfyCpuRng.new(42)
+    let first = a.randn_f32(1)
+    near(first[0], 0.33669037)
+    let rest = a.randn_f32(4)
+    near(rest[0], 0.12880941)
+    near(rest[3], -1.1228564)
+    let b = ComfyCpuRng.new(42)
+    let block = b.randn_f32(16)
+    near(block[0], 1.9269153)
+    near(block[7], -1.604667)
+    near(block[8], -0.7521353)
+    near(block[15], 0.7624454)
+    let c = ComfyCpuRng.new(42)
+    let tail = c.randn_f32(17)
+    near(tail[1], -0.15959747)
+    near(tail[16], -0.30972677)
+    let d = ComfyCpuRng.new(42)
+    let large = d.randn_f32(1024)
+    near(large[623], 1.1792222)
+    near(large[624], -0.4137862)
+    near(large[1023], 1.5817503)
+}
+
+test "noise profiles repeat by seed and have unit normal moments" {
+    let profiles: Vec<RngProfile> = [.ComfyCpu, .BloodPortable]
+    for profile in profiles {
+        let a = SamplingSession.new(profile, 13)
+        let b = SamplingSession.new(profile, 13)
+        let c = SamplingSession.new(profile, 14)
+        let x = draw(mut a, 8192)
+        assert x == draw(mut b, 8192)
+        assert x != draw(mut c, 8192)
+        let sum: f32 = 0.0
+        let squares: f32 = 0.0
+        for v in x {
+            sum += v
+            squares += v * v
+        }
+        let mean = sum / 8192.0
+        let variance = squares / 8192.0 - mean * mean
+        assert mean > -0.05 && mean < 0.05
+        assert variance > 0.93 && variance < 1.07
+    }
+    let rng = BloodPortableRng.new(9)
+    let chunk = rng.randn_f32(7)
+    assert chunk[5] == rng.normal_at(5)
+    assert rng.randn_f32(1)[0] == rng.normal_at(7)
+}
+
+test "indexed noise skips missing indices, shares repeated rows and advances once" {
+    let session = SamplingSession.new(.ComfyCpu, 42)
+    let latent = bloody.tensor.engine.HostTensor.new([3, 1], [0.0, 0.0, 0.0])?
+    let noise = session.prepare_noise(latent, [3, 0, 3])?
+    near(noise.at(0)?, 0.23033303)
+    near(noise.at(1)?, 0.33669037)
+    assert noise.at(2)? == noise.at(0)?
+    near(draw(mut session, 1)[0], -1.1228564)
+}

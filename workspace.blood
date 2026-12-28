@@ -6,6 +6,7 @@ Workspace {
         "pkg/gpu_hal"
         "pkg/gpu_cuda"
         "pkg/tensor"
+        "pkg/samplers"
         "pkg/weights"
         "pkg/schema"
         "pkg/storage"

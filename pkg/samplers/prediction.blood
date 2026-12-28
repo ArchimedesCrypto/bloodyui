@@ -1,0 +1,30 @@
+namespace bloody.samplers
+
+@derive(Copy, Eq)
+pub enum PredictionType { Eps, VPred, ConstFlow, X0 }
+
+pub fn PredictionType.calculate_input(kind: PredictionType, sigma: f32, noise: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor {
+    if kind == .ConstFlow { return noise.clone() }
+    bloody.tensor.engine.scale(noise, 1.0 / std.f32.sqrt(1.0 + sigma * sigma))
+}
+
+fn combine(x: bloody.tensor.engine.HostTensor, a: f32, y: bloody.tensor.engine.HostTensor, b: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let shape = x.descriptor().shape
+    if shape != y.descriptor().shape { fail .InvalidShape }
+    let data: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() { data.push(a * x.at(i)? + b * y.at(i)?) }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}
+
+/// model_input is the original, unscaled noisy latent.
+pub fn PredictionType.calculate_denoised(kind: PredictionType, sigma: f32, model_out: bloody.tensor.engine.HostTensor, model_input: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    if kind == .X0 {
+        if model_out.descriptor().shape != model_input.descriptor().shape { fail .InvalidShape }
+        return model_out.clone()
+    }
+    if kind == .VPred {
+        let variance = 1.0 + sigma * sigma
+        return combine(model_input, 1.0 / variance, model_out, -sigma / std.f32.sqrt(variance))?
+    }
+    combine(model_input, 1.0, model_out, -sigma)?
+}

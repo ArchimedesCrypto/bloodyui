@@ -1,0 +1,133 @@
+namespace bloody.samplers
+
+@derive(Copy, Eq)
+pub enum SchedulerKind { Normal, Simple, Karras, Exponential, SgmUniform, DdimUniform, Beta }
+
+/// SD1.5 / SDXL training grid, in ascending order.
+pub fn discrete_sigmas() -> Vec<f32> {
+    let grid: Vec<f32> = Vec.with_capacity(1000)
+    let alpha_bar: f64 = 1.0
+    let start = std.f64.sqrt(0.00085)
+    let span = std.f64.sqrt(0.012) - start
+    for i in 0..1000 {
+        let root = start + span * i.to_f64() / 999.0
+        alpha_bar *= 1.0 - root * root
+        grid.push(std.f64.sqrt((1.0 - alpha_bar) / alpha_bar).to_f32())
+    }
+    grid
+}
+
+fn interpolate(grid: [f32], t: f64) -> f32 {
+    let base = std.f64.floor(t).to_u64()
+    let weight = (t - base.to_f64()).to_f32()
+    if weight == 0.0 || base == 999 { return grid[base] }
+    std.f32.exp(std.f32.lerp(std.f32.ln(grid[base]), std.f32.ln(grid[base + 1]), weight))
+}
+
+fn timestep(grid: [f32], sigma: f32) -> f64 {
+    if sigma <= grid[0] { return 0.0 }
+    if sigma >= grid[999] { return 999.0 }
+    let lo: u64 = 0
+    let hi: u64 = 999
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2
+        if grid[mid] <= sigma { lo = mid } else { hi = mid }
+    }
+    let a = std.f64.ln(grid[lo].to_f64())
+    lo.to_f64() + (std.f64.ln(sigma.to_f64()) - a) / (std.f64.ln(grid[hi].to_f64()) - a)
+}
+
+pub fn timestep_to_sigma(t: f32) -> f32 {
+    interpolate(discrete_sigmas(), std.f64.clamp(t.to_f64(), 0.0, 999.0))
+}
+
+pub fn sigma_to_timestep(sigma: f32) -> f32 {
+    timestep(discrete_sigmas(), sigma).to_f32()
+}
+
+// Integrate x^(-0.4) (1-x)^(-0.4) by the binomial series on [0, 0.5].
+// Symmetry bounds the ratio of consecutive terms by 1/2.
+fn beta_cdf(x: f64) -> f64 {
+    let term: f64 = 1.0
+    let sum: f64 = 0.0
+    for n in 0..48 {
+        let k = n.to_f64()
+        sum += term / (k + 0.6)
+        term *= x * (k + 0.4) / (k + 1.0)
+    }
+    sum * std.f64.pow(x, 0.6) / 2.4153442080024714
+}
+
+fn beta_quantile(p: f64) -> f64 {
+    if p == 0.5 { return 0.5 }
+    let target = std.f64.min(p, 1.0 - p)
+    let lo: f64 = 0.0
+    let hi: f64 = 0.5
+    for _ in 0..36 {
+        let mid = (hi + lo) * 0.5
+        if beta_cdf(mid) < target { lo = mid } else { hi = mid }
+    }
+    if p < 0.5 { lo } else { 1.0 - lo }
+}
+
+fn schedule_point(kind: SchedulerKind, i: u64, n: u64, low: f64, high: f64, grid: [f32]) -> f32 {
+    let fraction = i.to_f64() / n.to_f64()
+    let u = if n == 1 { 0.0 } else { i.to_f64() / (n - 1).to_f64() }
+    let first = timestep(grid, high.to_f32())
+    let last = timestep(grid, low.to_f32())
+    let span = first - last
+    match kind {
+        .Karras => {
+            let a = std.f64.pow(high, 1.0 / 7.0)
+            let b = std.f64.pow(low, 1.0 / 7.0)
+            std.f64.pow(std.f64.lerp(a, b, u), 7.0).to_f32()
+        }
+        .Exponential => std.f64.exp(std.f64.lerp(std.f64.ln(high), std.f64.ln(low), u)).to_f32()
+        .Normal => interpolate(grid, first - u * span)
+        .SgmUniform => interpolate(grid, first - fraction * span)
+        .Simple => interpolate(grid, std.f64.max(last, first - std.f64.floor(fraction * (span + 1.0))))
+        .DdimUniform => {
+            // Reverse the offset-one integer grid, retaining exactly n entries.
+            let stride = std.f64.floor((span + 1.0) / n.to_f64())
+            let t = if stride < 1.0 { first - u * span } else { last + 1.0 + (n - 1 - i).to_f64() * stride }
+            interpolate(grid, std.f64.min(first, t))
+        }
+        .Beta => {
+            // Keep repeated rounded quantiles so step indices stay stable.
+            let t = last + std.f64.round_ties_even(span * beta_quantile(1.0 - fraction))
+            interpolate(grid, std.f64.min(first, t))
+        }
+    }
+}
+
+/// Partial denoise takes the final steps from a longer schedule without
+/// allocating the discarded prefix. Zero denoise is an empty trajectory.
+pub fn compute_sigmas(scheduler: SchedulerKind, steps: u64, denoise: f32, sigma_min: f32, sigma_max: f32) -> Vec<f32> fails { bloody.tensor.engine.Error } {
+    if !(denoise >= 0.0 && denoise <= 1.0 && sigma_min > 0.0 && sigma_max >= sigma_min && std.f32.is_finite(sigma_max)) {
+        fail .InvalidValue
+    }
+    if denoise == 0.0 || steps == 0 { return [0.0] }
+    let length = std.f64.floor((steps.to_f32() / denoise).to_f64())
+    if length < steps.to_f64() || length >= std.u64.MAX.to_f64() { fail .Overflow }
+    let n = length.to_u64()
+    let grid = discrete_sigmas()
+    let result: Vec<f32> = Vec.with_capacity(steps + 1)
+    for i in (n - steps)..n {
+        let sigma = schedule_point(scheduler, i, n, sigma_min.to_f64(), sigma_max.to_f64(), grid)
+        result.push(std.f32.clamp(sigma, sigma_min, sigma_max))
+    }
+    result.push(0.0)
+    result
+}
+
+/// end_step is exclusive. An unfinished trajectory may retain its true
+/// endpoint for a subsequent sampler, otherwise force a final x0 prediction.
+pub fn slice_sigmas(sigmas: [f32], start_step: u64, end_step: u64, return_with_leftover_noise: bool) -> Vec<f32> fails { bloody.tensor.engine.Error } {
+    if sigmas.is_empty() { fail .InvalidValue }
+    let end = std.num.min(end_step, sigmas.len() - 1)
+    if start_step >= end { return [0.0] }
+    let result: Vec<f32> = []
+    for i in start_step..end { result.push(sigmas[i]) }
+    result.push(if return_with_leftover_noise { sigmas[end] } else { 0.0 })
+    result
+}
