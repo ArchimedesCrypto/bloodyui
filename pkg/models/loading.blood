@@ -11,7 +11,7 @@ pub struct Bundle {
     pub vae: Weights
 }
 
-fn materialize(f: bloody.weights.SafetensorsFile, i: u64, t: bloody.weights.TensorEntry)
+pub fn materialize(f: bloody.weights.SafetensorsFile, i: u64, t: bloody.weights.TensorEntry)
     -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
     let bytes = f.tensor_bytes(i) ?? fail .InvalidValue
     let data: Vec<f32> = []

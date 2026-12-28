@@ -1,0 +1,43 @@
+namespace bloody.nodes_extras
+
+fn load_control(a: bloody.nodes_core.Inputs, mut s: ExtrasStore) -> bloody.graph.RuntimeValue needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let name = a.string("control_net_name","")?
+    if name == "tiny-controlnet" {
+        return s.put("CONTROL_NET",.Control(bloody.models.Weights.tiny(),[2,2,4,4]))
+    }
+    let p = load_weights(mut s,"controlnet",name)?
+    s.put("CONTROL_NET",.Control(move p,[16,32,96,256]))
+}
+
+fn control_sigma(percent: f32) -> f32 {
+    if percent == 0.0 { return std.f32.MAX }
+    if percent == 1.0 { return 0.0 }
+    bloody.samplers.timestep_to_sigma(999.0*(1.0-percent))
+}
+
+fn apply_control(advanced: bool, a: bloody.nodes_core.Inputs, mut s: ExtrasStore) -> Vec<bloody.graph.RuntimeValue> fails { bloody.tensor.engine.Error } {
+    let .Control(p,widths) = s.get(a,"control_net","CONTROL_NET")? else { fail .InvalidValue }
+    let .Image(hint) = a.value(s.core,"image")? else { fail .InvalidValue }
+    let start = if advanced { a.number("start_percent",0.0)? } else { 0.0 }
+    let end = if advanced { a.number("end_percent",1.0)? } else { 1.0 }
+    if !(start >= 0.0 && end <= 1.0 && start <= end) { fail .InvalidValue }
+    let mask: Option<bloody.tensor.engine.HostTensor> = .None
+    if a.values.get_view("mask").is_some() {
+        let .Mask(m) = a.value(s.core,"mask")? else { fail .InvalidValue }
+        let d = m.descriptor().shape
+        if d.len() < 2 || d.len() > 4 || (d.len() == 4 && d[1] != 1) { fail .InvalidShape }
+        let data: Vec<f32> = []
+        append(mut data,m)?
+        mask = .Some(bloody.tensor.engine.HostTensor.new([if d.len() == 2 { 1 } else { d[0] },1,d[d.len()-2],d[d.len()-1]],move data)?)
+    }
+    let control = bloody.models.ControlNet { weights: p.clone(), hint: rgb(hint)?, hint_widths: widths.clone(),
+        strength: a.number("strength",1.0)?, start_sigma: control_sigma(start), end_sigma: control_sigma(end), mask: move mask }
+    let names: Vec<str> = if advanced { ["positive","negative"] } else { ["conditioning"] }
+    let out: Vec<bloody.graph.RuntimeValue> = []
+    for name in names {
+        let regions = bloody.nodes_core.conditions(a,s.core,name)?
+        for r in mut regions { r.controls.controls.push(control.clone()) }
+        out.push(s.core.put(.Conditioning(move regions)))
+    }
+    move out
+}

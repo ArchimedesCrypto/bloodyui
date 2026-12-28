@@ -1,0 +1,83 @@
+namespace bloody.nodes_extras
+
+// Half-pixel coordinates, with clamped borders for all four cubic taps.
+fn cubic(t: f32) -> f32 {
+    let u = std.f32.abs(t)
+    if u <= 1.0 { return ((1.25*u-2.25)*u)*u+1.0 }
+    ((-0.75*u+3.75)*u-6.0)*u+3.0
+}
+
+fn source_index(i: i64, n: u64) -> u64 {
+    if i < 0 { return 0 }
+    std.num.min(i.to_u64(),n-1)
+}
+
+// Separable sampling, operating along one spatial dimension per pass.
+// Bislerp interpolates feature direction on the sphere and magnitude linearly.
+fn axis(x: bloody.tensor.engine.HostTensor, size: u64, horizontal: bool, method: str) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = x.descriptor().shape
+    let src = if horizontal { d[3] } else { d[2] }
+    let lines = if horizontal { d[2] } else { d[3] }
+    if src == size { return x.clone() }
+    let plane = src*lines
+    let stride = if horizontal { 1u64 } else { lines }
+    let data: Vec<f32> = Vec.filled(d[0]*d[1]*lines*size,0.0)
+    for b in 0..d[0] {
+        for line in 0..lines {
+            let base = b*d[1]*plane + (if horizontal { line*src } else { line })
+            for i in 0..size {
+                let pos = (i.to_f32()+0.5)*src.to_f32()/size.to_f32()-0.5
+                let low = std.f32.floor(pos).to_i64()
+                let frac = pos-low.to_f32()
+                let left = base+source_index(low,src)*stride
+                let right = base+source_index(low+1,src)*stride
+                let a = 1.0-frac
+                let f = frac
+                if method == "bislerp" {
+                    let xx: f32 = 0.0
+                    let yy: f32 = 0.0
+                    let xy: f32 = 0.0
+                    for c in 0..d[1] {
+                        let u = x.at(left+c*plane)?
+                        let v = x.at(right+c*plane)?
+                        xx += u*u
+                        yy += v*v
+                        xy += u*v
+                    }
+                    let nx = std.f32.sqrt(xx)
+                    let ny = std.f32.sqrt(yy)
+                    if nx*ny > 0.0 {
+                        let cosine = xy/(nx*ny)
+                        if std.f32.abs(cosine) < 0.9995 {
+                            let theta = std.f32.acos(cosine)
+                            let scale = std.f32.lerp(nx,ny,frac)/std.f32.sin(theta)
+                            a = std.f32.sin(theta*(1.0-frac))*scale/nx
+                            f = std.f32.sin(theta*frac)*scale/ny
+                        }
+                    }
+                }
+                for c in 0..d[1] {
+                    let offset = base+c*plane
+                    let v: f32 = 0.0
+                    if method == "nearest-exact" {
+                        v = x.at(offset+((2*i+1)*src/(2*size))*stride)?
+                    } else if method == "area" {
+                        let first = i*src/size
+                        let stop = ((i+1)*src+size-1)/size
+                        for k in first..stop { v += x.at(offset+k*stride)? }
+                        v = v/(stop-first).to_f32()
+                    } else if method == "bicubic" {
+                        for k in 0..4 {
+                            let j = low+k.to_i64()-1
+                            v += cubic(pos-j.to_f32())*x.at(offset+source_index(j,src)*stride)?
+                        }
+                    } else { v = a*x.at(left+c*plane)? + f*x.at(right+c*plane)? }
+                    let dest = if horizontal { line*size+i } else { i*lines+line }
+                    data[(b*d[1]+c)*size*lines+dest] = v
+                }
+            }
+        }
+    }
+    d[if horizontal { 3u64 } else { 2u64 }] = size
+    bloody.tensor.engine.HostTensor.new(move d,move data)?
+}

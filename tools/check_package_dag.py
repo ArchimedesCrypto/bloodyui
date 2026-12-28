@@ -27,7 +27,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "bloody_plugin_abi": {"bloody_schema", "bloody_core"},
     "bloody_storage": {"bloody_core"},
     "bloody_nodes_core": {"bloody_graph", "bloody_schema", "bloody_tensor", "bloody_models", "bloody_samplers", "bloody_storage", "bloody_core"},
-    "bloody_nodes_extras": {"bloody_graph", "bloody_schema", "bloody_tensor", "bloody_models", "bloody_samplers", "bloody_storage", "bloody_core"},
+    "bloody_nodes_extras": {"bloody_nodes_core", "bloody_weights", "bloody_graph", "bloody_schema", "bloody_tensor", "bloody_models", "bloody_samplers", "bloody_storage", "bloody_core"},
     "bloody_plugin_host": {"bloody_plugin_abi", "bloody_graph", "bloody_tensor", "bloody_storage", "bloody_core"},
     "bloody_protocol": {"bloody_schema", "bloody_workflow", "bloody_core"},
     "bloody_runtime": {"bloody_executor", "bloody_nodes_core", "bloody_nodes_extras", "bloody_plugin_host", "bloody_storage", "bloody_protocol", "bloody_tensor", "bloody_core"},

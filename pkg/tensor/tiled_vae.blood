@@ -24,13 +24,31 @@ fn feather_weight(i: u64, size: u64, overlap: u64, kind: Feather) -> f32 {
 /// sees real image boundaries and can apply its usual padding there.
 pub fn tiled_process_2d(x: HostTensor, config: TileConfig, transform: HostTensor -> Result<HostTensor, Error>) -> HostTensor fails { Error } {
     let shape = x.descriptor().shape
+    if shape.len() != 4 { fail .InvalidShape }
+    tiled_resample_2d(x, config, 1, 1, shape[1], transform)?
+}
+
+/// Input and output strides give the pixel size of a common grid cell.
+/// For a KL encoder use (8,1), for a decoder (1,8). Tile geometry is in
+/// input pixels and must align with the grid, including the halo.
+pub fn tiled_resample_2d(x: HostTensor, config: TileConfig, input_stride: u64, output_stride: u64, channels: u64,
+    transform: HostTensor -> Result<HostTensor, Error>) -> HostTensor fails { Error } {
+    let shape = x.descriptor().shape
     let overlap = config.overlap
     if shape.len() != 4 || x.len() == 0 || config.height <= overlap || config.width <= overlap { fail .InvalidShape }
     let h = shape[2]
     let w = shape[3]
     let planes = shape[0] * shape[1]
-    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
-    let weights: Vec<f32> = Vec.filled(h * w, 0.0)
+    if input_stride == 0 || output_stride == 0 || channels == 0 { fail .InvalidShape }
+    for size in [h,w,config.height,config.width,overlap,config.halo] {
+        if size % input_stride != 0 { fail .InvalidShape }
+    }
+    let oh = (h/input_stride).checked_mul(output_stride) catch { _ => fail .InvalidShape }
+    let ow = (w/input_stride).checked_mul(output_stride) catch { _ => fail .InvalidShape }
+    let output: Vec<u64> = [shape[0],channels,oh,ow]
+    let out: Vec<f32> = Vec.filled(count(output)?, 0.0)
+    let blend = overlap/input_stride*output_stride
+    let weights: Vec<f32> = Vec.filled(oh * ow, 0.0)
     let y: u64 = 0
     while y < h {
         let rows = std.num.min(config.height, h - y)
@@ -53,16 +71,21 @@ pub fn tiled_process_2d(x: HostTensor, config: TileConfig, transform: HostTensor
                 .Ok(value) => value
                 .Err(e) => fail e
             }
-            if result.descriptor().shape != tile.descriptor().shape { fail .InvalidShape }
-            for r in 0..rows {
-                let wy = feather_weight(r, rows, overlap, config.feather)
-                for c in 0..cols {
-                    let weight = wy * feather_weight(c, cols, overlap, config.feather)
-                    let pixel = (y + r) * w + col + c
+            let rh = th/input_stride*output_stride
+            let rw = tw/input_stride*output_stride
+            if result.descriptor().shape != [shape[0], channels, rh, rw] { fail .InvalidShape }
+            let nr = rows/input_stride*output_stride
+            let nc = cols/input_stride*output_stride
+            for r in 0..nr {
+                let wy = feather_weight(r, nr, blend, config.feather)
+                for c in 0..nc {
+                    let weight = wy * feather_weight(c, nc, blend, config.feather)
+                    let pixel = (y/input_stride*output_stride + r)*ow + col/input_stride*output_stride + c
                     weights[pixel] += weight
-                    for p in 0..planes {
-                        let index = p * h * w + pixel
-                        out[index] += weight * result.at((p * th + top + r) * tw + left + c)?
+                    for p in 0..(shape[0]*channels) {
+                        let index = p*oh*ow + pixel
+                        let src = (p*rh + top/input_stride*output_stride + r)*rw + left/input_stride*output_stride + c
+                        out[index] += weight * result.at(src)?
                     }
                 }
             }
@@ -72,6 +95,6 @@ pub fn tiled_process_2d(x: HostTensor, config: TileConfig, transform: HostTensor
         if rows == h - y { break }
         y += rows - overlap
     }
-    for i in 0..x.len() { out[i] = out[i] / weights[i % (h * w)] }
-    HostTensor.new(move shape, move out)?
+    for i in 0..out.len() { out[i] = out[i] / weights[i % (oh * ow)] }
+    HostTensor.new(move output, move out)?
 }

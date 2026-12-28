@@ -1,0 +1,50 @@
+namespace bloody.nodes_extras
+
+pub fn dispatch_extra_node(id: str, a: bloody.nodes_core.Inputs, mut s: ExtrasStore)
+    -> Vec<bloody.graph.RuntimeValue> needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    match id {
+        "DualCLIPLoader" | "TripleCLIPLoader" => [load_clip(id,a,mut s)?]
+        "CLIPTextEncodeFlux" | "CLIPTextEncodeSD3" | "CLIPTextEncodeSDXL" => {
+            let encoded = encode(id,a,s)?
+            [s.core.put(.Conditioning([move encoded]))]
+        }
+        "FluxGuidance" => {
+            let regions = bloody.nodes_core.conditions(a,s.core,"conditioning")?
+            for r in mut regions { r.guidance = .Some(a.number("guidance",3.5)?) }
+            [s.core.put(.Conditioning(move regions))]
+        }
+        "ModelSamplingFlux" => {
+            let model = flux_model(a,s)?
+            [s.core.put(.Model(move model))]
+        }
+        "ControlNetLoader" => [load_control(a,mut s)?]
+        "ControlNetApply" | "ControlNetApplyAdvanced" => apply_control(id == "ControlNetApplyAdvanced",a,mut s)?
+        "UpscaleModelLoader" => [upscale_model(a,mut s)?]
+        "ImageUpscaleWithModel" => {
+            let image = upscale_image(a,s)?
+            [s.core.put(.Image(move image))]
+        }
+        "LoraLoaderAdvanced" | "CreateHookLora" | "CreateHookLoraModelOnly" | "SetHookKeyframes" |
+        "CombineHooks" | "CombineHooks2" | "SetModelHooksOnCond" => patch_node(id,a,mut s)?
+        "VAEEncodeTiled" | "VAEDecodeTiled" => {
+            let value = tiled(id == "VAEEncodeTiled",a,s.core)?
+            [s.core.put(move value)]
+        }
+        "ImageCrop" | "ImageFlip" | "ImageBatch" => {
+            let x = transform(id,a,s.core)?
+            [s.core.put(.Image(move x))]
+        }
+        "EmptySD3LatentImage" | "LatentUpscale" | "LatentUpscaleBy" | "LatentBlend" => {
+            let z = latent(id,a,s.core)?
+            [s.core.put(.Latent(move z))]
+        }
+        "StartLoop" => {
+            let items: Vec<bloody.graph.RuntimeValue> = []
+            if a.values.get_view("mode.list").is_some() { items.push(a.values.get("mode.list") ?? fail .InvalidValue) }
+            else if a.values.get_view("list").is_some() { items.push(a.values.get("list") ?? fail .InvalidValue) }
+            s.start_loop(a,move items)?
+        }
+        "EndLoop" => s.end_loop(a)? ?? []
+        _ => fail .InvalidValue
+    }
+}

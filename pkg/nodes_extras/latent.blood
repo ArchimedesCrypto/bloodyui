@@ -1,0 +1,58 @@
+namespace bloody.nodes_extras
+
+fn empty(a: bloody.nodes_core.Inputs) -> bloody.nodes_core.Latent fails { bloody.tensor.engine.Error } {
+    let w = a.size("width",1024)?
+    let h = a.size("height",1024)?
+    let b = a.size("batch_size",1)?
+    if w < 16 || h < 16 || w%8 != 0 || h%8 != 0 || w > 16384 || h > 16384 ||
+        b == 0 || b > 4096 || w*h*b > 268435456 { fail .InvalidShape }
+    bloody.nodes_core.Latent { samples: bloody.tensor.engine.HostTensor.new([b,16,h/8,w/8],Vec.filled(b*w*h/4,0.0))? }
+}
+
+fn resize(x: bloody.tensor.engine.HostTensor, h: u64, w: u64, crop: bool, method: str) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = x.descriptor().shape
+    if d.len() != 4 || h == 0 || w == 0 || h > 16384 || w > 16384 || x.len() == 0 ||
+        d[0]*d[1] > 268435456/(w*h) { fail .InvalidShape }
+    let source = x.clone()
+    if crop {
+        let y = (d[2]-std.num.min(d[2],d[3]*h/w))/2
+        let left = (d[3]-std.num.min(d[3],d[2]*w/h))/2
+        source = window(x,y,left,d[2]-2*y,d[3]-2*left,false,false)?
+    }
+    match method {
+        "nearest-exact" | "area" | "bicubic" | "bislerp" => axis(axis(source,w,true,method)?,h,false,method)?
+        "bilinear" => bloody.tensor.engine.upsample_bilinear_2d(source,h,w)?
+        _ => fail .InvalidValue
+    }
+}
+
+fn latent(id: str, a: bloody.nodes_core.Inputs, s: bloody.nodes_core.NodeValueStore) -> bloody.nodes_core.Latent fails { bloody.tensor.engine.Error } {
+    if id == "EmptySD3LatentImage" { return empty(a)? }
+    let blend = id == "LatentBlend"
+    let .Latent(z) = a.value(s,if blend { "samples1" } else { "samples" })? else { fail .InvalidValue }
+    let d = z.samples.descriptor().shape
+    if d.len() != 4 || z.samples.len() == 0 { fail .InvalidShape }
+    let result = z.clone()
+    if blend {
+        let .Latent(y) = a.value(s,"samples2")? else { fail .InvalidValue }
+        let f = a.number("blend_factor",0.5)?
+        let other = resize(y.samples,d[2],d[3],true,"bicubic")?
+        result.samples = bloody.tensor.engine.add(bloody.tensor.engine.scale(z.samples,f),bloody.tensor.engine.scale(other,1.0-f))?
+    } else {
+        let h = a.size("height",512)?/8
+        let w = a.size("width",512)?/8
+        if id == "LatentUpscaleBy" {
+            let f = a.number("scale_by",1.5)?
+            if !(f > 0.0 && f <= 8.0) { fail .InvalidValue }
+            h = std.f32.round(d[2].to_f32()*f).to_u64()
+            w = std.f32.round(d[3].to_f32()*f).to_u64()
+        } else {
+            if h == 0 && w == 0 { return result }
+            if h > 2048 || w > 2048 { fail .InvalidShape }
+            if h == 0 { h = std.num.max(1,w*d[2]/d[3]) }
+            if w == 0 { w = std.num.max(1,h*d[3]/d[2]) }
+        }
+        result.samples = resize(z.samples,h,w,a.string("crop","disabled")? == "center",a.string("upscale_method","nearest-exact")?)?
+    }
+    move result
+}

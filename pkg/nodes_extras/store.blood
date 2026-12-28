@@ -1,0 +1,55 @@
+namespace bloody.nodes_extras
+
+/// The core store allocates all handle IDs, including extension slots. A
+/// generation reset invalidates both kinds of handles together.
+pub struct ExtrasStore {
+    pub core: bloody.nodes_core.NodeValueStore
+    pub tokenizer: Option<bloody.models.Unigram> = .None
+    pub adapter_names: Map<str,u64> = []
+    priv values: Vec<Extra> = []
+    priv loops: Vec<LoopState> = []
+}
+
+enum Extra {
+    Control(bloody.models.Weights, Vec<u64>)
+    Upscaler(bloody.models.Weights, bloody.models.RRDBConfig)
+    Hooks(Vec<bloody.nodes_core.Hook>)
+    Frames(Vec<bloody.nodes_core.Keyframe>)
+}
+
+pub fn ExtrasStore.new() -> ExtrasStore { ExtrasStore { core: bloody.nodes_core.NodeValueStore.new() } }
+
+pub fn ExtrasStore.reset(mut s: ExtrasStore) {
+    s.core.reset()
+    s.values = []
+    s.adapter_names = []
+    s.loops = []
+}
+
+fn ExtrasStore.put(mut s: ExtrasStore, tag: str, move value: Extra) -> bloody.graph.RuntimeValue {
+    let index = s.values.len()
+    s.values.push(move value)
+    s.core.put(.Extension { tag: tag.clone(), index })
+}
+
+fn ExtrasStore.get(s: ExtrasStore, a: bloody.nodes_core.Inputs, name: str, expected: str) -> Extra fails { bloody.tensor.engine.Error } {
+    let .Extension { tag, index } = a.value(s.core, name)? else { fail .InvalidValue }
+    if tag != expected || index >= s.values.len() { fail .InvalidValue }
+    s.values[index].clone()
+}
+
+fn load_weights(mut s: ExtrasStore, folder: str, name: str) -> bloody.models.Weights needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let path = bloody.nodes_core.model_path(mut s.core, folder, name)?
+    let f = bloody.weights.SafetensorsFile.open(path) ?? fail .InvalidValue
+    defer bloody.weights.SafetensorsFile.close_quiet(move f)
+    let header = f.index()
+    let p = bloody.models.Weights.new()
+    for i in 0..header.tensors.len() {
+        let t = header.tensors[i].clone()
+        let x = bloody.models.materialize(f,i,t)?
+        if folder == "clip" && !t.name.starts_with("encoder.") && t.name != "shared.weight" {
+            p.bind(.Clip,t.name,move x)?
+        } else { p.tensors.insert(move t.name.clone(),move x) }
+    }
+    p
+}

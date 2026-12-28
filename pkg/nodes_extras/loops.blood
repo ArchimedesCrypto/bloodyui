@@ -1,0 +1,62 @@
+namespace bloody.nodes_extras
+
+struct LoopState {
+    pub first: u64
+    pub index: u64
+    pub stop: u64
+    pub step: u64
+    pub carry: bloody.graph.RuntimeValue
+    pub items: Vec<bloody.graph.RuntimeValue> = []
+    pub outputs: Vec<bloody.graph.RuntimeValue> = []
+}
+
+fn iteration(state: LoopState) -> Vec<bloody.graph.RuntimeValue> {
+    let item = if state.items.is_empty() { bloody.graph.RuntimeValue.None } else { state.items[state.index].clone() }
+    [.Int(state.index.to_i64()),.Bool(state.index == state.first),.Bool(state.step >= state.stop-state.index),
+        move item,state.carry.clone()]
+}
+
+// Dynamic combo inputs are flattened as mode.name in API workflows.
+priv fn loop_size(a: bloody.nodes_core.Inputs, name: str, fallback: i64) -> u64 fails { bloody.tensor.engine.Error } {
+    let key = if a.values.get_view("mode.$name").is_some() { "mode.$name" } else { name.clone() }
+    a.size(key,fallback)?
+}
+
+/// One stack frame per loop boundary. List inputs arrive before scalar mapping.
+pub fn ExtrasStore.start_loop(mut s: ExtrasStore, a: bloody.nodes_core.Inputs, move items: Vec<bloody.graph.RuntimeValue>) -> Vec<bloody.graph.RuntimeValue> fails { bloody.tensor.engine.Error } {
+    let mode = a.string("mode","simple")?
+    let first = if mode == "For" { loop_size(a,"start_iteration_index",0)? } else { 0 }
+    let step = if mode == "For" { loop_size(a,"step",1)? } else { 1 }
+    let stop = match mode {
+        "simple" => loop_size(a,"num_iterations",4)?
+        "For" => loop_size(a,"max_iteration",4)?
+        "List" => items.len()
+        _ => fail .InvalidValue
+    }
+    if mode != "List" && !items.is_empty() { fail .InvalidValue }
+    if step == 0 { fail .InvalidValue }
+    if first >= stop { return [] }
+    let frame = LoopState { first, index: first, step, stop, items: move items,
+        carry: a.values.get("initial_iteration_value") ?? .None }
+    let slots = iteration(frame)
+    s.loops.push(move frame)
+    move slots
+}
+
+/// None signals another iteration. Some contains the final list output.
+pub fn ExtrasStore.end_loop(mut s: ExtrasStore, a: bloody.nodes_core.Inputs) -> Option<Vec<bloody.graph.RuntimeValue>> fails { bloody.tensor.engine.Error } {
+    let .Bool(all) = a.values.get("accumulate") ?? .Bool(false) else { fail .InvalidValue }
+    let frame = s.loops.pop() ?? fail .InvalidValue
+    let last = frame.step >= frame.stop-frame.index
+    if all || last { frame.outputs.push(a.values.get("output_value") ?? .None) }
+    if last { return .Some(frame.outputs.clone()) }
+    frame.index += frame.step
+    if a.values.get_view("next_iteration_value").is_some() { frame.carry = a.values.get("next_iteration_value") ?? fail .InvalidValue }
+    s.loops.push(move frame)
+    .None
+}
+
+pub fn ExtrasStore.next_iteration(s: ExtrasStore) -> Vec<bloody.graph.RuntimeValue> fails { bloody.tensor.engine.Error } {
+    if s.loops.is_empty() { fail .InvalidValue }
+    iteration(s.loops[s.loops.len()-1])
+}

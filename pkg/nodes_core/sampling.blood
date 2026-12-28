@@ -11,7 +11,7 @@ fn select_sampler(name: str) -> bloody.samplers.SamplerKind fails { bloody.tenso
     }
 }
 
-fn schedule(a: Inputs) -> Vec<f32> fails { bloody.tensor.engine.Error } {
+fn schedule(a: Inputs, shift: Option<f32>) -> Vec<f32> fails { bloody.tensor.engine.Error } {
     let scheduler: bloody.samplers.SchedulerKind = match a.string("scheduler", "normal")? {
         "normal" => .Normal
         "karras" => .Karras
@@ -24,6 +24,16 @@ fn schedule(a: Inputs) -> Vec<f32> fails { bloody.tensor.engine.Error } {
     }
     let steps = a.size("steps", 20)?
     if steps == 0 || steps > 10000 { fail .InvalidValue }
+    if shift is .Some(mu) {
+        let denoise = a.number("denoise", 1.0)?
+        if denoise <= 0.0 || denoise > 1.0 { fail .InvalidValue }
+        let grid: Vec<f32> = []
+        for i in 0..=steps {
+            let t = denoise * (steps-i).to_f32()/steps.to_f32()
+            grid.push(t / (t + (1.0-t)*std.f32.exp(-mu)))
+        }
+        return grid
+    }
     bloody.samplers.compute_sigmas(scheduler, steps, a.number("denoise", 1.0)?, bloody.samplers.timestep_to_sigma(0.0), bloody.samplers.timestep_to_sigma(999.0))?
 }
 
@@ -50,7 +60,7 @@ fn model_input(m: Network, r: Region, x: bloody.tensor.engine.HostTensor) -> blo
     bloody.tensor.engine.HostTensor.new([shape[0],9,shape[2],shape[3]], move data)?
 }
 
-fn predict(m: Network, regions: Vec<Region>, x: bloody.tensor.engine.HostTensor, sigma: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+fn predict(s: NodeValueStore, m: Network, regions: Vec<Region>, x: bloody.tensor.engine.HostTensor, sigma: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
     let cfg = if m.tiny {
         bloody.models.UnetConfig { widths: [4, 8], depths: if m.xl { [0, 2] } else { [1, 0] }, heads: [2, 2],
             groups: 2, blocks: 1, context: if m.xl { 8 } else { 4 }, pooled: if m.xl { 4 } else { 0 }, size_dim: 4 }
@@ -73,7 +83,11 @@ fn predict(m: Network, regions: Vec<Region>, x: bloody.tensor.engine.HostTensor,
             if m.xl {
                 let .Some(pool) = e.pooled else { fail .InvalidShape }
                 append_tensor(mut adm, pool)?
-                for n in [h, w, 0, 0, h, w] { adm.push((n*8).to_f32()) }
+                if r.sizes.is_empty() {
+                    for n in [h, w, 0, 0, h, w] { adm.push((n*8).to_f32()) }
+                } else {
+                    for n in r.sizes { adm.push(n.to_f32()) }
+                }
             }
         }
         if !r.bounds.is_empty() {
@@ -87,7 +101,21 @@ fn predict(m: Network, regions: Vec<Region>, x: bloody.tensor.engine.HostTensor,
             e.area = .Some(bloody.tensor.engine.HostTensor.new([h, w], move area)?)
         }
         if e.mask is .Some(mask) { e.mask = .Some(resize_mask(mask, h, w)?) }
-        let out = bloody.models.unet(m.weights, cfg, model_input(m, r, input)?, bloody.samplers.sigma_to_timestep(sigma), bloody.tensor.engine.HostTensor.new(move context, move data)?, adm)?
+        let x_in = model_input(m, r, input)?
+        let t = bloody.samplers.sigma_to_timestep(sigma)
+        let text = bloody.tensor.engine.HostTensor.new(move context, move data)?
+        let residuals = r.controls.run(cfg, x_in, t, sigma, text, adm)?
+        let out = if r.hooks.is_empty() {
+            bloody.models.unet_controlled(m.weights, cfg, x_in, t, text, adm, residuals)?
+        } else {
+            let weights = m.weights.clone()
+            for hook in r.hooks {
+                if hook.adapter >= s.adapters.len() { fail .InvalidValue }
+                let strength = hook.model * hook.scale(1.0-t/999.0)
+                let _ = weights.apply_adapter(s.adapters[hook.adapter], "lora_unet_", strength, 0)?
+            }
+            bloody.models.unet_controlled(weights, cfg, x_in, t, text, adm, residuals)?
+        }
         predictions.push(eps.calculate_denoised(sigma, out, x)?)
         entries.push(move e)
     }
@@ -103,11 +131,11 @@ fn masked(x: bloody.tensor.engine.HostTensor, original: Latent) -> bloody.tensor
     bloody.tensor.engine.HostTensor.new(move shape, move data)?
 }
 
-fn denoise(g: Guider, x: bloody.tensor.engine.HostTensor, sigma: f32, original: Latent) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+fn denoise(s: NodeValueStore, g: Guider, x: bloody.tensor.engine.HostTensor, sigma: f32, original: Latent) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
     let input = masked(x, original)?
-    let pos = predict(g.model, g.positive, input, sigma)?
+    let pos = predict(s, g.model, g.positive, input, sigma)?
     if g.guidance_scale == 1.0 { return masked(pos, original)? }
-    let neg = predict(g.model, g.negative, input, sigma)?
+    let neg = predict(s, g.model, g.negative, input, sigma)?
     masked(bloody.samplers.guidance(pos, g.guidance_scale, 0.0, { => neg.clone() })?, original)?
 }
 
@@ -123,8 +151,8 @@ fn sampling(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.Run
     if node == "DisableNoise" { return [s.put(.Noise(Noise { enabled: false }))] }
     if node == "KSamplerSelect" { return [s.put(.Sampler(select_sampler(a.string("sampler_name", "euler")?)?))] }
     if node == "BasicScheduler" {
-        let .Model(_) = a.value(s, "model")? else { fail .InvalidValue }
-        return [s.put(.Sigmas(schedule(a)?))]
+        let .Model(model) = a.value(s, "model")? else { fail .InvalidValue }
+        return [s.put(.Sigmas(schedule(a, model.shift)?))]
     }
     if node is "BasicGuider" | "CFGGuider" {
         let g = guide(a, s, node == "BasicGuider")?
@@ -153,7 +181,7 @@ fn sampling(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.Run
     let sigmas = if custom {
         let .Sigmas(v) = a.value(s, "sigmas")? else { fail .InvalidValue }
         v.clone()
-    } else { schedule(a)? }
+    } else { schedule(a, g.model.shift)? }
     let opts = bloody.samplers.SampleOptions { add_noise: noise.enabled, start_step: a.size("start_at_step", 0)?,
         end_step: a.size("end_at_step", 10000)?, sigma_max: .Some(bloody.samplers.timestep_to_sigma(999.0)),
         return_with_leftover_noise: custom || a.string("return_with_leftover_noise", "disable")? == "enable" }
@@ -161,7 +189,7 @@ fn sampling(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.Run
     let last = latent.clone()
     let failure: Option<bloody.tensor.engine.Error> = .None
     let result = session.sample(sampler, latent.samples, sigmas, opts,
-        { x, sigma => match (try denoise(g, x, sigma, latent)) { .Ok(clean) => clean, .Err(e) => { failure = .Some(e); x.clone() } } },
+        { x, sigma => match (try denoise(s, g, x, sigma, latent)) { .Ok(clean) => clean, .Err(e) => { failure = .Some(e); x.clone() } } },
         { _, _, clean => last.samples = clean.clone() }, { _ => false })?
     if failure is .Some(e) { fail e }
     let outputs = [s.put(.Latent(Latent { samples: result.latent.clone(), mask: latent.mask.clone() }))]

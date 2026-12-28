@@ -19,6 +19,7 @@ Workspace {
         "pkg/graph"
         "pkg/executor"
         "pkg/nodes_core"
+        "pkg/nodes_extras"
         "pkg/plugin_abi"
         "pkg/plugin_host"
         "pkg/storage"

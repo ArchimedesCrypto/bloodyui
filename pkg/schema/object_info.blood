@@ -23,6 +23,8 @@ priv fn input_value(p: InputSpec, legacy: bool) -> std.json.Value {
         template.push("allowed_types", .Str(allowed.clone()))
         meta.push("template", std.json.ObjectBuilder.finish(move template))
     }
+    if p.dynamic_options is .Some(options) { meta.push("options", options) }
+    if p.dynamic_template is .Some(template) { meta.push("template", template) }
     if p.tooltip is .Some(s) { meta.push("tooltip", .Str(s.clone())) }
     if p.lazy { meta.push("lazy", .Bool(true)) }
     if p.raw_link { meta.push("rawLink", .Bool(true)) }

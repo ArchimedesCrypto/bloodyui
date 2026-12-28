@@ -1,0 +1,293 @@
+namespace bloody.nodes_extras
+
+fn one(id: str, a: bloody.nodes_core.Inputs, mut s: ExtrasStore) -> bloody.graph.RuntimeValue needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let values = dispatch_extra_node(id,a,mut s)?
+    if values.is_empty() { fail .InvalidValue }
+    values[0].clone()
+}
+
+fn fixture(mut s: ExtrasStore) -> bloody.nodes_core.Inputs needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let a = bloody.nodes_core.Inputs {}
+    a.set("ckpt_name",.Str("tiny-sd15"))
+    let values = bloody.nodes_core.dispatch_core_node("CheckpointLoaderSimple",a,mut s.core)?
+    a.set("model",values[0].clone())
+    a.set("clip",values[1].clone())
+    a.set("vae",values[2].clone())
+    a
+}
+
+test "catalog renders all extras as V1 object_info" {
+    let registry = extras_catalog(ExtraFiles { loras: ["rank.safetensors"] })?
+    let value = bloody.schema.object_info(registry)
+    let root = std.json.decode<std.json.Value>(value.encode())?
+    assert value == root && root.len() == 30
+    for id in ["CLIPTextEncodeSDXL","DualCLIPLoader","TripleCLIPLoader","EmptySD3LatentImage",
+        "CLIPTextEncodeSD3","CLIPTextEncodeFlux","FluxGuidance","ModelSamplingFlux","ControlNetLoader",
+        "ControlNetApply","ControlNetApplyAdvanced","UpscaleModelLoader","ImageUpscaleWithModel",
+        "LoraLoaderAdvanced","CreateHookLora","CreateHookLoraModelOnly","SetHookKeyframes","CombineHooks",
+        "CombineHooks2","SetModelHooksOnCond","VAEEncodeTiled","VAEDecodeTiled","StartLoop","EndLoop",
+        "LatentUpscale","LatentUpscaleBy","LatentBlend","ImageCrop","ImageFlip","ImageBatch"] {
+        let .Some(n) = registry.lookup(id) else { fail bloody.tensor.engine.Error.InvalidValue }
+        let entry = root.get(n.id)?
+        assert entry.get("output")?.len() == n.outputs.len()
+        assert entry.get("name")?.as_str() == .Some(n.id.clone())
+    }
+    let loop_info = root.get("StartLoop")?
+    assert loop_info.get("input")?.get("required")?.get("mode")?.encode().contains("COMFY_DYNAMICCOMBO_V3")
+    assert loop_info.get("output")?.encode().contains("COMFY_MATCHTYPE_V3")
+    assert root.get("ControlNetLoader")?.get("output")?.encode() == "[\"CONTROL_NET\"]"
+    assert root.get("ControlNetApplyAdvanced")?.get("output")?.len() == 2
+    assert root.get("SetHookKeyframes")?.get("input")?.get("optional")?.get("hook_kf")?.encode().contains("HOOK_KEYFRAMES")
+}
+
+test "immutable branches materialize independent LoRA DoRA LoHa and LoKr forwards" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = fixture(mut s)?
+        let weights = bloody.models.Weights.new()
+        weights.tensors.insert("proj.weight",bloody.tensor.engine.HostTensor.new([2,2],[1.0,0.0,0.0,1.0])?)
+        let base = s.core.put(.Model(bloody.nodes_core.Network { weights: move weights, tiny: true, xl: false }))
+        a.set("model",base.clone())
+        let f = bloody.weights.LowRank { rank: 1, a: [1.0,2.0], b: [1.0,0.0] }
+        let patches: Vec<bloody.weights.Patch> = [.LoRA(f.clone(),1.0),.DoRA { direction: f.clone(),alpha: 1.0,magnitude: [1.0,2.0] },
+            .LoHa(f.clone(),f.clone()),.LoKr { left: [1.0], right: [1.0,2.0,0.0,0.0], left_rows: 1, left_cols: 1 }]
+        let branches: Vec<bloody.graph.RuntimeValue> = []
+        for i in 0..patches.len() {
+            let adapters = bloody.models.AdapterSet {}
+            adapters.add("lora_unet_proj",patches[i].clone())
+            s.register_adapter("patch$i",move adapters)
+            a.set("lora_name",.Str("patch$i"))
+            branches.push(one("LoraLoaderAdvanced",a,mut s)?)
+        }
+        a.set("model",branches[0].clone())
+        a.set("lora_name",.Str("patch1"))
+        let combined = one("LoraLoaderAdvanced",a,mut s)?
+        branches.push(base.clone())
+        let expected: Vec<f32> = [10.0,5.0/std.f32.sqrt(2.0),16.0,10.0,2.0]
+        for i in 0..branches.len() {
+            let .Model(net) = s.core.resolve(branches[i])? else { fail bloody.tensor.engine.Error.InvalidValue }
+            let w = net.weights.tensors.get("proj.weight")?
+            let y = bloody.tensor.engine.matmul(w,bloody.tensor.engine.HostTensor.new([2,1],[2.0,3.0])?)?
+            assert std.f32.abs(y.at(0)?-expected[i]) < 0.00001
+            assert y.at(1)? == (if i == 1 { 6.0 } else { 3.0 })
+        }
+        let .OpaqueHandle { id, .. } = combined else { fail bloody.tensor.engine.Error.InvalidValue }
+        let live: Set<u64> = []
+        let _ = live.insert(id)
+        s.core.retain_cached(live)
+        let .Model(chained) = s.core.resolve(combined)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        let proj = chained.weights.tensors.get("proj.weight")?
+        // [1,0] + [1,2] + [1,2] normalized by DoRA gives [3/5,4/5].
+        assert std.f32.abs(proj.at(0)?-0.6) < 0.00001 && std.f32.abs(proj.at(1)?-0.8) < 0.00001
+        assert (try s.core.resolve(branches[2])).is_err()
+        s.reset()
+        assert (try s.core.resolve(combined)).is_err()
+    }
+}
+
+test "combined model hooks interpolate keyframes and attach to cloned regions" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = bloody.nodes_core.Inputs {}
+        let p = bloody.models.Weights.new()
+        p.tensors.insert("lora_unet_proj.lora_down.weight",bloody.tensor.engine.HostTensor.new([1,2],[1.0,2.0])?)
+        p.tensors.insert("lora_unet_proj.lora_up.weight",bloody.tensor.engine.HostTensor.new([2,1],[1.0,0.0])?)
+        s.register_adapter("test",bloody.models.parse_adapters(p)?)
+        a.set("lora_name",.Str("test"))
+        a.set("hooks_A",one("CreateHookLora",a,mut s)?)
+        a.set("hooks_B",one("CreateHookLoraModelOnly",a,mut s)?)
+        a.set("hooks",one("CombineHooks",a,mut s)?)
+        a.set("hook_kf",s.keyframes([bloody.nodes_core.Keyframe { percent: 0.25,strength: 0.0 },bloody.nodes_core.Keyframe { percent: 0.75,strength: 2.0 }])?)
+        a.set("hooks",one("SetHookKeyframes",a,mut s)?)
+        let cond = s.core.put(.Conditioning([bloody.nodes_core.Region { entry: bloody.samplers.CondEntry { embedding: bloody.tensor.engine.HostTensor.new([1,1,1],[0.0])? } }]))
+        a.set("conditioning",cond.clone())
+        let result = one("SetModelHooksOnCond",a,mut s)?
+        let .Conditioning(v) = s.core.resolve(result)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert v[0].hooks.len() == 2 && v[0].hooks[0].scale(0.5) == 1.0
+        assert v[0].hooks[1].clip == 0.0 && v[0].hooks[1].scale(0.9) == 2.0
+        assert bloody.nodes_core.conditions(a,s.core,"conditioning")?[0].hooks.is_empty()
+    }
+}
+
+test "advanced control chain gates residual injection by progress and spatial mask" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = bloody.nodes_core.Inputs {}
+        let ctx = bloody.tensor.engine.HostTensor.new([1,3,6],Vec.filled(18,0.1))?
+        let cond = s.core.put(.Conditioning([bloody.nodes_core.Region { entry: bloody.samplers.CondEntry { embedding: ctx.clone() } }]))
+        a.set("positive",cond.clone())
+        a.set("negative",cond.clone())
+        a.set("control_net_name",.Str("tiny-controlnet"))
+        a.set("control_net",one("ControlNetLoader",a,mut s)?)
+        a.set("image",s.core.put(.Image(bloody.tensor.engine.HostTensor.new([1,3,32,32],Vec.filled(3072,0.3))?)))
+        a.set("end_percent",.Float(0.8))
+        let first = dispatch_extra_node("ControlNetApplyAdvanced",a,mut s)?
+        a.set("positive",first[0].clone())
+        a.set("negative",first[1].clone())
+        a.set("start_percent",.Float(0.5))
+        a.set("strength",.Float(0.5))
+        let mask: Vec<f32> = Vec.filled(16,1.0)
+        mask[0] = 0.0
+        a.set("mask",s.core.put(.Mask(bloody.tensor.engine.HostTensor.new([4,4],move mask)?)))
+        let result = dispatch_extra_node("ControlNetApplyAdvanced",a,mut s)?
+        let .Conditioning(v) = s.core.resolve(result[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        let chain = v[0].controls.clone()
+        let cfg = bloody.models.UnetConfig { widths: [4,8], depths: [1,0], heads: [2,2], groups: 2, blocks: 1, context: 6 }
+        let x = bloody.tensor.engine.HostTensor.new([1,4,4,4],Vec.filled(64,0.2))?
+        let single = chain.run(cfg,x,10.0,control_sigma(0.25),ctx,[])?
+        let both = chain.run(cfg,x,10.0,control_sigma(0.6),ctx,[])?
+        assert chain.run(cfg,x,10.0,control_sigma(0.9),ctx,[])?.is_empty()
+        assert both.len() == 5 && single[0].at(0)? == both[0].at(0)?
+        assert std.f32.abs(both[0].at(1)?-single[0].at(1)?*1.5) < 0.00001
+        let y = bloody.models.unet_controlled(bloody.models.Weights.tiny(),cfg,x,10.0,ctx,[],both)?
+        let plain = bloody.models.unet(bloody.models.Weights.tiny(),cfg,x,10.0,ctx,[])?
+        assert y.at(0)? != plain.at(0)?
+    }
+}
+
+test "RRDB scales batched BHWC images by two and four" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = bloody.nodes_core.Inputs {}
+        a.set("image",s.core.put(.Image(bloody.tensor.engine.HostTensor.new([2,2,5,3],Vec.filled(60,0.2))?)))
+        for scale in [2u64,4] {
+            a.set("model_name",.Str(if scale == 2 { "tiny-rrdb-2x" } else { "tiny-rrdb-4x" }))
+            a.set("upscale_model",one("UpscaleModelLoader",a,mut s)?)
+            let out = one("ImageUpscaleWithModel",a,mut s)?
+            let .Image(y) = s.core.resolve(out)? else { fail bloody.tensor.engine.Error.InvalidValue }
+            assert y.descriptor().shape == [2,2*scale,5*scale,3]
+            for i in 0..y.len() { assert std.f32.is_finite(y.at(i)?) }
+        }
+    }
+}
+
+test "tiled KL roundtrip equals whole image when halo covers neighboring tiles" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = fixture(mut s)?
+        let data: Vec<f32> = []
+        for i in 0..(3*24*24) { data.push((i%23).to_f32()/23.0) }
+        a.set("pixels",s.core.put(.Image(bloody.tensor.engine.HostTensor.new([1,3,24,24],move data)?)))
+        a.set("tile_size",.Int(16))
+        a.set("overlap",.Int(8))
+        a.set("samples",one("VAEEncodeTiled",a,mut s)?)
+        let tiled_output = one("VAEDecodeTiled",a,mut s)?
+        let encoded = bloody.nodes_core.dispatch_core_node("VAEEncode",a,mut s.core)?
+        a.set("samples",encoded[0].clone())
+        let whole = bloody.nodes_core.dispatch_core_node("VAEDecode",a,mut s.core)?
+        let .Image(y) = s.core.resolve(tiled_output)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        let .Image(ref_image) = s.core.resolve(whole[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert y.descriptor().shape == [1,3,24,24]
+        for i in 0..y.len() { assert std.f32.abs(y.at(i)?-ref_image.at(i)?) < 0.00001 }
+    }
+}
+
+test "Flux has sixteen channels T5 text CLIP pooling guidance and shifted sigma" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = fixture(mut s)?
+        a.set("width",.Int(32))
+        a.set("height",.Int(16))
+        let z = one("EmptySD3LatentImage",a,mut s)?
+        let .Latent(v) = s.core.resolve(z)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert v.samples.descriptor().shape == [1,16,2,4]
+        a.set("clip_name1",.Str("tiny-clip-l"))
+        a.set("clip_name2",.Str("tiny-t5"))
+        a.set("type",.Str("flux"))
+        a.set("clip",one("DualCLIPLoader",a,mut s)?)
+        a.set("clip_l",.Str("red"))
+        a.set("t5xxl",.Str("lake"))
+        a.set("conditioning",one("CLIPTextEncodeFlux",a,mut s)?)
+        a.set("guidance",.Float(5.0))
+        let updated = one("FluxGuidance",a,mut s)?
+        let .Conditioning(r) = s.core.resolve(updated)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert r[0].guidance == .Some(5.0) && r[0].entry.pooled.is_some()
+        assert r[0].entry.embedding.descriptor().shape[2] == 8
+        a.set("width",.Int(1024))
+        a.set("height",.Int(1024))
+        a.set("model",one("ModelSamplingFlux",a,mut s)?)
+        a.set("steps",.Int(2))
+        let schedule = bloody.nodes_core.dispatch_core_node("BasicScheduler",a,mut s.core)?
+        let .Sigmas(grid) = s.core.resolve(schedule[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert grid[0] == 1.0 && grid[2] == 0.0
+        assert std.f32.abs(grid[1] - 1.0/(1.0+std.f32.exp(-1.15))) < 0.00001
+    }
+}
+
+test "SDXL dual and SD3 triple concatenate text and preserve size and pooling" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = bloody.nodes_core.Inputs {}
+        a.set("clip_name1",.Str("tiny-clip-l"))
+        a.set("clip_name2",.Str("tiny-clip-g"))
+        a.set("clip_name3",.Str("tiny-t5"))
+        a.set("text_g",.Str("lake"))
+        a.set("text_l",.Str("blue"))
+        a.set("clip",one("DualCLIPLoader",a,mut s)?)
+        let xl = one("CLIPTextEncodeSDXL",a,mut s)?
+        let .Conditioning(x) = s.core.resolve(xl)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert x[0].entry.embedding.descriptor().shape == [1,77,8]
+        assert x[0].sizes == [1024,1024,0,0,1024,1024]
+        a.set("clip",one("TripleCLIPLoader",a,mut s)?)
+        a.set("clip_l",.Str("sky"))
+        a.set("clip_g",.Str("clouds"))
+        a.set("t5xxl",.Str("blue sky"))
+        let sd = one("CLIPTextEncodeSD3",a,mut s)?
+        let .Conditioning(y) = s.core.resolve(sd)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert y[0].entry.embedding.descriptor().shape[1] > 77
+        let .Some(pool) = y[0].entry.pooled else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert pool.len() == 8
+    }
+}
+
+test "loop carries values across iterations and accumulates outputs" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = bloody.nodes_core.Inputs {}
+        a.set("num_iterations",.Int(2))
+        a.set("initial_iteration_value",.Int(41))
+        a.set("accumulate",.Bool(true))
+        let start = dispatch_extra_node("StartLoop",a,mut s)?
+        assert start[4] is .Int(41)
+        a.set("output_value",.Int(1))
+        a.set("next_iteration_value",.Int(42))
+        assert dispatch_extra_node("EndLoop",a,mut s)?.is_empty()
+        let next = s.next_iteration()?
+        assert next[4] is .Int(42) && next[2] is .Bool(true)
+        a.set("output_value",.Int(2))
+        let out = dispatch_extra_node("EndLoop",a,mut s)?
+        assert out.len() == 2 && out[1] is .Int(2)
+    }
+}
+
+test "crop flip batch and latent interpolation preserve values and shapes" {
+    provide { std.sys.Host } {
+        let s = ExtrasStore.new()
+        let a = bloody.nodes_core.Inputs {}
+        a.set("image",s.core.put(.Image(bloody.tensor.engine.HostTensor.new([1,1,2,2],[1.0,2.0,3.0,4.0])?)))
+        a.set("image",one("ImageFlip",a,mut s)?)
+        a.set("width",.Int(1))
+        let cropped = one("ImageCrop",a,mut s)?
+        a.set("image1",cropped.clone())
+        a.set("image2",cropped.clone())
+        let batch = one("ImageBatch",a,mut s)?
+        let .Image(x) = s.core.resolve(batch)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert x.descriptor().shape == [2,1,2,1] && x.at(0)? == 3.0 && x.at(3)? == 1.0
+        let z = s.core.put(.Latent(bloody.nodes_core.Latent { samples: x.clone() }))
+        a.set("samples",z.clone())
+        a.set("scale_by",.Float(2.0))
+        for method in ["nearest-exact","area","bilinear","bicubic","bislerp"] {
+            a.set("upscale_method",.Str(method.clone()))
+            let scaled = one("LatentUpscaleBy",a,mut s)?
+            let .Latent(y) = s.core.resolve(scaled)? else { fail bloody.tensor.engine.Error.InvalidValue }
+            assert y.samples.descriptor().shape == [2,1,4,2]
+        }
+        a.set("width",.Int(8))
+        a.set("height",.Int(16))
+        a.set("samples1",one("LatentUpscale",a,mut s)?)
+        a.set("samples2",z.clone())
+        let blend = one("LatentBlend",a,mut s)?
+        let .Latent(m) = s.core.resolve(blend)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert m.samples.at(1)? == 1.0
+    }
+}

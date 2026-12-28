@@ -1,12 +1,14 @@
 namespace bloody.nodes_core
 
 pub struct Network {
+    pub shift: Option<f32> = .None
     pub weights: bloody.models.Weights
     pub xl: bool
     pub tiny: bool
 }
 
 pub struct Clip {
+    pub t5: Option<bloody.models.Weights> = .None
     pub local: Network
     pub global: bloody.models.Weights
     pub skip: u64 = 0
@@ -24,6 +26,10 @@ pub struct Inpaint {
 
 pub struct Region {
     pub inpaint: Option<Inpaint> = .None
+    pub guidance: Option<f32> = .None
+    pub sizes: Vec<u64> = []
+    pub controls: bloody.models.ControlNetChain = bloody.models.ControlNetChain { controls: [] }
+    pub hooks: Vec<Hook> = []
     pub entry: bloody.samplers.CondEntry
     pub bounds: Vec<u64> = []
 }
@@ -39,6 +45,8 @@ pub struct Guider {
 pub struct Noise { pub seed: u64 = 0, pub enabled: bool = true }
 
 pub enum NodeValue {
+    Extension { tag: str, index: u64 }
+    Branch { tag: str, source: bloody.graph.RuntimeValue, hook: Hook }
     Model(Network)
     Clip(Clip)
     Vae(Network)
@@ -54,6 +62,8 @@ pub enum NodeValue {
 
 fn kind(v: NodeValue) -> str {
     match v {
+        .Extension { tag, .. } => tag.clone()
+        .Branch { tag, .. } => tag.clone()
         .Model(_) => "MODEL"
         .Clip(_) => "CLIP"
         .Vae(_) => "VAE"
@@ -70,6 +80,7 @@ fn kind(v: NodeValue) -> str {
 
 /// Handles are scoped to a single execution store. Reset invalidates all slots.
 pub struct NodeValueStore {
+    pub adapters: Vec<bloody.models.AdapterSet> = []
     priv slots: Map<u64,NodeValue> = []
     priv next: u64 = 0
     priv generation: u64 = 1
@@ -90,6 +101,7 @@ pub fn NodeValueStore.new() -> NodeValueStore {
 }
 
 pub fn NodeValueStore.reset(mut s: NodeValueStore) {
+    s.adapters = []
     s.slots = []
     s.next = 0
     s.generation += 1
@@ -108,13 +120,27 @@ pub fn NodeValueStore.resolve(s: NodeValueStore, handle: bloody.graph.RuntimeVal
     let .OpaqueHandle { kind: tag, id, gen } = handle else { fail .InvalidValue }
     let .Some(value) = s.slots.get_view(id) else { fail .InvalidValue }
     if gen != s.generation || tag != kind(value) { fail .InvalidValue }
+    if value is .Branch { .. } {
+        return s.patched(id, tag)?
+    }
     value.to_owned()
 }
 
 /// Slot IDs never repeat within a generation, including after cache eviction.
 pub fn NodeValueStore.retain_cached(mut s: NodeValueStore, live: Set<u64>) {
+    let keep = live.clone()
+    for id in live.items_view() {
+        let key = id
+        while s.slots.get_view(key) is .Some(v) {
+            let .Branch { source, .. } = v else { break }
+            let .OpaqueHandle { id: parent, .. } = source else { break }
+            if keep.contains(parent) { break }
+            let _ = keep.insert(parent)
+            key = parent
+        }
+    }
     let dead: Vec<u64> = []
-    for id in s.slots.keys_view() { if !live.contains(id) { dead.push(id) } }
+    for id in s.slots.keys_view() { if !keep.contains(id) { dead.push(id) } }
     for id in dead { let _ = s.slots.remove(id) }
 }
 
@@ -124,23 +150,23 @@ pub fn Inputs.set(mut a: Inputs, name: str, move v: bloody.graph.RuntimeValue) {
     a.values.insert(move name.clone(), move v)
 }
 
-fn Inputs.string(a: Inputs, name: str, fallback: str) -> str fails { bloody.tensor.engine.Error } {
+pub fn Inputs.string(a: Inputs, name: str, fallback: str) -> str fails { bloody.tensor.engine.Error } {
     let .Str(v) = a.values.get(name) ?? .Str(fallback.clone()) else { fail .InvalidValue }
     v.clone()
 }
 
-fn Inputs.int(a: Inputs, name: str, fallback: i64) -> i64 fails { bloody.tensor.engine.Error } {
+pub fn Inputs.int(a: Inputs, name: str, fallback: i64) -> i64 fails { bloody.tensor.engine.Error } {
     let .Int(v) = a.values.get(name) ?? .Int(fallback) else { fail .InvalidValue }
     v
 }
 
-fn Inputs.size(a: Inputs, name: str, fallback: i64) -> u64 fails { bloody.tensor.engine.Error } {
+pub fn Inputs.size(a: Inputs, name: str, fallback: i64) -> u64 fails { bloody.tensor.engine.Error } {
     let n = a.int(name, fallback)?
     if n < 0 { fail .InvalidValue }
     n.to_u64()
 }
 
-fn Inputs.number(a: Inputs, name: str, fallback: f64) -> f32 fails { bloody.tensor.engine.Error } {
+pub fn Inputs.number(a: Inputs, name: str, fallback: f64) -> f32 fails { bloody.tensor.engine.Error } {
     match a.values.get(name) ?? .Float(fallback) {
         .Float(v) => v.to_f32()
         .Int(v) => v.to_f32()
@@ -148,7 +174,7 @@ fn Inputs.number(a: Inputs, name: str, fallback: f64) -> f32 fails { bloody.tens
     }
 }
 
-fn Inputs.value(a: Inputs, s: NodeValueStore, name: str) -> NodeValue fails { bloody.tensor.engine.Error } {
+pub fn Inputs.value(a: Inputs, s: NodeValueStore, name: str) -> NodeValue fails { bloody.tensor.engine.Error } {
     s.resolve(a.values.get(name) ?? fail .InvalidValue)?
 }
 

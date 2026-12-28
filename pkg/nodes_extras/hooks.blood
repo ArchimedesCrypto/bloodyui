@@ -1,0 +1,59 @@
+namespace bloody.nodes_extras
+
+pub fn ExtrasStore.register_adapter(mut s: ExtrasStore, name: str, move adapters: bloody.models.AdapterSet) {
+    let index = s.core.adapters.len()
+    s.core.adapters.push(move adapters)
+    s.adapter_names.insert(move name.clone(),index)
+}
+
+pub fn ExtrasStore.keyframes(mut s: ExtrasStore, move frames: Vec<bloody.nodes_core.Keyframe>) -> bloody.graph.RuntimeValue fails { bloody.tensor.engine.Error } {
+    let last: f32 = -1.0
+    for frame in frames {
+        if !(frame.percent >= 0.0 && frame.percent <= 1.0 && frame.percent > last) { fail .InvalidValue }
+        last = frame.percent
+    }
+    s.put("HOOK_KEYFRAMES",.Frames(move frames))
+}
+
+fn hooks(a: bloody.nodes_core.Inputs, s: ExtrasStore, name: str) -> Vec<bloody.nodes_core.Hook> fails { bloody.tensor.engine.Error } {
+    if !a.values.get_view(name).is_some() { return [] }
+    let .Hooks(v) = s.get(a,name,"HOOKS")? else { fail .InvalidValue }
+    v.clone()
+}
+
+fn patch_node(id: str, a: bloody.nodes_core.Inputs, mut s: ExtrasStore) -> Vec<bloody.graph.RuntimeValue> needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    if id == "SetModelHooksOnCond" {
+        let regions = bloody.nodes_core.conditions(a,s.core,"conditioning")?
+        let group = hooks(a,s,"hooks")?
+        for r in mut regions { for h in group { r.hooks.push(h.clone()) } }
+        return [s.core.put(.Conditioning(move regions))]
+    }
+    if id == "SetHookKeyframes" {
+        let group = hooks(a,s,"hooks")?
+        if a.values.get_view("hook_kf").is_some() {
+            let .Frames(frames) = s.get(a,"hook_kf","HOOK_KEYFRAMES")? else { fail .InvalidValue }
+            for h in mut group { h.frames = frames.clone() }
+        }
+        return [s.put("HOOKS",.Hooks(move group))]
+    }
+    if id is "CombineHooks" | "CombineHooks2" {
+        let group = hooks(a,s,"hooks_A")?
+        for h in hooks(a,s,"hooks_B")? { group.push(h.clone()) }
+        return [s.put("HOOKS",.Hooks(move group))]
+    }
+    let name = a.string("lora_name","")?
+    if !s.adapter_names.get_view(name).is_some() {
+        let p = load_weights(mut s,"loras",name)?
+        s.register_adapter(name,bloody.models.parse_adapters(p)?)
+    }
+    let h = bloody.nodes_core.Hook { adapter: s.adapter_names.get(name) ?? fail .InvalidValue,
+        model: a.number("strength_model",1.0)?, clip: if id == "CreateHookLoraModelOnly" { 0.0 } else { a.number("strength_clip",1.0)? } }
+    if id == "LoraLoaderAdvanced" {
+        let m = s.core.branch(a.values.get("model") ?? fail .InvalidValue,"MODEL",h)?
+        let c = s.core.branch(a.values.get("clip") ?? fail .InvalidValue,"CLIP",h)?
+        return [move m,move c]
+    }
+    let group = hooks(a,s,"prev_hooks")?
+    group.push(move h)
+    [s.put("HOOKS",.Hooks(move group))]
+}

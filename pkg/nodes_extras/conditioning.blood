@@ -1,0 +1,92 @@
+namespace bloody.nodes_extras
+
+fn append(mut data: Vec<f32>, x: bloody.tensor.engine.HostTensor) fails { bloody.tensor.engine.Error } {
+    for i in 0..x.len() { data.push(x.at(i)?) }
+}
+
+fn encoder(mut s: ExtrasStore, name: str) -> bloody.models.Weights needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    if name is "tiny-clip-l" | "tiny-clip-g" | "tiny-t5" { return bloody.models.Weights.tiny() }
+    load_weights(mut s,"clip",name)?
+}
+
+fn load_clip(node_id: str, a: bloody.nodes_core.Inputs, mut s: ExtrasStore) -> bloody.graph.RuntimeValue needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let triple = node_id == "TripleCLIPLoader"
+    let family = if triple { "sd3" } else { a.string("type","sdxl")? }
+    if !(family is "sdxl" | "sd3" | "flux") { fail .InvalidValue }
+    let name = a.string("clip_name1","")?
+    let local = bloody.nodes_core.Network { weights: encoder(mut s,name)?, tiny: name == "tiny-clip-l", xl: family != "flux" }
+    let second = encoder(mut s,a.string("clip_name2","")?)?
+    let clip = bloody.nodes_core.Clip { local: move local, global: bloody.models.Weights.new() }
+    if family == "flux" { clip.t5 = .Some(move second) }
+    else { clip.global = move second; clip.skip = 1 }
+    if triple { clip.t5 = .Some(encoder(mut s,a.string("clip_name3","")?)?) }
+    s.core.put(.Clip(move clip))
+}
+
+fn text_t5(s: ExtrasStore, c: bloody.nodes_core.Clip, text: str) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let .Some(weights) = c.t5 else { fail .InvalidValue }
+    let ids = if c.local.tiny {
+        bloody.models.Unigram { pieces: [], scores: [], byte_base: 3, eos: 1, max_bytes: 1 }.tokenize(text)?
+    } else {
+        let .Some(tok) = s.tokenizer else { fail .InvalidValue }
+        tok.tokenize(text)?
+    }
+    let cfg = if c.local.tiny {
+        bloody.models.T5Config { vocab: 259, width: 8, heads: 2, layers: 1, ff: 16 }
+    } else { bloody.models.T5Config { vocab: 32128, width: 4096, heads: 64, layers: 24, ff: 10240 } }
+    bloody.models.encode_t5(weights,cfg,ids)?
+}
+
+fn encode(node_id: str, a: bloody.nodes_core.Inputs, s: ExtrasStore) -> bloody.nodes_core.Region fails { bloody.tensor.engine.Error } {
+    let .Clip(c) = a.value(s.core,"clip")? else { fail .InvalidValue }
+    if !c.local.tiny && s.core.merges.is_empty() { fail .InvalidValue }
+    let xl = node_id == "CLIPTextEncodeSDXL"
+    let l_text = a.string(if xl { "text_l" } else { "clip_l" },"")?
+    let l = bloody.nodes_core.encode_text(c,false,l_text,s.core.merges)?
+    if node_id == "CLIPTextEncodeFlux" {
+        return bloody.nodes_core.Region { guidance: .Some(a.number("guidance",3.5)?),
+            entry: bloody.samplers.CondEntry { embedding: text_t5(s,c,a.string("t5xxl","")?)?, pooled: .Some(l.pooled.clone()) } }
+    }
+    let g_text = a.string(if xl { "text_g" } else { "clip_g" },"")?
+    let g = bloody.nodes_core.encode_text(c,true,g_text,s.core.merges)?
+    let dl = l.hidden.descriptor().shape[2]
+    let dg = g.hidden.descriptor().shape[2]
+    let rows = std.num.max(l.hidden.len()/dl,g.hidden.len()/dg)
+    let width = if xl || c.local.tiny { dl+dg } else { 4096 }
+    let data: Vec<f32> = []
+    let pooled: Vec<f32> = []
+    let sizes: Vec<u64> = []
+    let omit = !xl && a.string("empty_padding","none")? == "none"
+    if !xl { append(mut pooled,l.pooled)? }
+    append(mut pooled,g.pooled)?
+    if !(omit && l_text.is_empty() && g_text.is_empty()) {
+        for i in 0..rows {
+            for j in 0..dl { data.push(if i*dl+j >= l.hidden.len() || (omit && l_text.is_empty()) { 0.0 } else { l.hidden.at(i*dl+j)? }) }
+            for j in 0..dg { data.push(if i*dg+j >= g.hidden.len() || (omit && g_text.is_empty()) { 0.0 } else { g.hidden.at(i*dg+j)? }) }
+            for _ in (dl+dg)..width { data.push(0.0) }
+        }
+    }
+    if xl {
+        sizes = [a.size("height",1024)?,a.size("width",1024)?,a.size("crop_h",0)?,a.size("crop_w",0)?,
+            a.size("target_height",1024)?,a.size("target_width",1024)?]
+    } else {
+        let text = a.string("t5xxl","")?
+        if c.t5.is_some() && (!omit || !text.is_empty()) { append(mut data,text_t5(s,c,text)?)? }
+        if data.is_empty() { data = Vec.filled(77*width,0.0) }
+    }
+    bloody.nodes_core.Region { sizes: move sizes, entry: bloody.samplers.CondEntry {
+        embedding: bloody.tensor.engine.HostTensor.new([1,data.len()/width,width],move data)?,
+        pooled: .Some(bloody.tensor.engine.HostTensor.new([1,pooled.len()],move pooled)?) } }
+}
+
+fn flux_model(a: bloody.nodes_core.Inputs, s: ExtrasStore) -> bloody.nodes_core.Network fails { bloody.tensor.engine.Error } {
+    let .Model(base) = a.value(s.core,"model")? else { fail .InvalidValue }
+    let m = base.clone()
+    let w = a.size("width",1024)?
+    let h = a.size("height",1024)?
+    if w < 16 || h < 16 || w > 16384 || h > 16384 { fail .InvalidShape }
+    let low = a.number("base_shift",0.5)?
+    let high = a.number("max_shift",1.15)?
+    m.shift = .Some(low + (high-low)*((w*h).to_f32()/256.0-256.0)/3840.0)
+    move m
+}
