@@ -1,0 +1,5 @@
+Package {
+    name: "bloody_preview_bridge"
+    version: "0.1.0"
+    caps: []
+}

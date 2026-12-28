@@ -9,6 +9,8 @@ Workspace {
         "pkg/weights"
         "pkg/schema"
         "pkg/storage"
+        "pkg/preview_bridge"
+        "pkg/ui_native"
         "pkg/verify_models"
     ]
 }

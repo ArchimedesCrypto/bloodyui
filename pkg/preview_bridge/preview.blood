@@ -1,0 +1,172 @@
+namespace bloody.preview_bridge
+
+@derive(Copy, Eq)
+pub enum PreviewMode {
+    SharedGpuTexture
+    GpuConvertShared
+    PooledStaging
+    RemoteEncoded
+}
+
+/// Only enable sharing after a backend probe verifies memory AND sync import.
+@derive(Copy)
+pub struct PreviewCaps {
+    pub remote: bool = false
+    pub same_adapter: bool = false
+    pub import_ok: bool = false
+    pub convert: bool = false
+}
+
+pub fn choose_mode(caps: PreviewCaps) -> PreviewMode {
+    if caps.remote { return .RemoteEncoded }
+    if !caps.same_adapter || !caps.import_ok { return .PooledStaging }
+    if caps.convert { .GpuConvertShared } else { .SharedGpuTexture }
+}
+
+@derive(Copy, Eq)
+priv enum State { Free, Writing, Queued, Reading, Retiring }
+
+/// Non-owning ticket scoped to one ring. Resource ownership stays in the pool.
+@derive(Copy)
+pub struct PreviewLease {
+    priv index: u64
+    priv generation: u64
+    pub device_id: u64
+    pub tex_handle: u64
+    pub ready_fence: u64 = 0
+}
+
+@derive(Copy)
+priv struct Slot {
+    state: State = .Free
+    generation: u64 = 0
+    ready: u64 = 0
+    release: u64 = 0
+}
+
+/// Serialize access on the bridge worker. Each queue has its own monotone
+/// fence timeline. The owner supplies three distinct, preallocated surfaces.
+pub struct PreviewRing {
+    priv device_id: u64
+    priv handles: [u64; 3]
+    priv slots: [Slot; 3] = [Slot {}, Slot {}, Slot {}]
+    priv serial: u64 = 0
+    pub dropped: u64 = 0
+}
+
+pub fn PreviewRing.new(device_id: u64, handles: [u64; 3]) -> PreviewRing {
+    assert handles[0] != handles[1] && handles[1] != handles[2] && handles[0] != handles[2]
+    PreviewRing { device_id, handles }
+}
+
+priv fn ticket(r: PreviewRing, i: u64) -> PreviewLease {
+    PreviewLease { index: i, generation: r.slots[i].generation, device_id: r.device_id,
+        tex_handle: r.handles[i], ready_fence: r.slots[i].ready }
+}
+
+priv fn valid(r: PreviewRing, lease: PreviewLease, state: State) -> bool {
+    let i = lease.index
+    r.device_id == lease.device_id && r.handles[i] == lease.tex_handle &&
+        r.slots[i].generation == lease.generation && r.slots[i].state == state
+}
+
+/// Reserve before enqueueing a write. Only evict completed, unclaimed frames.
+/// If all three are busy, discard the incoming preview without waiting.
+pub fn PreviewRing.reserve(mut r: PreviewRing, producer_done: u64, display_done: u64) -> Option<PreviewLease> {
+    let pick: u64 = 3
+    for i in 0..3 {
+        let s = r.slots[i]
+        if s.state == .Free || (s.state == .Retiring && s.release <= display_done) {
+            pick = i
+            break
+        }
+        if s.state == .Queued && s.ready <= producer_done &&
+            (pick == 3 || s.generation < r.slots[pick].generation) {
+            pick = i
+        }
+    }
+    if pick == 3 {
+        r.dropped += 1
+        return .None
+    }
+    if r.slots[pick].state == .Queued { r.dropped += 1 }
+    r.serial += 1
+    r.slots[pick] = Slot { state: .Writing, generation: r.serial }
+    .Some(ticket(r, pick))
+}
+
+pub fn PreviewRing.publish(mut r: PreviewRing, lease: PreviewLease, ready: u64) -> bool {
+    if !valid(r, lease, .Writing) { return false }
+    r.slots[lease.index].ready = ready
+    r.slots[lease.index].state = .Queued
+    true
+}
+
+pub fn PreviewRing.acquire(mut r: PreviewRing, producer_done: u64) -> Option<PreviewLease> {
+    let pick: u64 = 3
+    for i in 0..3 {
+        let s = r.slots[i]
+        if s.state == .Queued && s.ready <= producer_done &&
+            (pick == 3 || s.generation < r.slots[pick].generation) {
+            pick = i
+        }
+    }
+    if pick == 3 { return .None }
+    r.slots[pick].state = .Reading
+    .Some(ticket(r, pick))
+}
+
+/// Release schedules retirement. Reuse is deferred until display completion.
+pub fn PreviewRing.release(mut r: PreviewRing, lease: PreviewLease, fence: u64) -> bool {
+    if !valid(r, lease, .Reading) { return false }
+    r.slots[lease.index].release = fence
+    r.slots[lease.index].state = .Retiring
+    true
+}
+
+@derive(Copy)
+priv struct PreviewUnavailable {}
+
+test "adapter and synchronization gates" {
+    assert choose_mode(PreviewCaps { remote: true, same_adapter: true, import_ok: true, convert: true }) == .RemoteEncoded
+    assert choose_mode(PreviewCaps { remote: false, same_adapter: false, import_ok: true, convert: false }) == .PooledStaging
+    assert choose_mode(PreviewCaps { remote: false, same_adapter: true, import_ok: false, convert: true }) == .PooledStaging
+    assert choose_mode(PreviewCaps { remote: false, same_adapter: true, import_ok: true, convert: true }) == .GpuConvertShared
+    assert choose_mode(PreviewCaps { remote: false, same_adapter: true, import_ok: true, convert: false }) == .SharedGpuTexture
+}
+
+test "backpressure replaces oldest ready frame and rejects stale tickets" {
+    let r = PreviewRing.new(7, [10, 11, 12])
+    for i in 0..3 {
+        let .Some(write) = r.reserve(0, 0) else { fail PreviewUnavailable {} }
+        assert r.publish(write, i + 1)
+        assert !r.publish(write, 0)
+    }
+    assert r.acquire(0) is .None
+    assert r.reserve(0, 0) is .None
+    let .Some(next) = r.reserve(3, 0) else { fail PreviewUnavailable {} }
+    assert next.tex_handle == 10 && r.dropped == 2
+    assert r.publish(next, 4)
+    let .Some(read) = r.acquire(4) else { fail PreviewUnavailable {} }
+    assert read.tex_handle == 11 && read.ready_fence == 2
+    assert r.release(read, 9)
+    assert !r.release(read, 0)
+    let .Some(other) = r.reserve(4, 8) else { fail PreviewUnavailable {} }
+    assert other.tex_handle == 12
+    let .Some(reused) = r.reserve(4, 9) else { fail PreviewUnavailable {} }
+    assert reused.tex_handle == 11
+    assert !r.publish(read, 1)
+}
+
+test "busy writers and display readers cannot be displaced" {
+    let r = PreviewRing.new(7, [10, 11, 12])
+    let .Some(write) = r.reserve(0, 0) else { fail PreviewUnavailable {} }
+    assert r.publish(write, 5)
+    let .Some(read) = r.acquire(5) else { fail PreviewUnavailable {} }
+    assert r.reserve(5, 100) is .Some(_)
+    assert r.reserve(5, 100) is .Some(_)
+    assert r.reserve(5, 100) is .None
+    assert r.release(read, 110)
+    assert r.reserve(5, 109) is .None
+    assert r.reserve(5, 110) is .Some(_)
+}
