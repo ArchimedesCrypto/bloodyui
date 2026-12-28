@@ -1,0 +1,198 @@
+namespace bloody.tensor.engine
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidShape
+    InvalidDType
+    Overflow
+    OutOfBounds
+    InvalidValue
+    OutOfMemory
+    InvalidHandle
+}
+
+pub struct TensorDesc {
+    pub shape: Vec<u64>
+    pub strides: Vec<i64>
+    pub byte_offset: u64
+    pub dtype: bloody.core.DType
+    pub is_contiguous: bool
+    pub read_only: bool
+}
+
+fn product(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_mul(b) catch { std.Overflow { .. } => fail .Overflow }
+}
+
+fn sum_checked(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow { .. } => fail .Overflow }
+}
+
+fn width(dtype: bloody.core.DType) -> u64 fails { Error } {
+    let .Some(n) = dtype.dense_byte_size() else { fail .InvalidDType }
+    n
+}
+
+fn count(shape: [u64]) -> u64 fails { Error } {
+    let n: u64 = 1
+    for d in shape { n = product(n, d)? }
+    n
+}
+
+fn magnitude(s: i64) -> u64 {
+    if s < 0 { (-(s + 1)).to_u64() + 1 } else { s.to_u64() }
+}
+
+fn contiguous(shape: [u64], strides: [i64]) -> bool {
+    for d in shape { if d == 0 { return true } }
+    let n: u64 = 1
+    for i in 0..shape.len() {
+        let axis = shape.len() - 1 - i
+        if shape[axis] > 1 && (strides[axis] < 0 || strides[axis].to_u64() != n) { return false }
+        n *= shape[axis]
+    }
+    true
+}
+
+pub fn dense(move shape: Vec<u64>, dtype: bloody.core.DType) -> TensorDesc fails { Error } {
+    let strides: Vec<i64> = Vec.filled(shape.len(), 1)
+    let n: u64 = 1
+    for i in 0..shape.len() {
+        let axis = shape.len() - 1 - i
+        if n > 0x7fffffffffffffff { fail .Overflow }
+        strides[axis] = n.to_i64()
+        n = product(n, shape[axis])?
+    }
+    let _ = product(n, width(dtype)?)?
+    TensorDesc { shape, strides, dtype, byte_offset: 0, is_contiguous: true, read_only: false }
+}
+
+/// Absolute byte interval [lo, end). Accumulate either side independently
+/// so a negative stride never wraps through a signed byte address.
+pub fn byte_bounds(d: TensorDesc, storage_bytes: u64) -> (u64, u64) fails { Error } {
+    let size = width(d.dtype)?
+    if d.strides.len() != d.shape.len() || d.byte_offset % size != 0 { fail .InvalidShape }
+    if d.byte_offset > storage_bytes { fail .OutOfBounds }
+    if count(d.shape)? == 0 { return (d.byte_offset, d.byte_offset) }
+    let lo = d.byte_offset
+    let end = sum_checked(lo, size)?
+    for i in 0..d.shape.len() {
+        let delta = product(product(d.shape[i] - 1, magnitude(d.strides[i]))?, size)?
+        if d.strides[i] < 0 {
+            if delta > lo { fail .OutOfBounds }
+            lo -= delta
+        } else {
+            end = sum_checked(end, delta)?
+        }
+    }
+    if end > storage_bytes { fail .OutOfBounds }
+    (lo, end)
+}
+
+/// Prove disjointness in increasing absolute stride order. Unproven
+/// layouts (including expanded axes) are safe only for reads.
+pub fn validate_view(move d: TensorDesc, storage_bytes: u64) -> TensorDesc fails { Error } {
+    let _ = byte_bounds(d, storage_bytes)?
+    d.is_contiguous = contiguous(d.shape, d.strides)
+    if count(d.shape)? == 0 { return d }
+    let used = Vec.filled(d.shape.len(), false)
+    let span: u64 = 1
+    while true {
+        let best = d.shape.len()
+        for i in 0..d.shape.len() {
+            if !used[i] && d.shape[i] > 1 {
+                if best == d.shape.len() || magnitude(d.strides[i]) < magnitude(d.strides[best]) { best = i }
+            }
+        }
+        if best == d.shape.len() { break }
+        let stride = magnitude(d.strides[best])
+        if stride < span {
+            d.read_only = true
+            break
+        }
+        span += stride * (d.shape[best] - 1)
+        used[best] = true
+    }
+    d
+}
+
+pub fn broadcast_shapes(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let rank = std.num.max(a.len(), b.len())
+    let shape: Vec<u64> = Vec.filled(rank, 1)
+    for i in 0..rank {
+        let x: u64 = if i < a.len() { a[a.len() - 1 - i] } else { 1 }
+        let y: u64 = if i < b.len() { b[b.len() - 1 - i] } else { 1 }
+        if x != y && x != 1 && y != 1 { fail .InvalidShape }
+        shape[rank - 1 - i] = if x == 1 { y } else { x }
+    }
+    let _ = count(shape)?
+    shape
+}
+
+pub fn broadcast_to(d: TensorDesc, move shape: Vec<u64>) -> TensorDesc fails { Error } {
+    let _ = byte_bounds(d, 0xffffffffffffffff)?
+    if broadcast_shapes(d.shape, shape)? != shape { fail .InvalidShape }
+    let strides: Vec<i64> = Vec.filled(shape.len(), 0)
+    for i in 0..d.shape.len() {
+        let axis = shape.len() - d.shape.len() + i
+        if d.shape[i] == shape[axis] { strides[axis] = d.strides[i] }
+    }
+    let v = d.clone()
+    v.strides = strides
+    v.shape = shape
+    v.read_only = true
+    validate_view(move v, 0xffffffffffffffff)?
+}
+
+pub fn reshape(d: TensorDesc, move shape: Vec<u64>) -> TensorDesc fails { Error } {
+    let checked = validate_view(d.clone(), 0xffffffffffffffff)?
+    if d.shape == shape { return checked }
+    if !checked.is_contiguous || count(d.shape)? != count(shape)? { fail .InvalidShape }
+    let v = dense(move shape, d.dtype)?
+    v.byte_offset = d.byte_offset
+    v.read_only = checked.read_only
+    v
+}
+
+pub fn permute(d: TensorDesc, axes: [u64]) -> TensorDesc fails { Error } {
+    if axes.len() != d.shape.len() || d.strides.len() != axes.len() { fail .InvalidShape }
+    let seen = Vec.filled(axes.len(), false)
+    let v = d.clone()
+    for i in 0..axes.len() {
+        let axis = axes[i]
+        if axis >= axes.len() || seen[axis] { fail .InvalidShape }
+        seen[axis] = true
+        v.shape[i] = d.shape[axis]
+        v.strides[i] = d.strides[axis]
+    }
+    validate_view(move v, 0xffffffffffffffff)?
+}
+
+pub fn transpose(d: TensorDesc, a: u64, b: u64) -> TensorDesc fails { Error } {
+    if a >= d.shape.len() || b >= d.shape.len() { fail .InvalidShape }
+    let axes: Vec<u64> = []
+    for i in 0..d.shape.len() { axes.push(i) }
+    axes[a] = b
+    axes[b] = a
+    permute(d, axes)?
+}
+
+/// Select length elements beginning at start, with a signed nonzero step.
+pub fn slice(d: TensorDesc, axis: u64, start: u64, length: u64, step: i64) -> TensorDesc fails { Error } {
+    if d.strides.len() != d.shape.len() || axis >= d.shape.len() || step == 0 || start > d.shape[axis] { fail .InvalidShape }
+    let v = d.clone()
+    if length > 0 {
+        let reach = product(length - 1, magnitude(step))?
+        if start == d.shape[axis] || (step < 0 && reach > start) || (step > 0 && reach >= d.shape[axis] - start) { fail .OutOfBounds }
+        let delta = product(product(start, magnitude(d.strides[axis]))?, width(d.dtype)?)?
+        if d.strides[axis] < 0 {
+            if delta > v.byte_offset { fail .OutOfBounds }
+            v.byte_offset -= delta
+        } else {
+            v.byte_offset = sum_checked(v.byte_offset, delta)?
+        }
+    }
+    v.shape[axis] = length
+    v.strides[axis] = d.strides[axis].checked_mul(step) catch { std.Overflow { .. } => fail .Overflow }
+    validate_view(move v, 0xffffffffffffffff)?
+}

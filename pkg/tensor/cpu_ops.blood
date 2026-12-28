@@ -1,0 +1,337 @@
+namespace bloody.tensor.engine
+
+/// Owned dense row-major FP32 oracle. Materialize views before execution.
+pub struct HostTensor {
+    priv desc: TensorDesc
+    priv data: Vec<f32>
+}
+
+pub fn HostTensor.new(move shape: Vec<u64>, move data: Vec<f32>) -> HostTensor fails { Error } {
+    if count(shape)? != data.len() { fail .InvalidShape }
+    HostTensor { desc: dense(move shape, .F32)?, data }
+}
+
+pub fn HostTensor.descriptor(x: HostTensor) -> TensorDesc { x.desc.clone() }
+pub fn HostTensor.len(x: HostTensor) -> u64 { x.data.len() }
+pub fn HostTensor.at(x: HostTensor, i: u64) -> f32 fails { Error } {
+    if i >= x.len() { fail .OutOfBounds }
+    x.data[i]
+}
+
+fn zeros(move shape: Vec<u64>) -> HostTensor fails { Error } {
+    let desc = dense(move shape, .F32)?
+    let data: Vec<f32> = Vec.filled(count(desc.shape)?, 0.0)
+    HostTensor { desc, data }
+}
+
+// Convert a logical row-major index to an offset in a broadcast source.
+fn offset(d: TensorDesc, flat: u64) -> u64 {
+    let pos = flat
+    let index: u64 = 0
+    for i in 0..d.shape.len() {
+        let axis = d.shape.len() - i - 1
+        index += (pos % d.shape[axis]) * d.strides[axis].to_u64()
+        pos = pos / d.shape[axis]
+    }
+    index
+}
+
+@derive(Copy)
+enum Binary { Add, Sub, Mul }
+
+fn scalar_binary(x: f32, y: f32, op: Binary) -> f32 {
+    match op {
+        .Add => x + y
+        .Sub => x - y
+        .Mul => x * y
+    }
+}
+
+fn binary(a: HostTensor, b: HostTensor, op: Binary) -> HostTensor fails { Error } {
+    if a.desc.shape == b.desc.shape {
+        let out = a.clone()
+        let i: u64 = 0
+        while i + 8 <= a.len() {
+            let x = std.simd.f32x8.load_slice(a.data, i)
+            let y = std.simd.f32x8.load_slice(b.data, i)
+            let z = match op {
+                .Add => std.simd.f32x8.add(x, y)
+                .Sub => std.simd.f32x8.sub(x, y)
+                .Mul => std.simd.f32x8.mul(x, y)
+            }
+            std.simd.f32x8.store_slice(z, mut out.data, i)
+            i += 8
+        }
+        for j in i..a.len() { out.data[j] = scalar_binary(a.data[j], b.data[j], op) }
+        return out
+    }
+    let shape = broadcast_shapes(a.desc.shape, b.desc.shape)?
+    let left = broadcast_to(a.desc, shape.clone())?
+    let right = broadcast_to(b.desc, shape.clone())?
+    let out = zeros(move shape)?
+    for i in 0..out.len() {
+        let x = a.data[offset(left, i)]
+        let y = b.data[offset(right, i)]
+        out.data[i] = scalar_binary(x, y, op)
+    }
+    out
+}
+
+pub fn add(a: HostTensor, b: HostTensor) -> HostTensor fails { Error } { binary(a, b, .Add)? }
+pub fn sub(a: HostTensor, b: HostTensor) -> HostTensor fails { Error } { binary(a, b, .Sub)? }
+pub fn mul(a: HostTensor, b: HostTensor) -> HostTensor fails { Error } { binary(a, b, .Mul)? }
+
+pub fn scale(x: HostTensor, factor: f32) -> HostTensor {
+    let out = x.clone()
+    let lanes = std.simd.f32x8.splat(factor)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.load_slice(x.data, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, lanes), mut out.data, i)
+        i += 8
+    }
+    for j in i..x.len() { out.data[j] = x.data[j] * factor }
+    out
+}
+
+pub fn cast_f16_roundtrip(x: HostTensor) -> HostTensor {
+    let out = x.clone()
+    for v in mut out.data { v = f16_to_f32(f32_to_f16(v)) }
+    out
+}
+
+pub fn cast_bf16_roundtrip(x: HostTensor) -> HostTensor {
+    let out = x.clone()
+    for v in mut out.data { v = bf16_to_f32(f32_to_bf16(v)) }
+    out
+}
+
+pub fn silu(x: HostTensor) -> HostTensor {
+    let out = x.clone()
+    for v in mut out.data { v = v / (1.0 + std.f32.exp(-v)) }
+    out
+}
+
+pub fn gelu_exact(x: HostTensor) -> HostTensor {
+    let out = x.clone()
+    for v in mut out.data { v = 0.5 * v * (1.0 + std.f32.erf(v * 0.7071067811865476)) }
+    out
+}
+
+pub fn gelu_tanh(x: HostTensor) -> HostTensor {
+    let out = x.clone()
+    for v in mut out.data {
+        v = 0.5 * v * (1.0 + std.f32.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+    }
+    out
+}
+
+fn multiply(a: HostTensor, b: HostTensor, batch: bool) -> HostTensor fails { Error } {
+    let shape = mm_shape(a.desc.shape, b.desc.shape, batch)?
+    let batches: u64 = if batch { shape[0] } else { 1 }
+    let m = shape[shape.len() - 2]
+    let n = shape[shape.len() - 1]
+    let k = a.desc.shape[shape.len() - 1]
+    let out = zeros(move shape)?
+    for p in 0..batches {
+        for i in 0..m {
+            for j in 0..n {
+                let acc: f32 = 0.0
+                for t in 0..k {
+                    acc += a.data[(p * m + i) * k + t] * b.data[(p * k + t) * n + j]
+                }
+                out.data[(p * m + i) * n + j] = acc
+            }
+        }
+    }
+    out
+}
+
+pub fn matmul(a: HostTensor, b: HostTensor) -> HostTensor fails { Error } { multiply(a, b, false)? }
+pub fn batch_matmul(a: HostTensor, b: HostTensor) -> HostTensor fails { Error } { multiply(a, b, true)? }
+
+/// NCHW cross-correlation with OIHW weights. An empty bias means no bias.
+pub fn conv2d(x: HostTensor, w: HostTensor, bias: [f32], config: ConvConfig) -> HostTensor fails { Error } {
+    let shape = conv_shape(x.desc.shape, w.desc.shape, config)?
+    let channels = shape[1]
+    if bias.len() != 0 && bias.len() != channels { fail .InvalidShape }
+    let oh = shape[2]
+    let ow = shape[3]
+    let ih = x.desc.shape[2]
+    let iw = x.desc.shape[3]
+    let depth = w.desc.shape[1]
+    let kh = w.desc.shape[2]
+    let kw = w.desc.shape[3]
+    let out = zeros(move shape)?
+    for idx in 0..out.len() {
+        let plane = idx / ow / oh
+        let oc = plane % channels
+        let group = oc / (channels / config.groups)
+        let input_base = (plane / channels * config.groups + group) * depth
+        let acc: f32 = if bias.len() == 0 { 0.0 } else { bias[oc] }
+        for c in 0..depth {
+            for r in 0..kh {
+                let y = idx / ow % oh * config.stride + r * config.dilation
+                if y < config.padding || y - config.padding >= ih { continue }
+                for s in 0..kw {
+                    let col = idx % ow * config.stride + s * config.dilation
+                    if col < config.padding || col - config.padding >= iw { continue }
+                    let xi = ((input_base + c) * ih + (y - config.padding)) * iw + (col - config.padding)
+                    let wi = ((oc * depth + c) * kh + r) * kw + s
+                    acc += x.data[xi] * w.data[wi]
+                }
+            }
+        }
+        out.data[idx] = acc
+    }
+    out
+}
+
+fn last_width(x: HostTensor) -> u64 fails { Error } {
+    let n = x.desc.shape.len()
+    if n == 0 || x.desc.shape[n - 1] == 0 { fail .InvalidShape }
+    x.desc.shape[n - 1]
+}
+
+fn normalize(x: HostTensor, size: u64, epsilon: f32, center: bool) -> HostTensor fails { Error } {
+    if size == 0 || epsilon < 0.0 { fail .InvalidShape }
+    let out = x.clone()
+    for row in 0..(x.len() / size) {
+        let start = row * size
+        let mean: f32 = 0.0
+        if center {
+            for i in start..(start + size) { mean += x.data[i] }
+            mean = mean / size.to_f32()
+        }
+        let variance: f32 = 0.0
+        for i in start..(start + size) {
+            let d = x.data[i] - mean
+            variance += d * d
+        }
+        let denom = std.f32.sqrt(variance / size.to_f32() + epsilon)
+        for i in start..(start + size) { out.data[i] = (x.data[i] - mean) / denom }
+    }
+    out
+}
+
+/// Normalize the final axis, before optional affine scale and bias.
+pub fn layer_norm(x: HostTensor, epsilon: f32) -> HostTensor fails { Error } {
+    normalize(x, last_width(x)?, epsilon, true)?
+}
+
+pub fn rms_norm(x: HostTensor, epsilon: f32) -> HostTensor fails { Error } {
+    normalize(x, last_width(x)?, epsilon, false)?
+}
+
+pub fn group_norm(x: HostTensor, groups: u64, epsilon: f32) -> HostTensor fails { Error } {
+    if groups == 0 || x.desc.shape.len() < 2 || x.desc.shape[1] % groups != 0 { fail .InvalidShape }
+    normalize(x, count(x.desc.shape[1..])? / groups, epsilon, true)?
+}
+
+fn softmax_row(mut row: [f32]) {
+    let peak = row[0]
+    for x in row { if x > peak { peak = x } }
+    // Fully masked attention rows contribute zero.
+    if peak.to_bits() == 0xff800000 {
+        for v in mut row { v = 0.0 }
+        return
+    }
+    let total: f32 = 0.0
+    for v in mut row {
+        v = std.f32.exp(v - peak)
+        total += v
+    }
+    for v in mut row { v = v / total }
+}
+
+pub fn softmax(x: HostTensor) -> HostTensor fails { Error } {
+    let size = last_width(x)?
+    let out = x.clone()
+    for i in 0..(x.len() / size) {
+        softmax_row(mut out.data[(i * size)..((i + 1) * size)])
+    }
+    out
+}
+
+/// [..., queries, depth] x [..., keys, depth], with bias broadcast
+/// over [..., queries, keys]. Reuse a single row of logits.
+pub fn sdpa(q: HostTensor, k: HostTensor, v: HostTensor, causal: bool, bias: Option<HostTensor>) -> HostTensor fails { Error } {
+    let shape = attention_shape(q.desc.shape, k.desc.shape, v.desc.shape)?
+    let rank = shape.len()
+    let queries = shape[rank - 2]
+    let keys = k.desc.shape[rank - 2]
+    let depth = q.desc.shape[rank - 1]
+    let channels = shape[rank - 1]
+    let batches = count(shape[..(rank - 2)])?
+    let scores = shape.clone()
+    scores[rank - 1] = keys
+    let bias_desc: Option<TensorDesc> = match bias {
+        .Some(b) => .Some(broadcast_to(b.desc, scores.clone())?)
+        .None => .None
+    }
+    let out = zeros(move shape)?
+    let factor: f32 = 1.0 / std.f32.sqrt(depth.to_f32())
+    let row: Vec<f32> = Vec.filled(keys, 0.0)
+    for p in 0..batches {
+        for i in 0..queries {
+            let qi = p * queries + i
+            for j in 0..keys {
+                if causal && j > i {
+                    row[j] = std.f32.from_bits(0xff800000)
+                    continue
+                }
+                let acc: f32 = 0.0
+                for t in 0..depth {
+                    acc += q.data[qi * depth + t] * k.data[(p * keys + j) * depth + t]
+                }
+                row[j] = acc * factor
+                if bias is .Some(b) && bias_desc is .Some(d) {
+                    row[j] += b.data[offset(d, qi * keys + j)]
+                }
+            }
+            softmax_row(mut row)
+            for c in 0..channels {
+                let acc: f32 = 0.0
+                for j in 0..keys { acc += row[j] * v.data[(p * keys + j) * channels + c] }
+                out.data[qi * channels + c] = acc
+            }
+        }
+    }
+    out
+}
+
+pub fn upsample_nearest_2d(x: HostTensor, h: u64, w: u64) -> HostTensor fails { Error } {
+    let out = zeros(resize_shape(x.desc.shape, h, w)?)?
+    let ih = x.desc.shape[2]
+    let iw = x.desc.shape[3]
+    for i in 0..out.len() {
+        let y = product(i / w % h, ih)? / h
+        let col = product(i % w, iw)? / w
+        out.data[i] = x.data[(i / w / h * ih + y) * iw + col]
+    }
+    out
+}
+
+// Half-pixel source coordinates with edge replication (align_corners=false).
+fn coordinate(i: u64, src: u64, dst: u64) -> (u64, u64, f32) {
+    let p = (i.to_f64() + 0.5) * src.to_f64() / dst.to_f64() - 0.5
+    if p <= 0.0 { return (0, 0, 0.0) }
+    if p >= (src - 1).to_f64() { return (src - 1, src - 1, 0.0) }
+    let low = p.to_u64()
+    (low, low + 1, (p - low.to_f64()).to_f32())
+}
+
+pub fn upsample_bilinear_2d(x: HostTensor, h: u64, w: u64) -> HostTensor fails { Error } {
+    let out = zeros(resize_shape(x.desc.shape, h, w)?)?
+    let ih = x.desc.shape[2]
+    let iw = x.desc.shape[3]
+    for i in 0..out.len() {
+        let (y0, y1, dy) = coordinate(i / w % h, ih, h)
+        let (x0, x1, dx) = coordinate(i % w, iw, w)
+        let base = i / w / h * ih * iw
+        let top = x.data[base + y0 * iw + x0] * (1.0 - dx) + x.data[base + y0 * iw + x1] * dx
+        let bottom = x.data[base + y1 * iw + x0] * (1.0 - dx) + x.data[base + y1 * iw + x1] * dx
+        out.data[i] = top * (1.0 - dy) + bottom * dy
+    }
+    out
+}

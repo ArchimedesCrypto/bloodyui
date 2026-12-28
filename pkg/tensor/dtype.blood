@@ -1,0 +1,56 @@
+namespace bloody.tensor.engine
+
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let top = bits >> 16
+    if (bits & 0x7fffffff) > 0x7f800000 { return (top | 64).to_u16() }
+    ((bits + 0x7fff + (top & 1)) >> 16).to_u16()
+}
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let h = bits.to_u32()
+    let sign = (h & 0x8000) << 16
+    let exponent = (h >> 10) & 31
+    let fraction = h & 1023
+    if exponent == 31 { return std.f32.from_bits(sign | 0x7f800000 | (fraction << 13)) }
+    if exponent == 0 {
+        if fraction == 0 { return std.f32.from_bits(sign) }
+        exponent = 113
+        while fraction < 1024 {
+            fraction = fraction << 1
+            exponent -= 1
+        }
+        fraction -= 1024
+    } else {
+        exponent += 112
+    }
+    std.f32.from_bits(sign | (exponent << 23) | (fraction << 13))
+}
+
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let exponent = (bits >> 23) & 255
+    let fraction = bits & 0x7fffff
+    if exponent == 255 && fraction != 0 {
+        return (sign | 0x7e00 | (fraction >> 13)).to_u16()
+    }
+    if exponent > 142 { return (sign | 0x7c00).to_u16() }
+    if exponent < 102 { return sign.to_u16() }
+    // Keep the hidden bit when shifting into the subnormal range.
+    let shift: u32 = 13
+    let base: u32 = 0
+    if exponent < 113 {
+        shift = 126 - exponent
+        fraction = fraction | 0x800000
+    } else {
+        base = (exponent - 112) << 10
+    }
+    let half: u32 = 1u32 << (shift - 1)
+    let rounded = (fraction + (half - 1) + ((fraction >> shift) & 1)) >> shift
+    (sign | (base + rounded)).to_u16()
+}

@@ -1,0 +1,152 @@
+namespace bloody.tensor.engine
+
+@derive(Copy, Eq, Show)
+pub enum VramMode {
+    GpuOnly
+    HighVram
+    NormalVram
+    LowVram
+    NoVram
+    Cpu
+    Shared
+}
+
+/// Persistent residency ceiling. Streamed layer tiles in NoVram use
+/// transient storage. LowVram divides the remaining space between two slots.
+pub fn weight_budget(mode: VramMode, usable: u64, activations: u64, workspace: u64, transfer: u64, headroom: u64) -> u64 {
+    let remaining = usable
+    let reserves: Vec<u64> = [activations, workspace, transfer, headroom]
+    for bytes in reserves {
+        if bytes >= remaining { return 0 }
+        remaining -= bytes
+    }
+    match mode {
+        .Cpu | .NoVram => 0
+        .LowVram => remaining / 2
+        .Shared | .GpuOnly | .HighVram | .NormalVram => remaining
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SubAllocHandle {
+    pub device: u64
+    pub pool: bloody.gpu_hal.MemoryPoolKind
+    pub offset: u64
+    pub bytes: u64
+    pub generation: u64
+}
+
+@derive(Copy)
+struct Block {
+    handle: SubAllocHandle
+    pending: bool = false
+    fence: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolStats {
+    pub capacity: u64
+    pub used: u64 = 0
+    pub peak: u64 = 0
+}
+
+struct Pool {
+    stats: PoolStats
+    // Free ranges are gaps between sorted blocks. Removing a block
+    // automatically joins both adjacent gaps, including alignment padding.
+    blocks: Vec<Block>
+}
+
+pub struct DeviceAllocator {
+    priv device: u64
+    priv generation: u64
+    priv pools: Vec<Pool>
+}
+
+fn pool_index(kind: bloody.gpu_hal.MemoryPoolKind) -> u64 {
+    match kind {
+        .PersistentWeights => 0
+        .Activations => 1
+        .ScratchWorkspace => 2
+        .PinnedTransfer => 3
+    }
+}
+
+/// device identifies a unique device instance (including its reset epoch).
+pub fn DeviceAllocator.new(device: u64, weights: u64, activations: u64, scratch: u64, pinned: u64) -> DeviceAllocator {
+    let capacities: Vec<u64> = [weights, activations, scratch, pinned]
+    let pools: Vec<Pool> = []
+    for capacity in capacities {
+        pools.push(Pool { stats: PoolStats { capacity }, blocks: [] })
+    }
+    DeviceAllocator { device, generation: 0, pools }
+}
+
+pub fn DeviceAllocator.stats(a: DeviceAllocator, kind: bloody.gpu_hal.MemoryPoolKind) -> PoolStats {
+    a.pools[pool_index(kind)].stats
+}
+
+pub fn DeviceAllocator.allocate(mut a: DeviceAllocator, request: bloody.gpu_hal.AllocDesc) -> SubAllocHandle fails { Error } {
+    let align = request.alignment
+    if request.bytes == 0 || align < 256 || (align & (align - 1)) != 0 { fail .InvalidShape }
+    let p = pool_index(request.pool)
+    let start: u64 = 0
+    let n = a.pools[p].blocks.len()
+    for i in 0..(n + 1) {
+        let limit = if i == n { a.pools[p].stats.capacity } else { a.pools[p].blocks[i].handle.offset }
+        let pad = (align - start % align) % align
+        if pad <= limit - start && request.bytes <= limit - start - pad {
+            let generation = sum_checked(a.generation, 1)?
+            let handle = SubAllocHandle { device: a.device, pool: request.pool, offset: start + pad, bytes: request.bytes, generation }
+            a.pools[p].blocks.insert(i, Block { handle }) catch { std.NotFound { .. } => fail .InvalidHandle }
+            a.generation = generation
+            let used = a.pools[p].stats.used + request.bytes
+            a.pools[p].stats.used = used
+            if used > a.pools[p].stats.peak { a.pools[p].stats.peak = used }
+            return handle
+        }
+        if i < n {
+            let h = a.pools[p].blocks[i].handle
+            start = h.offset + h.bytes
+        }
+    }
+    fail .OutOfMemory
+}
+
+pub fn DeviceAllocator.is_live(a: DeviceAllocator, h: SubAllocHandle) -> bool {
+    for block in a.pools[pool_index(h.pool)].blocks {
+        if block.handle == h { return !block.pending }
+    }
+    false
+}
+
+/// Fence values refer to a single device completion timeline. Multi-queue
+/// users must join all dependencies before signaling this value.
+pub fn DeviceAllocator.release(mut a: DeviceAllocator, h: SubAllocHandle, fence: u64) fails { Error } {
+    let p = pool_index(h.pool)
+    for i in 0..a.pools[p].blocks.len() {
+        let block = a.pools[p].blocks[i]
+        if block.handle == h && !block.pending {
+            a.pools[p].blocks[i].pending = true
+            a.pools[p].blocks[i].fence = fence
+            return
+        }
+    }
+    fail .InvalidHandle
+}
+
+pub fn DeviceAllocator.retire_up_to(mut a: DeviceAllocator, fence: u64) {
+    for pool in mut a.pools {
+        let kept: u64 = 0
+        for i in 0..pool.blocks.len() {
+            let block = pool.blocks[i]
+            if block.pending && block.fence <= fence {
+                pool.stats.used -= block.handle.bytes
+            } else {
+                pool.blocks[kept] = block
+                kept += 1
+            }
+        }
+        while pool.blocks.len() > kept { let _ = pool.blocks.try_pop() }
+    }
+}

@@ -1,0 +1,268 @@
+namespace bloody.tensor.engine
+
+@derive(Copy, Eq, Show)
+pub struct ConvConfig {
+    pub stride: u64 = 1
+    pub padding: u64 = 0
+    pub dilation: u64 = 1
+    pub groups: u64 = 1
+}
+
+fn conv_extent(n: u64, k: u64, config: ConvConfig) -> u64 fails { Error } {
+    if k == 0 || config.stride == 0 || config.dilation == 0 { fail .InvalidShape }
+    let padded = sum_checked(n, product(2, config.padding)?)?
+    let kernel = sum_checked(1, product(k - 1, config.dilation)?)?
+    if kernel > padded { fail .InvalidShape }
+    (padded - kernel) / config.stride + 1
+}
+
+fn conv_shape(x: [u64], w: [u64], config: ConvConfig) -> Vec<u64> fails { Error } {
+    if x.len() != 4 || w.len() != 4 || config.groups == 0 || w[0] == 0 || w[1] == 0 { fail .InvalidShape }
+    if w[0] % config.groups != 0 || x[1] != product(w[1], config.groups)? { fail .InvalidShape }
+    [x[0], w[0], conv_extent(x[2], w[2], config)?, conv_extent(x[3], w[3], config)?]
+}
+
+fn mm_shape(a: [u64], b: [u64], batch: bool) -> Vec<u64> fails { Error } {
+    if batch {
+        if a.len() != 3 || b.len() != 3 || a[0] != b[0] || a[2] != b[1] { fail .InvalidShape }
+        return [a[0], a[1], b[2]]
+    }
+    if a.len() != 2 || b.len() != 2 || a[1] != b[0] { fail .InvalidShape }
+    [a[0], b[1]]
+}
+
+fn resize_shape(x: [u64], h: u64, w: u64) -> Vec<u64> fails { Error } {
+    if x.len() != 4 || h == 0 || w == 0 || x[2] == 0 || x[3] == 0 { fail .InvalidShape }
+    [x[0], x[1], h, w]
+}
+
+fn attention_shape(q: Vec<u64>, k: Vec<u64>, v: Vec<u64>) -> Vec<u64> fails { Error } {
+    let n = q.len()
+    if n < 2 || k.len() != n || v.len() != n { fail .InvalidShape }
+    for i in 0..(n - 2) {
+        if q[i] != k[i] || q[i] != v[i] { fail .InvalidShape }
+    }
+    if q[n - 1] == 0 || q[n - 1] != k[n - 1] || k[n - 2] != v[n - 2] || k[n - 2] == 0 { fail .InvalidShape }
+    let shape = q.clone()
+    shape[n - 1] = v[n - 1]
+    shape
+}
+
+pub enum TensorOp {
+    Input
+    WeightRef
+    Reshape(Vec<u64>)
+    Transpose(u64, u64)
+    Cast(bloody.core.DType)
+    Add
+    Sub
+    Mul
+    MatMul
+    BatchMatMul
+    Conv2d(ConvConfig)
+    LayerNorm
+    RmsNorm
+    GroupNorm(u64)
+    Softmax
+    Sdpa(bool)
+    SiLU
+    Gelu
+    UpsampleNearest(u64, u64)
+    UpsampleBilinear(u64, u64)
+}
+
+pub type ValueId = u64 where self < 0xffffffffffffffff
+
+pub struct Value {
+    pub op: TensorOp
+    pub inputs: Vec<ValueId>
+    pub desc: TensorDesc
+}
+
+pub struct TensorGraph {
+    priv values: Vec<Value>
+}
+
+pub fn TensorGraph.new() -> TensorGraph { TensorGraph { values: [] } }
+
+pub fn TensorGraph.len(g: TensorGraph) -> u64 { g.values.len() }
+
+pub fn TensorGraph.value(g: TensorGraph, id: ValueId) -> Value fails { Error } {
+    if id >= g.len() { fail .InvalidValue }
+    g.values[id].clone()
+}
+
+pub fn TensorGraph.source(mut g: TensorGraph, move op: TensorOp, move shape: Vec<u64>, dtype: bloody.core.DType) -> ValueId fails { Error } {
+    if !(op is .Input | .WeightRef) { fail .InvalidValue }
+    let desc = dense(move shape, dtype)?
+    let id = ValueId(g.len())
+    g.values.push(Value { op, inputs: [], desc })
+    id
+}
+
+fn infer(g: TensorGraph, op: TensorOp, ids: Vec<ValueId>) -> TensorDesc fails { Error } {
+    let n = ids.len()
+    if n == 0 { fail .InvalidValue }
+    for id in ids { if id >= g.len() { fail .InvalidValue } }
+    let a = g.values[ids[0]].desc.clone()
+    for id in ids { if g.values[id].desc.dtype != a.dtype { fail .InvalidDType } }
+    let arity: u64 = match op {
+        .Input | .WeightRef => fail .InvalidValue
+        .Add | .Sub | .Mul | .MatMul | .BatchMatMul => 2
+        .Conv2d(_) => if n == 3 { 3 } else { 2 }
+        .Sdpa(_) => if n == 4 { 4 } else { 3 }
+        _ => 1
+    }
+    if n != arity { fail .InvalidValue }
+    let shape: Vec<u64> = match op {
+        .Reshape(s) => return reshape(a, s.clone())?
+        .Transpose(i, j) => return transpose(a, i, j)?
+        .Cast(dtype) => return dense(a.shape.clone(), dtype)?
+        .Add | .Sub | .Mul => broadcast_shapes(a.shape, g.values[ids[1]].desc.shape)?
+        .MatMul | .BatchMatMul => mm_shape(a.shape, g.values[ids[1]].desc.shape, op is .BatchMatMul)?
+        .Conv2d(config) => {
+            let out = conv_shape(a.shape, g.values[ids[1]].desc.shape, config)?
+            if n == 3 {
+                let bias = g.values[ids[2]].desc.shape.clone()
+                if bias.len() != 1 || bias[0] != out[1] { fail .InvalidShape }
+            }
+            out
+        }
+        .GroupNorm(groups) => {
+            if groups == 0 || a.shape.len() < 2 || a.shape[1] % groups != 0 { fail .InvalidShape }
+            a.shape.clone()
+        }
+        .LayerNorm | .RmsNorm | .Softmax => {
+            if a.shape.len() == 0 || a.shape[a.shape.len() - 1] == 0 { fail .InvalidShape }
+            a.shape.clone()
+        }
+        .Sdpa(_) => {
+            let k = g.values[ids[1]].desc.shape.clone()
+            let out = attention_shape(a.shape, k, g.values[ids[2]].desc.shape)?
+            if n == 4 {
+                let scores = a.shape.clone()
+                scores[scores.len() - 1] = k[k.len() - 2]
+                if broadcast_shapes(scores, g.values[ids[3]].desc.shape)? != scores { fail .InvalidShape }
+            }
+            out
+        }
+        .UpsampleNearest(h, w) | .UpsampleBilinear(h, w) => resize_shape(a.shape, h, w)?
+        .SiLU | .Gelu => a.shape.clone()
+        .Input | .WeightRef => fail .InvalidValue
+    }
+    dense(move shape, a.dtype)?
+}
+
+fn is_view(op: TensorOp) -> bool { op is .Reshape(_) | .Transpose(_, _) }
+
+/// Only earlier definitions can be used. Collapse reshape chains without
+/// invalidating IDs that may still be used by another branch.
+pub fn TensorGraph.emit(mut g: TensorGraph, move op: TensorOp, move inputs: Vec<ValueId>) -> ValueId fails { Error } {
+    let desc = infer(g, op, inputs)?
+    if is_view(op) {
+        let parent = inputs[0]
+        if desc.shape == g.values[parent].desc.shape && desc.strides == g.values[parent].desc.strides { return parent }
+        if op is .Reshape(_) && g.values[parent].op is .Reshape(_) {
+            inputs[0] = g.values[parent].inputs[0]
+        }
+        let base = g.values[inputs[0]].desc.clone()
+        if base.shape == desc.shape && base.strides == desc.strides { return inputs[0] }
+        if op is .Transpose(_, _) && g.values[parent].op is .Transpose(_, _) {
+            let root = g.values[parent].inputs[0]
+            if g.values[root].desc.shape == desc.shape && g.values[root].desc.strides == desc.strides { return root }
+        }
+    }
+    let id = ValueId(g.len())
+    g.values.push(Value { op, inputs, desc })
+    id
+}
+
+@derive(Copy, Eq, Show)
+pub struct Interval {
+    pub first_def: u64
+    pub last_use: u64
+}
+
+/// Inclusive intervals. Propagate through view aliases in reverse order
+/// so the underlying storage survives every use of a derived descriptor.
+pub fn compute_liveness(g: TensorGraph) -> Vec<Interval> {
+    let spans: Vec<Interval> = []
+    for i in 0..g.len() { spans.push(Interval { first_def: i, last_use: i }) }
+    for j in 0..g.len() {
+        let i = g.len() - 1 - j
+        let end = if is_view(g.values[i].op) { spans[i].last_use } else { i }
+        for id in g.values[i].inputs {
+            if end > spans[id].last_use { spans[id].last_use = end }
+        }
+    }
+    spans
+}
+
+/// Prune unreachable definitions and remap requested outputs in place.
+pub fn TensorGraph.prune(mut g: TensorGraph, mut outputs: Vec<ValueId>) fails { Error } {
+    let live = Vec.filled(g.len(), false)
+    for id in outputs {
+        if id >= g.len() { fail .InvalidValue }
+        live[id] = true
+    }
+    for j in 0..g.len() {
+        let i = g.len() - 1 - j
+        if live[i] { for id in g.values[i].inputs { live[id] = true } }
+    }
+    let map: Vec<u64> = Vec.filled(g.len(), 0)
+    let kept: Vec<Value> = []
+    for i in 0..g.len() {
+        if live[i] {
+            let v = g.values[i].clone()
+            for id in mut v.inputs { id = ValueId(map[id]) }
+            map[i] = kept.len()
+            kept.push(move v)
+        }
+    }
+    for id in mut outputs { id = ValueId(map[id]) }
+    g.values = kept
+}
+
+pub struct ActivationPlan {
+    /// None denotes external storage or an empty value. Views inherit the
+    /// underlying allocation. Apply the descriptor's byte offset separately.
+    pub offsets: Vec<Option<u64>>
+    pub arena_bytes: u64
+}
+
+/// Simulate a sequential schedule. Outputs (including aliases) stay live
+/// until the caller consumes them after the final instruction.
+pub fn plan_activations(g: TensorGraph, outputs: [ValueId], capacity: u64) -> ActivationPlan fails { Error } {
+    let spans = compute_liveness(g)
+    for id in outputs {
+        if id >= g.len() { fail .InvalidValue }
+        let root = id
+        while is_view(g.values[root].op) { root = g.values[root].inputs[0] }
+        spans[root].last_use = g.len()
+    }
+    let arena = DeviceAllocator.new(0, 0, capacity, 0, 0)
+    let offsets: Vec<Option<u64>> = []
+    let arena_bytes: u64 = 0
+    for i in 0..g.len() {
+        if i > 0 { arena.retire_up_to(i - 1) }
+        if is_view(g.values[i].op) {
+            let base = offsets[g.values[i].inputs[0]]
+            offsets.push(base)
+            continue
+        }
+        if g.values[i].op is .Input | .WeightRef {
+            offsets.push(.None)
+            continue
+        }
+        let bytes = product(count(g.values[i].desc.shape)?, width(g.values[i].desc.dtype)?)?
+        if bytes == 0 {
+            offsets.push(.None)
+            continue
+        }
+        let h = arena.allocate(bloody.gpu_hal.AllocDesc { bytes })?
+        offsets.push(.Some(h.offset))
+        arena_bytes = std.num.max(arena_bytes, h.offset + bytes)
+        arena.release(h, spans[i].last_use)?
+    }
+    ActivationPlan { offsets, arena_bytes }
+}
