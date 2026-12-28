@@ -1,0 +1,107 @@
+namespace bloody.storage
+
+@derive(Copy, Eq)
+pub enum PathError { Invalid, Unconfined, NotFile }
+
+@derive(Copy, Eq)
+pub enum AuthorizedRoot { Input, Output, Temp, UserData, Models }
+
+pub struct AssetRoots {
+    pub input: str
+    pub output: str
+    pub temp: str
+    pub userdata: str
+    pub models: str
+}
+
+pub struct RelativeAssetPath { priv raw: str }
+
+pub fn RelativeAssetPath.text(p: RelativeAssetPath) -> str { p.raw.clone() }
+
+priv fn device(name: str) -> bool {
+    let parts = name.split(".")
+    let stem = (parts.get(0) ?? "").trim_end().ascii_lower_str()
+    if stem is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" { return true }
+    if stem.starts_with("com") || stem.starts_with("lpt") {
+        for digit in ["1","2","3","4","5","6","7","8","9","¹","²","³"] {
+            if stem == "com$digit" || stem == "lpt$digit" { return true }
+        }
+    }
+    false
+}
+
+pub fn RelativeAssetPath.new(path: str) -> RelativeAssetPath fails { PathError } {
+    // Disallow control characters, percent escapes, ADS, backslashes and Windows metacharacters.
+    let bytes: [u8] = path
+    for b in bytes {
+        if b < 32 || b is 37 | 58 | 92 | 60 | 62 | 34 | 124 | 63 | 42 { fail .Invalid }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || device(part) {
+            fail .Invalid
+        }
+    }
+    RelativeAssetPath { raw: path.clone() }
+}
+
+pub struct ScopedAssetRef {
+    pub root: AuthorizedRoot
+    pub path: RelativeAssetPath
+}
+
+/// Only public media roots may be selected by annotations.
+pub fn parse_annotated(text: str, fallback: AuthorizedRoot) -> ScopedAssetRef fails { PathError } {
+    let name = text.clone()
+    let root = fallback
+    if text.ends_with("]") {
+        let suffix = match true {
+            _ if text.ends_with(" [input]") => { root = .Input; " [input]" },
+            _ if text.ends_with(" [output]") => { root = .Output; " [output]" },
+            _ if text.ends_with(" [temp]") => { root = .Temp; " [temp]" },
+            _ => fail .Invalid
+        }
+        name = text.strip_suffix(suffix) catch { _ => fail .Invalid }
+    }
+    if name.contains(" [") || name.ends_with("]") { fail .Invalid }
+    ScopedAssetRef { root, path: RelativeAssetPath.new(name)? }
+}
+
+pub fn ScopedAssetRef.resolve(asset: ScopedAssetRef, roots: AssetRoots) -> str
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    let base = match asset.root {
+        .Input => roots.input.clone(),
+        .Output => roots.output.clone(),
+        .Temp => roots.temp.clone(),
+        .UserData => roots.userdata.clone(),
+        .Models => roots.models.clone()
+    }
+    confined(base, asset.path)?
+}
+
+priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(info) => .Some(info),
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail e
+        }
+    }
+}
+
+/// Roots are operator-controlled. Reject links even at intermediate components
+/// and allow absent suffixes for new files. Callers must serialize tree changes.
+priv fn confined(base: str, path: RelativeAssetPath) -> str
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    if base.is_empty() { fail .Unconfined }
+    let current = base.clone()
+    if metadata(current)? is .Some(info) && info.kind != .Dir { fail .Unconfined }
+    for part in path.raw.split("/") {
+        current = std.path.join(current, part)
+        if metadata(current)? is .Some(info) {
+            if info.kind != .Dir && (info.kind != .File || info.nlink > 1) { fail .Unconfined }
+        }
+    }
+    current
+}

@@ -1,0 +1,103 @@
+namespace bloody.storage.persistence
+
+priv fn example(id: str, number: i64) -> HistoryEntry {
+    HistoryEntry { id: id.clone(), payload: std.json.Value.from_i64(number) }
+}
+
+test "bounded insertion order, paging, updates and deletion" {
+    assert MemoryHistory.new().capacity == 10000
+    let h = MemoryHistory.with_capacity(2)
+    h.record(example("a", 1))
+    h.record(example("b", 2))
+    h.record(example("a", 3))
+    assert h.history(0, 1).get(0)?.payload.as_i64() == .Some(3)
+    h.record(example("c", 4))
+    assert h.get_history("a") is .None
+    assert h.history(1, 2).get(0)?.id == "c"
+    assert h.history(20, 2).is_empty()
+    h.delete_history("b")
+    assert h.history(0, 2).len() == 1
+    h.clear_history()
+    assert h.history(0, 2).is_empty()
+}
+
+test "migrations, WAL, per-user JSON settings and durable history survive reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "app.db")
+        let value = std.json.Value.parse(r#"{"nested":[true,"it's ok"]}"#)?
+        let key = "a' OR 1=1 --"
+        {
+            let owner = StorageDb.open(file)?
+            defer StorageDb.close(move owner)
+            assert text_cell(owner.db.query("PRAGMA journal_mode")?, 0, 0)? == "wal"
+            let fk = owner.db.query("PRAGMA foreign_keys")?
+            assert fk.cell(0, 0) is .Some(cell) && cell.as_i64() == .Some(1)
+            assert owner.get_setting("alice", key)? is .None
+            owner.set_setting("alice", key, std.json.Value.from_i64(123))?
+            owner.set_setting("alice", key, value)?
+            owner.set_setting("bob", key, std.json.Value.from_i64(42))?
+            assert owner.get_all_settings("alice")?.len() == 1
+            owner.record(example("p", 1))?
+            owner.record(example("q", 2))?
+            owner.record(example("p", 3))?
+        }
+        let db = StorageDb.open(file)?
+        defer StorageDb.close(move db)
+        assert db.db.query("SELECT version FROM schema_migrations")?.len() == 1
+        assert db.get_setting("alice", key)? is .Some(v) && v.encode() == value.encode()
+        assert db.get_all_settings("bob")?.get(key)?.as_i64() == .Some(42)
+        assert db.history(1, 1)?.get(0)?.id == "q"
+        assert db.get_history("p")? is .Some(entry) && entry.payload.as_i64() == .Some(3)
+        db.delete_history("p")?
+        assert db.get_history("p")? is .None
+        db.clear_history()?
+        assert db.history(0, 10)?.is_empty()
+    }
+}
+
+test "failed writes roll back and future schema versions release the writer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("migrations")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "version.db")
+        {
+            let owner = StorageDb.open(file)?
+            defer StorageDb.close(move owner)
+            let batch: Vec<Statement> = [
+                Statement { sql: "INSERT INTO users VALUES('rollback')", args: [] },
+                Statement { sql: "INSERT INTO settings VALUES('missing','x','1')", args: [] }
+            ]
+            assert (try transaction(mut owner.db, batch.view_of())) is .Err(.Constraint)
+            assert owner.db.query("SELECT id FROM users")?.is_empty()
+            let _ = owner.db.exec("INSERT INTO schema_migrations VALUES(2,0)")?
+        }
+        match move (try StorageDb.open(file)) {
+            .Ok(db) => { StorageDb.close(move db); assert false },
+            .Err(e) => assert e == .Unsupported
+        }
+        let raw = bsqlite.Database.open_rw(file)?
+        defer bsqlite.Database.close(move raw)
+        assert raw.query("SELECT version FROM schema_migrations")?.len() == 2
+    }
+}
+
+test "writer lease and setting deletion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lease")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "lease.db")
+        let owner = StorageDb.open(file)?
+        defer StorageDb.close(move owner)
+        if std.os.target_os() == 2u8 {
+            match move (try StorageDb.open(file)) {
+                .Ok(other) => { StorageDb.close(move other); assert false },
+                .Err(e) => assert e == .Busy
+            }
+        }
+        owner.set_setting("user", "x", std.json.Value.from_i64(1))?
+        owner.delete_setting("user", "x")?
+        assert owner.get_setting("user", "x")? is .None
+    }
+}

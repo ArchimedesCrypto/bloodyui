@@ -1,0 +1,112 @@
+namespace bloody.storage.persistence
+
+/// The runtime's database task owns this handle for its entire lifetime.
+/// Never open a second connection for individual requests.
+pub linear struct StorageDb { priv db: bsqlite.Database }
+
+pub fn StorageDb.close(move owner: StorageDb) needs { std.sys.Fs } {
+    let StorageDb { db } = move owner
+    bsqlite.Database.close(move db)
+}
+
+pub fn StorageDb.open(path: str) -> StorageDb
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let db = bsqlite.Database.open_rw(path)?
+    if (try migrate(mut db)) is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    StorageDb { db: move db }
+}
+
+priv fn migrate(mut db: bsqlite.Database)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_ns INTEGER NOT NULL);")?
+    let versions = db.query("SELECT version FROM schema_migrations ORDER BY version DESC")?
+    if versions.is_empty() {
+        let _ = db.exec("CREATE TABLE users(id TEXT PRIMARY KEY NOT NULL);
+            CREATE TABLE settings(user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, value_json TEXT NOT NULL, PRIMARY KEY(user_id,name));
+            CREATE TABLE prompts(id TEXT PRIMARY KEY NOT NULL, prompt_json TEXT NOT NULL);
+            CREATE TABLE runs(id INTEGER PRIMARY KEY, prompt_id TEXT NOT NULL UNIQUE REFERENCES prompts(id) ON DELETE CASCADE, completed_ns INTEGER NOT NULL, history_json TEXT NOT NULL);
+            CREATE TABLE run_messages(run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, message_json TEXT NOT NULL, PRIMARY KEY(run_id,seq));
+            CREATE TABLE blobs(hash TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL);
+            CREATE TABLE assets(id TEXT PRIMARY KEY NOT NULL, blob_hash TEXT NOT NULL REFERENCES blobs(hash));
+            CREATE TABLE run_outputs(run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, node_id TEXT NOT NULL, output_json TEXT NOT NULL, PRIMARY KEY(run_id,node_id));
+            CREATE TABLE asset_tags(asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY(asset_id,tag));
+            CREATE TABLE model_files(category TEXT NOT NULL, path TEXT NOT NULL, modified_ns INTEGER NOT NULL, blob_hash TEXT REFERENCES blobs(hash), PRIMARY KEY(category,path));
+            CREATE TABLE plugin_versions(name TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(name,version));")?
+        let _ = db.exec_params("INSERT INTO schema_migrations VALUES(1,?)", [bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns)])?
+    } else {
+        let .Some(version) = versions.cell(0, 0) else { fail .Corrupt }
+        if version.as_i64() != .Some(1) { fail .Unsupported }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Corrupt }
+    let .Some(value) = cell.as_str() else { fail .Corrupt }
+    value
+}
+
+priv fn json_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> std.json.Value fails { bsqlite.Error } {
+    std.json.Value.parse(text_cell(rows, row, column)?) catch { _ => fail .Corrupt }
+}
+
+pub fn StorageDb.get_setting(mut owner: StorageDb, user: str, key: str) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let rows = owner.db.query_params("SELECT value_json FROM settings WHERE user_id=? AND name=?",
+        [bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(key)])?
+    if rows.is_empty() { return .None }
+    .Some(json_cell(rows, 0, 0)?)
+}
+
+pub fn StorageDb.get_all_settings(mut owner: StorageDb, user: str) -> Map<str, std.json.Value>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let rows = owner.db.query_params("SELECT name,value_json FROM settings WHERE user_id=? ORDER BY name", [bsqlite.OwnedVal.text(user)])?
+    let settings: Map<str, std.json.Value> = []
+    for i in 0..rows.len() {
+        settings.insert(move text_cell(rows, i, 0)?, move json_cell(rows, i, 1)?)
+    }
+    settings
+}
+
+priv struct Statement { sql: str, args: Vec<bsqlite.OwnedVal> }
+
+priv fn transaction(mut db: bsqlite.Database, batch: [Statement])
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for stmt in batch {
+        if (try db.exec_params(stmt.sql, stmt.args.view_of())) is .Err(e) {
+            if db.is_in_transaction() { let _ = db.exec("ROLLBACK")? }
+            fail e
+        }
+    }
+    if (try db.exec("COMMIT")) is .Err(e) {
+        if db.is_in_transaction() { let _ = db.exec("ROLLBACK")? }
+        fail e
+    }
+}
+
+pub fn StorageDb.set_setting(mut owner: StorageDb, user: str, key: str, value: std.json.Value)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    transaction(mut owner.db, [
+        Statement { sql: "INSERT OR IGNORE INTO users VALUES(?)", args: [bsqlite.OwnedVal.text(user)] },
+        Statement { sql: "INSERT OR REPLACE INTO settings VALUES(?,?,?)",
+            args: [bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value.encode())] }
+    ])?
+}
+
+pub fn StorageDb.delete_setting(mut owner: StorageDb, user: str, key: str)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let _ = owner.db.exec_params("DELETE FROM settings WHERE user_id=? AND name=?",
+        [bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(key)])?
+}

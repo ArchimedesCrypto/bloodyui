@@ -1,0 +1,108 @@
+namespace bloody.storage
+
+test "reject ambiguous Windows and encoded paths in every component" {
+    for name in ["", "/", "/a", ".", "..", "x/../y", "x/./y", "a//b", "x/",
+                 "a\\b", "..\\x", "\\\\host\\share", "\\\\?\\C:\\test", "C:/x", "z:foo",
+                 "a/b:stream", "a::$$DATA", "x\u{0}y", "%2e%2e/a", "a%2Fb", "%5c", "%252e",
+                 "a.", "x /b", "a/.. /b", "CON", "con.txt", "a/Nul.bin", "PRN", "aux .jpg",
+                 "COM¹", "LPT².txt", "CONIN$", "a?b", "a*"] {
+        assert (try RelativeAssetPath.new(name)) is .Err(_)
+    }
+    for digit in ["1","2","3","4","5","6","7","8","9"] {
+        assert (try RelativeAssetPath.new("a/cOm$digit.txt")) is .Err(_)
+        assert (try RelativeAssetPath.new("lpT$digit/a")) is .Err(_)
+    }
+    assert RelativeAssetPath.new("猫/com10.png")?.text() == "猫/com10.png"
+}
+
+test "annotations select media roots only" {
+    let asset = parse_annotated("foo/bar.png [input]", .Output)?
+    assert asset.root == .Input
+    assert asset.path.text() == "foo/bar.png"
+    assert parse_annotated("a [output]", .Input)?.root == .Output
+    assert parse_annotated("a [temp]", .Input)?.root == .Temp
+    assert parse_annotated("a", .Output)?.root == .Output
+    for name in ["a [input] [temp]", "a [other]", "a [userdata]", "a [models]", "../a [output]", " [temp]", "a [input", "a [input] "] {
+        assert (try parse_annotated(name, .Input)) is .Err(_)
+    }
+}
+
+test "userdata nested binary operations and scoped resolution" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let user = UserData { directory: dir.path() }
+        let path = RelativeAssetPath.new("flows/a.json")?
+        user.write(path, "abc")?
+        let roots = AssetRoots { input: "", output: "", temp: "", models: "", userdata: dir.path() }
+        let asset = ScopedAssetRef { root: .UserData, path: RelativeAssetPath.new("flows/a.json")? }
+        assert asset.resolve(roots)? == std.path.join(dir.path(), "flows/a.json")
+        assert user.list(.None, false)?.len() == 1
+        let entries = user.list(.None, true)?
+        assert entries.get(1)?.path == "flows/a.json"
+        assert entries.get(1)?.size == 3
+        let other = RelativeAssetPath.new("new/b")?
+        user.move_file(path, other)?
+        let absent: Option<Vec<u8>> = try user.read(path)
+        assert absent is .None
+        assert user.read(other)?.view_of().eq("abc")
+        user.delete(other)?
+        assert user.list(.Some(RelativeAssetPath.new("new")?), true)?.is_empty()
+    }
+}
+
+test "catalog merges model roots and refreshes shared alias cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let user = UserData { directory: dir.path() }
+        let c = PathCatalog.new(dir.path())
+        assert categories().len() == 29
+        for key in categories() { assert !c.directories(key)?.is_empty() }
+        assert c.directories("clip")? == c.directories("text_encoders")?
+        assert c.list_models("unet")?.is_empty()
+        user.write(RelativeAssetPath.new("extra_model_paths.yaml")?, "group:\n  base_path: extra\n  is_default: true\n  unet: |\n    a\n    b\nother:\n  clip: [one, two]\n")?
+        c.load_yaml(std.path.join(dir.path(), "extra_model_paths.yaml"))?
+        assert c.directories("clip")?.len() == 4
+        assert c.directories("diffusion_models")?.get(0)? == std.path.join(dir.path().replace("\\", "/"), "extra/b")
+        for name in ["extra/a/n/x.GGUF", "extra/b/a.sft", "unet/a.sft", "diffusion_models/z.safetensors", "extra/a/test.txt"] {
+            user.write(RelativeAssetPath.new(name)?, "")?
+        }
+        let files = c.list_models("unet")?
+        assert files.len() == 3
+        assert files.get(1)? == "n/x.GGUF"
+        assert c.list_models("diffusion_models")? == files
+        user.write(RelativeAssetPath.new("configs/a.yaml")?, "")?
+        assert c.list_models("configs")?.len() == 1
+        assert c.list_models("vae")?.is_empty()
+        user.write(RelativeAssetPath.new("vae/b.pt")?, "")?
+        assert c.list_models("vae")?.len() == 1
+        let bad: Option<()> = try c.merge_yaml(".", "bad:\n  is_default: invalid")
+        let unknown: Option<Vec<str>> = try c.list_models("unknown")
+        assert bad is .None && unknown is .None
+    }
+}
+
+test "confined operations reject a hard link and intermediate symlink" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("confined")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.join(dir.path(), "user")
+        let outside = std.path.join(dir.path(), "private")
+        std.sys.Fs.create_dir(base)?
+        std.sys.Fs.write_atomic(outside, "secret")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(outside), std.path.OsPath.from_str(std.path.join(base, "alias")))?
+        let user = UserData { directory: base.clone() }
+        let alias = RelativeAssetPath.new("alias")?
+        let denied: Option<Vec<u8>> = try user.read(alias)
+        assert denied is .None
+        assert user.list(.None, true)?.is_empty()
+        if std.os.target_os() != 2u8 {
+            std.sys.Fs.symlink(dir.path(), std.path.join(base, "escape"))?
+            let path = RelativeAssetPath.new("escape/new")?
+            let result: Option<()> = try user.write(path, "bad")
+            assert result is .None
+            assert metadata(std.path.join(dir.path(), "new"))? is .None
+        }
+    }
+}

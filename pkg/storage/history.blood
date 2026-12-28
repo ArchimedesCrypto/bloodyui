@@ -1,0 +1,95 @@
+namespace bloody.storage.persistence
+
+/// Already sanitized public /history payload, keyed by the prompt id.
+pub struct HistoryEntry {
+    pub id: str
+    pub payload: std.json.Value
+}
+
+pub struct MemoryHistory {
+    priv entries: Map<str, HistoryEntry>
+    priv capacity: u64
+}
+
+pub fn MemoryHistory.new() -> MemoryHistory { MemoryHistory.with_capacity(10000) }
+
+pub fn MemoryHistory.with_capacity(capacity: u64) -> MemoryHistory {
+    MemoryHistory { entries: [], capacity }
+}
+
+pub fn MemoryHistory.record(mut h: MemoryHistory, entry: HistoryEntry) {
+    if h.capacity == 0 { return }
+    if h.entries.len() == h.capacity && !h.entries.contains(entry.id) {
+        let oldest = h.entries.keys_view()[0].clone()
+        let _ = h.entries.shift_remove(oldest)
+    }
+    h.entries.insert(move entry.id.clone(), move entry.clone())
+}
+
+pub fn MemoryHistory.get_history(h: MemoryHistory, id: str) -> Option<HistoryEntry> {
+    h.entries.get_cloned(id)
+}
+
+pub fn MemoryHistory.history(h: MemoryHistory, offset: u64, limit: u64) -> Vec<HistoryEntry> {
+    let page: Vec<HistoryEntry> = []
+    let entries = h.entries.values_view()
+    for i in offset..entries.len() {
+        if page.len() >= limit { break }
+        page.push(move entries[i].clone())
+    }
+    page
+}
+
+pub fn MemoryHistory.delete_history(mut h: MemoryHistory, id: str) {
+    let _ = h.entries.shift_remove(id)
+}
+
+pub fn MemoryHistory.clear_history(mut h: MemoryHistory) { h.entries.clear() }
+
+/// Opt-in durable history uses row ids for stable insertion order including
+/// ties in the wall clock. Re-recording a prompt updates it in place.
+pub fn StorageDb.record(mut owner: StorageDb, entry: HistoryEntry)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let prompt = if entry.payload.get_view("prompt") is .Some(value) { value.encode() } else { "null" }
+    transaction(mut owner.db, [
+        Statement { sql: "INSERT INTO prompts VALUES(?,?) ON CONFLICT(id) DO UPDATE SET prompt_json=excluded.prompt_json",
+            args: [bsqlite.OwnedVal.text(entry.id), bsqlite.OwnedVal.text(prompt)] },
+        Statement { sql: "INSERT INTO runs(prompt_id,completed_ns,history_json) VALUES(?,?,?) ON CONFLICT(prompt_id) DO UPDATE SET completed_ns=excluded.completed_ns,history_json=excluded.history_json",
+            args: [bsqlite.OwnedVal.text(entry.id), bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns), bsqlite.OwnedVal.text(entry.payload.encode())] }
+    ])?
+}
+
+priv fn history_row(rows: bsqlite.RowSet, i: u64) -> HistoryEntry fails { bsqlite.Error } {
+    HistoryEntry { id: text_cell(rows, i, 0)?, payload: json_cell(rows, i, 1)? }
+}
+
+pub fn StorageDb.get_history(mut owner: StorageDb, id: str) -> Option<HistoryEntry>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let rows = owner.db.query_params("SELECT prompt_id,history_json FROM runs WHERE prompt_id=?", [bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return .None }
+    .Some(history_row(rows, 0)?)
+}
+
+pub fn StorageDb.history(mut owner: StorageDb, offset: u64, limit: u64) -> Vec<HistoryEntry>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let rows = owner.db.query_params("SELECT prompt_id,history_json FROM runs ORDER BY id LIMIT ? OFFSET ?",
+        [bsqlite.OwnedVal.Int(limit.to_i64()), bsqlite.OwnedVal.Int(offset.to_i64())])?
+    let page: Vec<HistoryEntry> = []
+    for i in 0..rows.len() { page.push(move history_row(rows, i)?) }
+    page
+}
+
+pub fn StorageDb.delete_history(mut owner: StorageDb, id: str)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let _ = owner.db.exec_params("DELETE FROM prompts WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+}
+
+pub fn StorageDb.clear_history(mut owner: StorageDb)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let _ = owner.db.exec("DELETE FROM prompts WHERE id IN (SELECT prompt_id FROM runs)")?
+}

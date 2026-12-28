@@ -1,0 +1,183 @@
+namespace bloody.storage
+
+@derive(Copy, Eq)
+pub enum CatalogError { BadConfig, UnknownCategory }
+
+pub fn categories() -> Vec<str> {
+    [
+        "checkpoints", "configs", "loras", "vae", "text_encoders", "clip",
+        "diffusion_models", "unet", "clip_vision", "style_models", "embeddings",
+        "diffusers", "vae_approx", "controlnet", "t2i_adapter", "gligen",
+        "upscale_models", "latent_upscale_models", "hypernetworks", "photomaker",
+        "classifiers", "model_patches", "audio_encoders", "background_removal",
+        "frame_interpolation", "geometry_estimation", "optical_flow", "detection", "model_states"
+    ]
+}
+
+priv fn canonical(key: str) -> str {
+    match key {
+        "clip" => "text_encoders",
+        "unet" => "diffusion_models",
+        _ => key.clone()
+    }
+}
+
+priv fn supported(key: str, file: FileEntry) -> bool {
+    if key == "diffusers" { return file.directory }
+    if file.directory { return false }
+    let name = file.path.ascii_lower_str()
+    if key == "configs" { return name.ends_with(".yaml") || name.ends_with(".yml") }
+    if key == "classifiers" { return true }
+    if key == "detection" && name.ends_with(".onnx") { return true }
+    for ext in [".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".sft", ".pkl", ".gguf"] {
+        if name.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv struct Discovery {
+    names: Vec<str>
+    directories: Map<str, Option<i64>>
+}
+
+pub struct PathCatalog {
+    priv roots: Map<str, Vec<str>>
+    priv cache: Map<str, Discovery>
+}
+
+pub fn PathCatalog.new(models: str) -> PathCatalog {
+    let roots: Map<str, Vec<str>> = []
+    for name in categories() {
+        let key = canonical(name)
+        let dirs = roots.get(key) ?? []
+        dirs.push(move std.path.join(models, name))
+        roots.insert(move key, move dirs)
+    }
+    PathCatalog { roots: move roots, cache: [] }
+}
+
+pub fn PathCatalog.directories(c: PathCatalog, category: str) -> Vec<str> fails { CatalogError } {
+    c.roots.get(canonical(category)) catch { _ => fail .UnknownCategory }
+}
+
+pub fn PathCatalog.invalidate(mut c: PathCatalog) { c.cache = [] }
+
+priv fn directory_stamp(path: str) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if metadata(path)? is .Some(info) && info.kind == .Dir { return .Some(info.modified.ns) }
+    .None
+}
+
+priv fn fresh(item: Discovery) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in item.directories.keys_view() {
+        if directory_stamp(dir)? != (item.directories.get(dir) ?? .None) { return false }
+    }
+    true
+}
+
+/// Call invalidate after local writes on filesystems with coarse mtime resolution.
+pub fn PathCatalog.list_models(mut c: PathCatalog, category: str) -> Vec<str>
+    needs { std.sys.Fs } fails { CatalogError, PathError, std.sys.IoError }
+{
+    let key = canonical(category)
+    if c.cache.get_view(key) is .Some(item) && fresh(item)? { return item.names.clone() }
+    let seen: Set<str> = []
+    let names: Vec<str> = []
+    let directories: Map<str, Option<i64>> = []
+    for dir in c.directories(category)? {
+        directories.insert(move dir.clone(), directory_stamp(dir)?)
+        for file in scan(dir, key != "diffusers")? {
+            if file.directory {
+                directories.insert(move std.path.join(dir, file.path), .Some(file.modified_ns))
+            }
+            if supported(key, file) && seen.insert(move file.path.clone()) {
+                names.push(move file.path.clone())
+            }
+        }
+    }
+    names.sort()
+    c.cache.insert(move key, move Discovery { names: names.clone(), directories: move directories })
+    names
+}
+
+priv fn absolute_from(base: str, value: str) -> str {
+    let path = value.replace("\\", "/")
+    if std.path.is_abs_in(.Windows, path) || path.starts_with("/") { return path }
+    std.path.normalize(std.path.join(base, path))
+}
+
+priv fn merge_dir(mut roots: Map<str, Vec<str>>, key: str, path: str, first: bool) {
+    let dirs = roots.get(key) ?? []
+    if first {
+        let ordered: Vec<str> = [path.clone()]
+        for old in dirs {
+            if old != path { ordered.push(move old.clone()) }
+        }
+        dirs = move ordered
+    } else if !dirs.contains(path) {
+        dirs.push(move path.clone())
+    }
+    roots.insert(move key.clone(), move dirs)
+}
+
+priv fn scalar(doc: yaml.Doc, node: yaml.NodeId) -> str fails { CatalogError } {
+    if doc.kind(node) != .Scalar { fail .BadConfig }
+    let .Some(value) = doc.as_str(node) else { fail .BadConfig }
+    value
+}
+
+priv fn merge_section(mut roots: Map<str, Vec<str>>, doc: yaml.Doc, section: yaml.NodeId, directory: str)
+    fails { CatalogError }
+{
+    if doc.kind(section) != .Map { fail .BadConfig }
+    let base = directory.clone()
+    if doc.get(section, "base_path") is .Some(node) {
+        base = absolute_from(directory, scalar(doc, node)?)
+    }
+    let first = false
+    if doc.get(section, "is_default") is .Some(node) {
+        let .Some(flag) = doc.as_bool(node) else { fail .BadConfig }
+        first = flag
+    }
+    for i in 0..doc.pair_count(section) {
+        let .Some(k) = doc.at(section, 2*i) else { fail .BadConfig }
+        let .Some(v) = doc.at(section, 2*i+1) else { fail .BadConfig }
+        let key = canonical(scalar(doc, k)?)
+        if key is "base_path" | "is_default" { continue }
+        if key.is_empty() { fail .BadConfig }
+        let values: Vec<str> = []
+        if doc.kind(v) == .Seq {
+            for j in 0..doc.child_count(v) {
+                let .Some(node) = doc.at(v, j) else { fail .BadConfig }
+                values.push(move scalar(doc, node)?)
+            }
+        } else {
+            values = scalar(doc, v)?.split("\n")
+        }
+        for value in values {
+            if !value.trim().is_empty() { merge_dir(mut roots, key, absolute_from(base, value.trim()), first) }
+        }
+    }
+}
+
+/// Config is trusted operator input. Commit all sections together after validation.
+pub fn PathCatalog.merge_yaml(mut c: PathCatalog, directory: str, source: str)
+    fails { yaml.Error, CatalogError }
+{
+    let doc = yaml.Doc.parse(source)?
+    let .Some(root) = doc.root_id() else { fail .BadConfig }
+    if doc.kind(root) != .Map { fail .BadConfig }
+    let roots = c.roots.clone()
+    for i in 0..doc.pair_count(root) {
+        let .Some(section) = doc.at(root, 2*i+1) else { fail .BadConfig }
+        merge_section(mut roots, doc, section, directory)?
+    }
+    c.roots = move roots
+    c.invalidate()
+}
+
+pub fn PathCatalog.load_yaml(mut c: PathCatalog, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, yaml.Error, CatalogError }
+{
+    let directory = std.path.parent(path.replace("\\", "/")) ?? "."
+    c.merge_yaml(directory, std.sys.Fs.read_text(path)?)?
+}

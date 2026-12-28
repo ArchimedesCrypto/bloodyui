@@ -1,0 +1,90 @@
+namespace bloody.storage
+
+/// Construct with the trusted directory assigned to a single user.
+pub struct UserData { pub directory: str }
+
+pub struct FileEntry {
+    pub path: str
+    pub directory: bool
+    pub size: u64
+    pub modified_ns: i64
+}
+
+pub fn UserData.read(user: UserData, path: RelativeAssetPath) -> Vec<u8>
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    let file = regular_file(user, path)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, std.sys.Fs.stat(file)?.len)?
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn destination(user: UserData, path: RelativeAssetPath) -> str
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    let file = confined(user.directory, path)?
+    let parent = std.path.parent(file) catch { _ => fail .Unconfined }
+    std.sys.Fs.make_dir_all(parent)?
+    file
+}
+
+pub fn UserData.write(user: UserData, path: RelativeAssetPath, data: [u8])
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    std.sys.Fs.write_atomic(destination(user, path)?, data)?
+}
+
+priv fn regular_file(user: UserData, path: RelativeAssetPath) -> str
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    let file = confined(user.directory, path)?
+    if std.sys.Fs.stat(file)?.kind != .File { fail .NotFile }
+    file
+}
+
+pub fn UserData.delete(user: UserData, path: RelativeAssetPath)
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    std.sys.Fs.remove(regular_file(user, path)?)?
+}
+
+pub fn UserData.move_file(user: UserData, source: RelativeAssetPath, target: RelativeAssetPath)
+    needs { std.sys.Fs } fails { PathError, std.sys.IoError }
+{
+    let file = regular_file(user, source)?
+    std.sys.Fs.rename(file, destination(user, target)?)?
+}
+
+/// Iterative traversal avoids stack growth on deeply nested trees.
+priv fn scan(base: str, recursive: bool) -> Vec<FileEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, PathError }
+{
+    let files: Vec<FileEntry> = []
+    if base.is_empty() { fail .Unconfined }
+    let .Some(root) = metadata(base)? else { return files }
+    if root.kind != .Dir { fail .Unconfined }
+    let pending: Vec<str> = [""]
+    while (try pending.pop()) is .Ok(prefix) {
+        let dir = std.path.join(base, prefix)
+        for entry in std.sys.Fs.list(dir)? {
+            if (try RelativeAssetPath.new(entry.name)) is .Err(_) { continue }
+            let full = std.path.join(dir, entry.name)
+            let info = std.sys.Fs.lstat(full)?
+            let folder = info.kind == .Dir
+            if !folder && (info.kind != .File || info.nlink > 1) { continue }
+            let path = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+            if folder && recursive { pending.push(move path.clone()) }
+            files.push(move FileEntry { path: move path, directory: folder, size: info.len, modified_ns: info.modified.ns })
+        }
+    }
+    files
+}
+
+pub fn UserData.list(user: UserData, folder: Option<RelativeAssetPath>, recursive: bool) -> Vec<FileEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, PathError }
+{
+    let base = match folder {
+        .None => user.directory.clone(),
+        .Some(path) => confined(user.directory, path)?
+    }
+    scan(base, recursive)?
+}

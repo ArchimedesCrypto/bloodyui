@@ -1,0 +1,11 @@
+Package {
+    name: "bloody_storage"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Db, .Stdio]
+    test_caps: [.Fs, .Clock, .Db, .Env]
+    deps: [
+        Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+    ]
+}
