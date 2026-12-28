@@ -135,7 +135,7 @@ pub fn unet(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f3
     let s = dims(x)
     let r = dims(context)
     if count == 0 || c.depths.len() != count || c.heads.len() != count || c.blocks == 0 ||
-       c.groups == 0 || s.len() != 4 || s[1] != 4 || s[0] == 0 || r.len() != 3 ||
+       c.groups == 0 || s.len() != 4 || (s[1] != 4 && s[1] != 9) || s[0] == 0 || r.len() != 3 ||
        r[0] != s[0] || r[2] != c.context { fail .InvalidShape }
     let time = time_condition(p, c, t, s[0], adm)?
     let h = conv3(p, "conv_in", x, c.widths[0])?

@@ -1,0 +1,58 @@
+namespace bloody.nodes_core
+
+pub struct Generation {
+    pub model: str = "tiny-sd15"
+    pub prompt: str = ""
+    pub negative: str = ""
+    pub steps: i64 = 4
+    pub seed: i64 = 0
+    pub sampler: str = "euler"
+    pub scheduler: str = "normal"
+    pub width: i64 = 32
+    pub height: i64 = 32
+}
+
+fn quoted(v: str) -> str { std.json.Value.Str(v.clone()).encode() }
+
+/// API graph corresponding to the scalar invocations below.
+pub fn Generation.api(g: Generation) -> str {
+    let json = "{"
+    json.push("\"4\":{\"class_type\":\"CheckpointLoaderSimple\",\"inputs\":{\"ckpt_name\":${quoted(g.model)}}},")
+    json.push("\"5\":{\"class_type\":\"EmptyLatentImage\",\"inputs\":{\"width\":${g.width},\"height\":${g.height},\"batch_size\":1}},")
+    json.push("\"6\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":${quoted(g.prompt)},\"clip\":[\"4\",1]}},")
+    json.push("\"7\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":${quoted(g.negative)},\"clip\":[\"4\",1]}},")
+    json.push("\"3\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"4\",0],\"seed\":${g.seed},\"steps\":${g.steps},\"cfg\":8,")
+    json.push("\"sampler_name\":${quoted(g.sampler)},\"scheduler\":${quoted(g.scheduler)},\"positive\":[\"6\",0],\"negative\":[\"7\",0],\"latent_image\":[\"5\",0],\"denoise\":1}},")
+    json.push("\"8\":{\"class_type\":\"VAEDecode\",\"inputs\":{\"samples\":[\"3\",0],\"vae\":[\"4\",2]}},")
+    json.push("\"9\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"8\",0],\"filename_prefix\":\"bloody\"}}}")
+    json
+}
+
+pub fn Generation.render(g: Generation, workflow: str) -> Vec<u8> needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let s = NodeValueStore.new()
+    let a = Inputs {}
+    a.set("ckpt_name", .Str(g.model.clone()))
+    let parts = dispatch_core_node("CheckpointLoaderSimple", a, mut s)?
+    a.set("width", .Int(g.width))
+    a.set("height", .Int(g.height))
+    let empty = dispatch_core_node("EmptyLatentImage", a, mut s)?
+    a.set("clip", parts[1].clone())
+    a.set("text", .Str(g.prompt.clone()))
+    let pos = dispatch_core_node("CLIPTextEncode", a, mut s)?
+    a.set("text", .Str(g.negative.clone()))
+    let neg = dispatch_core_node("CLIPTextEncode", a, mut s)?
+    a.set("model", parts[0].clone())
+    a.set("latent_image", empty[0].clone())
+    a.set("positive", pos[0].clone())
+    a.set("negative", neg[0].clone())
+    a.set("steps", .Int(g.steps))
+    a.set("seed", .Int(g.seed))
+    a.set("sampler_name", .Str(g.sampler.clone()))
+    a.set("scheduler", .Str(g.scheduler.clone()))
+    let sampled = dispatch_core_node("KSampler", a, mut s)?
+    a.set("samples", sampled[0].clone())
+    a.set("vae", parts[2].clone())
+    let result = dispatch_core_node("VAEDecode", a, mut s)?
+    let .Image(t) = s.resolve(result[0])? else { fail .InvalidValue }
+    encode_png(t, 0, workflow, g.api())?
+}

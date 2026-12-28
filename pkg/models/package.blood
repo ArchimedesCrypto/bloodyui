@@ -5,6 +5,6 @@ Package {
     deps: [
         Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "bloody_tensor", source: .Path { path: "../tensor" }, caps: [] }
-        Dep { name: "bloody_weights", source: .Path { path: "../weights" }, caps: [] }
+        Dep { name: "bloody_weights", source: .Path { path: "../weights" }, caps: [.Fs] }
     ]
 }

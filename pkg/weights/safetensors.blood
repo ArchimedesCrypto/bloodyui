@@ -278,3 +278,6 @@ pub fn SafetensorsFile.close_quiet(move f: SafetensorsFile) {
     let SafetensorsFile { map, .. } = f
     let _ = close_read_map_ok(move map)
 }
+
+/// Metadata snapshot independent of the mapping lifetime.
+pub fn SafetensorsFile.index(f: SafetensorsFile) -> SafetensorsHeader { f.header.clone() }

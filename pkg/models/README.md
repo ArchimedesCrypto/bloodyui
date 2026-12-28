@@ -1,8 +1,8 @@
 # Model reference runtime
 
 The `bloody.models` namespace runs dense FP32 inference on the tensor engine's
-host backend. It accepts decoded tensors and text in memory. It does not open
-checkpoints, decompress BPE files, or download model data.
+host backend. It accepts decoded tensors and text in memory. The optional `load_bundle` adapter reads F32, F16 and BF16 safetensors
+checkpoints. Callers supply the uncompressed BPE merges and model files.
 
 1. Call `detect(header)` to identify the denoiser or standalone component.
    Detection checks identifying shapes. A forward pass validates the remaining

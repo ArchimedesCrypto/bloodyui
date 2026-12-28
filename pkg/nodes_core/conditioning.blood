@@ -1,0 +1,114 @@
+namespace bloody.nodes_core
+
+fn append_tensor(mut out: Vec<f32>, t: bloody.tensor.engine.HostTensor) fails { bloody.tensor.engine.Error } {
+    for i in 0..t.len() { out.push(t.at(i)?) }
+}
+
+fn encode_text(c: Clip, global: bool, text: str, merges: str) -> bloody.models.ClipOutput fails { bloody.tensor.engine.Error } {
+    let cfg = if c.local.tiny {
+        bloody.models.ClipConfig { width: 4, heads: 2, layers: 2, projection: if global { 4 } else { 0 }, quick_gelu: !global }
+    } else if global { bloody.models.clip_g() } else { bloody.models.clip_l() }
+    let tok = bloody.models.ClipTokenizer.new(merges, if global { 0 } else { 49407 })?
+    let chunks = tok.encode(text)?
+    let p = if global { c.global.clone() } else { c.local.weights.clone() }
+    let data: Vec<f32> = []
+    let first: Option<bloody.models.ClipOutput> = .None
+    for chunk in chunks {
+        let result = bloody.models.encode_clip(p, cfg, chunk.ids, chunk.eos, c.skip, !c.local.xl)?
+        let weighted = false
+        for w in chunk.weights { if w != 1.0 { weighted = true } }
+        if weighted {
+            let empty = tok.encode("")?
+            let base = bloody.models.encode_clip(p, cfg, empty[0].ids, 1, c.skip, !c.local.xl)?
+            result.hidden = bloody.models.weight_hidden(result.hidden, base.hidden, chunk.weights)?
+        }
+        append_tensor(mut data, result.hidden)?
+        if first is .None { first = .Some(move result) }
+    }
+    let .Some(output) = first else { fail .InvalidValue }
+    let result = output.clone()
+    result.hidden = bloody.tensor.engine.HostTensor.new([1, chunks.len() * 77, cfg.width], move data)?
+    result
+}
+
+fn text_region(c: Clip, text: str, merges: str) -> Region fails { bloody.tensor.engine.Error } {
+    if !c.local.tiny && merges.is_empty() { fail .InvalidValue }
+    let l = encode_text(c, false, text, merges)?
+    if !c.local.xl { return Region { entry: bloody.samplers.CondEntry { embedding: l.hidden.clone() } } }
+    let g = encode_text(c, true, text, merges)?
+    let shape = l.hidden.descriptor().shape
+    let d = g.hidden.descriptor().shape[2]
+    let data: Vec<f32> = []
+    for i in 0..shape[1] {
+        for j in 0..shape[2] { data.push(l.hidden.at(i*shape[2]+j)?) }
+        for j in 0..d { data.push(g.hidden.at(i*d+j)?) }
+    }
+    Region { entry: bloody.samplers.CondEntry { embedding: bloody.tensor.engine.HostTensor.new([1, shape[1], shape[2]+d], move data)?, pooled: .Some(g.pooled.clone()) } }
+}
+
+fn conditions(a: Inputs, s: NodeValueStore, name: str) -> Vec<Region> fails { bloody.tensor.engine.Error } {
+    let .Conditioning(v) = a.value(s, name)? else { fail .InvalidValue }
+    if v.is_empty() { fail .InvalidValue }
+    v.clone()
+}
+
+fn mix(x: bloody.tensor.engine.HostTensor, y: bloody.tensor.engine.HostTensor, weight: f32, concat: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let shape = x.descriptor().shape
+    let data: Vec<f32> = []
+    if concat {
+        if shape[2] != y.descriptor().shape[2] { fail .InvalidShape }
+        append_tensor(mut data, x)?
+        append_tensor(mut data, y)?
+        shape[1] += y.descriptor().shape[1]
+    } else {
+        for i in 0..x.len() {
+            let v: f32 = if i < y.len() { y.at(i)? } else { 0.0 }
+            data.push(x.at(i)? * weight + v * (1.0-weight))
+        }
+    }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}
+
+fn conditioning(node: str, a: Inputs, s: NodeValueStore) -> NodeValue fails { bloody.tensor.engine.Error } {
+    if node is "CLIPSetLastLayer" | "CLIPTextEncode" {
+        let .Clip(c) = a.value(s, "clip")? else { fail .InvalidValue }
+        if node == "CLIPTextEncode" { return .Conditioning([text_region(c, a.string("text", "")?, s.merges)?]) }
+        let layer = a.int("stop_at_clip_layer", -1)?
+        if layer >= 0 || layer < -32 { fail .InvalidValue }
+        let clip = c.clone()
+        clip.skip = (-layer-1).to_u64()
+        return .Clip(move clip)
+    }
+    if node == "ConditioningCombine" {
+        let v = conditions(a, s, "conditioning_1")?
+        for r in conditions(a, s, "conditioning_2")? { v.push(move r.clone()) }
+        return .Conditioning(move v)
+    }
+    let binary = node is "ConditioningConcat" | "ConditioningAverage"
+    let v = conditions(a, s, if binary { "conditioning_to" } else { "conditioning" })?
+    for i in 0..v.len() {
+        if binary {
+            let src = conditions(a, s, "conditioning_from")?
+            let w = a.number("conditioning_to_strength", 1.0)?
+            let concat = node == "ConditioningConcat"
+            let out = mix(v[i].entry.embedding, src[0].entry.embedding, w, concat)?
+            v[i].entry.embedding = move out
+            if !concat && v[i].entry.pooled is .Some(x) && src[0].entry.pooled is .Some(y) {
+                let pooled = mix(x, y, w, false)?
+                v[i].entry.pooled = .Some(move pooled)
+            }
+        } else if node == "ConditioningZeroOut" {
+            v[i].entry.embedding = bloody.tensor.engine.scale(v[i].entry.embedding, 0.0)
+            if v[i].entry.pooled is .Some(x) { v[i].entry.pooled = .Some(bloody.tensor.engine.scale(x, 0.0)) }
+        } else {
+            v[i].entry.strength = a.number("strength", 1.0)?
+            if node == "ConditioningSetMask" {
+                let .Mask(mask) = a.value(s, "mask")? else { fail .InvalidValue }
+                v[i].entry.mask = .Some(mask.clone())
+            } else {
+                v[i].bounds = [a.size("x", 0)? / 8, a.size("y", 0)? / 8, a.size("width", 64)? / 8, a.size("height", 64)? / 8]
+            }
+        }
+    }
+    .Conditioning(move v)
+}

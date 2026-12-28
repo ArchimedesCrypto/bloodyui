@@ -1,0 +1,155 @@
+namespace bloody.nodes_core
+
+fn channel(name: str) -> u64 fails { bloody.tensor.engine.Error } {
+    match name { "red" => 0, "green" => 1, "blue" => 2, "alpha" => 3, _ => fail .InvalidValue }
+}
+
+fn load_image(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.RuntimeValue> needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let ref_name = bloody.storage.parse_annotated(a.string("image", "")?, .Input) ?? fail .InvalidValue
+    let path = ref_name.resolve(s.roots) ?? fail .InvalidValue
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 268435456) ?? fail .InvalidValue
+    let im = image.decode(bytes, image.Caps { max_pixels: 16777216 }) ?? fail .InvalidValue
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let data: Vec<f32> = []
+    let mask: Vec<f32> = []
+    let c = channel(a.string("channel", "alpha")?)?
+    for i in 0..(w*h) {
+        let v = im.pixels[i*4+c].to_f32()/255.0
+        mask.push(if c == 3 { 1.0-v } else { v })
+    }
+    let result: Vec<bloody.graph.RuntimeValue> = []
+    if node == "LoadImage" {
+        for j in 0..3 {
+            for i in 0..(w*h) { data.push(im.pixels[i*4+j].to_f32()/255.0) }
+        }
+        result.push(s.put(.Image(bloody.tensor.engine.HostTensor.new([1,3,h,w], move data)?)))
+    }
+    result.push(s.put(.Mask(bloody.tensor.engine.HostTensor.new([h,w], move mask)?)))
+    result
+}
+
+// Uncompressed UTF-8 iTXt, inserted after IHDR for streaming readers.
+fn metadata(mut out: std.bytes.Bytes, key: str, value: str) fails { bloody.tensor.engine.Error } {
+    if value.contains("\0") || value.len() > 16777216 { fail .InvalidValue }
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_str("iTXt")
+    chunk.push_str(key)
+    for i in 0..5 { chunk.push_byte(0) }
+    chunk.push_str(value)
+    out.push_u32_be((chunk.len()-4).to_u32())
+    out.push_bytes(chunk.view_of())
+    out.push_u32_be(std.hash.crc32(chunk.view_of()))
+}
+
+pub fn encode_png(t: bloody.tensor.engine.HostTensor, batch: u64, workflow: str, prompt: str) -> Vec<u8> fails { bloody.tensor.engine.Error } {
+    let shape = t.descriptor().shape
+    if shape.len() != 4 || batch >= shape[0] || shape[1] != 3 { fail .InvalidShape }
+    let pixels: Vec<u8> = []
+    let plane = shape[2]*shape[3]
+    for i in 0..plane {
+        for c in 0..3 {
+            let v = t.at((batch*3+c)*plane+i)?
+            if !std.f32.is_finite(v) { fail .InvalidValue }
+            pixels.push((255.0*std.f32.clamp(v,0.0,1.0)+0.5).to_u8())
+        }
+        pixels.push(255)
+    }
+    let im = image.Image { w: shape[3].to_u32(), h: shape[2].to_u32(), pixels }
+    let bytes = image.png.encode(im) ?? fail .InvalidValue
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes[0..33])
+    metadata(mut out, "workflow", workflow)?
+    metadata(mut out, "prompt", prompt)?
+    out.push_bytes(bytes[33..bytes.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn save(node: str, a: Inputs, mut s: NodeValueStore) needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let .Image(t) = a.value(s, "images")? else { fail .InvalidValue }
+    let prefix = a.string("filename_prefix", "bloody")?
+    for b in 0..t.descriptor().shape[0] {
+        let bytes = encode_png(t, b, s.workflow, s.prompt)?
+        if node == "PreviewImage" { s.previews.push(move bytes); continue }
+        let counter = s.saved.len()+1
+        loop {
+            let name = "${prefix}_$counter.png"
+            let path = bloody.storage.RelativeAssetPath.new(name) ?? fail .InvalidValue
+            let asset = bloody.storage.ScopedAssetRef { root: .Output, path }
+            let file = asset.resolve(s.roots) ?? fail .InvalidValue
+            if (try std.sys.Fs.stat(file)) is .Ok(_) { counter += 1; continue }
+            std.sys.Fs.make_dir_all(std.path.parent(file) ?? s.roots.output.clone()) ?? fail .InvalidValue
+            std.sys.Fs.write_atomic(file, bytes) ?? fail .InvalidValue
+            s.saved.push(move file)
+            break
+        }
+    }
+}
+
+fn transform_image(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.RuntimeValue> fails { bloody.tensor.engine.Error } {
+    let .Image(t) = a.value(s, "image")? else { fail .InvalidValue }
+    let shape = t.descriptor().shape
+    let h = shape[2]
+    let w = shape[3]
+    let data: Vec<f32> = []
+    if node == "ImageToMask" {
+        let c = channel(a.string("channel", "red")?)?
+        if c >= 3 || shape[0] != 1 { fail .InvalidShape }
+        for i in 0..(h*w) { data.push(t.at(c*h*w+i)?) }
+        return [s.put(.Mask(bloody.tensor.engine.HostTensor.new([h,w], move data)?))]
+    }
+    if node == "ImagePadForOutpaint" {
+        let l = a.size("left", 0)?
+        let top = a.size("top", 0)?
+        let f = a.size("feathering", 0)?
+        let nw = l + w + a.size("right", 0)?
+        let nh = top + h + a.size("bottom", 0)?
+        if nw > 16384 || nh > 16384 || nw*nh*shape[0] > 16777216 { fail .InvalidShape }
+        let mask: Vec<f32> = Vec.filled(nw*nh, 1.0)
+        data = Vec.filled(shape[0]*3*nw*nh, 0.5)
+        for y in 0..h {
+            for x in 0..w {
+                let j = (top+y)*nw+l+x
+                for c in 0..(shape[0]*3) { data[c*nw*nh+j] = t.at(c*h*w+y*w+x)? }
+                let distance = f
+                if l > 0 { distance = std.num.min(distance,x) }
+                if top > 0 { distance = std.num.min(distance,y) }
+                if nw > w+l { distance = std.num.min(distance,w-1-x) }
+                if nh > h+top { distance = std.num.min(distance,h-1-y) }
+                let edge = 1.0-feather(distance,f)
+                mask[j] = edge*edge
+            }
+        }
+        return [s.put(.Image(bloody.tensor.engine.HostTensor.new([shape[0],3,nh,nw], move data)?)), s.put(.Mask(bloody.tensor.engine.HostTensor.new([nh,nw], move mask)?))]
+    }
+    let nw = a.size("width", 0)?
+    let nh = a.size("height", 0)?
+    if node == "ImageScaleBy" {
+        let scale = a.number("scale_by", 1.0)?
+        if !(scale > 0.0 && scale <= 16.0) { fail .InvalidValue }
+        nw = (w.to_f32()*scale+0.5).to_u64()
+        nh = (h.to_f32()*scale+0.5).to_u64()
+    }
+    if nw > 16384 || nh > 16384 { fail .InvalidShape }
+    if nw == 0 { nw = w*nh/h }
+    if nh == 0 { nh = h*nw/w }
+    if nw == 0 || nh == 0 || nw*nh*shape[0] > 16777216 { fail .InvalidShape }
+    let method = a.string("upscale_method", "nearest-exact")?
+    let source = t.clone()
+    if a.string("crop", "disabled")? == "center" {
+        let cw = std.num.max(1, std.num.min(w, h*nw/nh))
+        let ch = std.num.max(1, std.num.min(h, w*nh/nw))
+        for c in 0..(3*shape[0]) {
+            for y in 0..ch {
+                for x in 0..cw { data.push(t.at((c*h+y+(h-ch)/2)*w+x+(w-cw)/2)?) }
+            }
+        }
+        source = bloody.tensor.engine.HostTensor.new([shape[0],3,ch,cw], move data)?
+    }
+    let scaled = match method {
+        "nearest-exact" | "nearest" => bloody.tensor.engine.upsample_nearest_2d(source, nh, nw)?
+        "bilinear" => bloody.tensor.engine.upsample_bilinear_2d(source, nh, nw)?
+        _ => fail .InvalidValue
+    }
+    [s.put(.Image(move scaled))]
+}

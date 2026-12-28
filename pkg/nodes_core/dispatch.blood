@@ -1,0 +1,86 @@
+namespace bloody.nodes_core
+
+fn latent_node(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.RuntimeValue> fails { bloody.tensor.engine.Error } {
+    if node == "EmptyLatentImage" {
+        let w = a.size("width", 512)?
+        let h = a.size("height", 512)?
+        let b = a.size("batch_size", 1)?
+        if w < 8 || h < 8 || w%8 != 0 || h%8 != 0 || w > 16384 || h > 16384 ||
+            b == 0 || b > 4096 || w*h*b > 268435456 { fail .InvalidShape }
+        let x = bloody.tensor.engine.HostTensor.new([b,4,h/8,w/8], Vec.filled(b*w*h/16, 0.0))?
+        return [s.put(.Latent(Latent { samples: move x }))]
+    }
+    if node == "SetLatentNoiseMask" {
+        let .Latent(z) = a.value(s, "samples")? else { fail .InvalidValue }
+        let .Mask(m) = a.value(s, "mask")? else { fail .InvalidValue }
+        return [s.put(.Latent(Latent { samples: z.samples.clone(), mask: .Some(m.clone()) }))]
+    }
+    let .Vae(v) = a.value(s, "vae")? else { fail .InvalidValue }
+    let cfg = if v.tiny {
+        bloody.models.VaeConfig { widths: [4,4,8,8], groups: 2, blocks: 1, format: bloody.models.latent_format(v.xl) }
+    } else { bloody.models.kl_vae(v.xl) }
+    if node == "VAEDecode" {
+        let .Latent(z) = a.value(s, "samples")? else { fail .InvalidValue }
+        return [s.put(.Image(bloody.models.vae_decode(v.weights, cfg, z.samples)?))]
+    }
+    let .Image(pixels) = a.value(s, "pixels")? else { fail .InvalidValue }
+    let shape = pixels.descriptor().shape
+    if shape[2]%8 != 0 || shape[3]%8 != 0 { fail .InvalidShape }
+    let input = pixels.clone()
+    let mask: Option<bloody.tensor.engine.HostTensor> = .None
+    let inpaint: Option<Inpaint> = .None
+    if node != "VAEEncode" {
+        let .Mask(m) = a.value(s, "mask")? else { fail .InvalidValue }
+        let plane = resize_mask(m, shape[2], shape[3])?
+        let data: Vec<f32> = []
+        for i in 0..pixels.len() { data.push(if plane.at(i%plane.len())? > 0.5 { 0.5 } else { pixels.at(i)? }) }
+        let filled = bloody.tensor.engine.HostTensor.new(shape.clone(), move data)?
+        if node == "VAEEncodeForInpaint" {
+            input = move filled
+            mask = .Some(grow(plane, a.int("grow_mask_by", 6)?/2, true)?)
+        } else {
+            inpaint = .Some(Inpaint { mask: resize_mask(plane, shape[2]/8, shape[3]/8)?,
+                masked_latent: bloody.models.vae_encode(v.weights, cfg, filled)? })
+            let .Bool(enabled) = a.values.get("noise_mask") ?? .Bool(true) else { fail .InvalidValue }
+            if enabled { mask = .Some(move plane) }
+        }
+    }
+    let z = Latent { samples: bloody.models.vae_encode(v.weights, cfg, input)?, mask }
+    let results: Vec<bloody.graph.RuntimeValue> = []
+    if node == "InpaintModelConditioning" {
+        for key in ["positive", "negative"] {
+            let entries = conditions(a, s, key)?
+            for i in 0..entries.len() { entries[i].inpaint = inpaint.clone() }
+            results.push(s.put(.Conditioning(move entries)))
+        }
+    }
+    results.push(s.put(.Latent(move z)))
+    results
+}
+
+/// One scalar invocation after graph list mapping. Returned slots follow schema
+/// order. Output nodes publish saved paths and preview bytes on the store.
+pub fn dispatch_core_node(class_type: str, inputs: Inputs, mut store: NodeValueStore)
+    -> Vec<bloody.graph.RuntimeValue> needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    match class_type {
+        "CheckpointLoaderSimple" | "UNETLoader" | "CLIPLoader" | "VAELoader" |
+        "LoraLoader" | "LoraLoaderModelOnly" => load_node(class_type, inputs, mut store)?
+        "CLIPTextEncode" | "CLIPSetLastLayer" | "ConditioningCombine" | "ConditioningConcat" |
+        "ConditioningAverage" | "ConditioningSetArea" | "ConditioningSetMask" | "ConditioningZeroOut" => {
+            let v = conditioning(class_type, inputs, store)?
+            [store.put(move v)]
+        }
+        "EmptyLatentImage" | "SetLatentNoiseMask" | "VAEEncode" | "VAEDecode" |
+        "VAEEncodeForInpaint" | "InpaintModelConditioning" => latent_node(class_type, inputs, mut store)?
+        "KSampler" | "KSamplerAdvanced" | "SamplerCustom" | "SamplerCustomAdvanced" | "KSamplerSelect" |
+        "BasicScheduler" | "BasicGuider" | "CFGGuider" | "RandomNoise" | "DisableNoise" => sampling(class_type, inputs, mut store)?
+        "LoadImage" | "LoadImageMask" => load_image(class_type, inputs, mut store)?
+        "SaveImage" | "PreviewImage" => { save(class_type, inputs, mut store)?; [inputs.values.get("images") ?? fail .InvalidValue] }
+        "ImageScale" | "ImageScaleBy" | "ImagePadForOutpaint" | "ImageToMask" => transform_image(class_type, inputs, mut store)?
+        "MaskToImage" | "InvertMask" | "GrowMask" | "FeatherMask" | "MaskComposite" => {
+            let v = mask_node(class_type, inputs, store)?
+            [store.put(move v)]
+        }
+        _ => fail .InvalidValue
+    }
+}

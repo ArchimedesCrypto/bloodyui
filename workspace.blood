@@ -15,6 +15,7 @@ Workspace {
         "pkg/graph"
         "pkg/executor"
         "pkg/storage"
+        "pkg/nodes_core"
         "pkg/protocol"
         "pkg/client"
         "pkg/preview_bridge"

@@ -1,0 +1,62 @@
+namespace bloody.nodes_core
+
+fn model_path(mut s: NodeValueStore, category: str, name: str) -> str needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let paths = s.catalog.list_models(category) ?? fail .InvalidValue
+    if !paths.contains(name) { fail .InvalidValue }
+    let path = bloody.storage.RelativeAssetPath.new(name) ?? fail .InvalidValue
+    let asset = bloody.storage.ScopedAssetRef { root: .Models, path }
+    let roots = s.roots.clone()
+    for dir in s.catalog.directories(category) ?? fail .InvalidValue {
+        roots.models = dir.clone()
+        let file = asset.resolve(roots) ?? fail .InvalidValue
+        if (try std.sys.Fs.stat(file)) is .Ok(info) && info.kind == .File { return file }
+    }
+    fail .InvalidValue
+}
+
+fn load_node(node: str, a: Inputs, mut s: NodeValueStore) -> Vec<bloody.graph.RuntimeValue> needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    if node is "LoraLoader" | "LoraLoaderModelOnly" {
+        let .Model(model) = a.value(s, "model")? else { fail .InvalidValue }
+        let file = model_path(mut s, "loras", a.string("lora_name", "")?)?
+        let m = model.clone()
+        let count = m.weights.patch(file, "lora_unet_", a.number("strength_model", 1.0)?)?
+        if node == "LoraLoaderModelOnly" {
+            if count == 0 { fail .InvalidValue }
+            return [s.put(.Model(move m))]
+        }
+        let .Clip(clip) = a.value(s, "clip")? else { fail .InvalidValue }
+        let c = clip.clone()
+        let strength = a.number("strength_clip", 1.0)?
+        count += c.local.weights.patch(file, if c.local.xl { "lora_te1_text_model_" } else { "lora_te_text_model_" }, strength)?
+        if c.local.xl { count += c.global.patch(file, "lora_te2_text_model_", strength)? }
+        if count == 0 { fail .InvalidValue }
+        return [s.put(.Model(move m)), s.put(.Clip(move c))]
+    }
+    let part: bloody.models.Component = match node {
+        "UNETLoader" => .Unet
+        "CLIPLoader" => .Clip
+        "VAELoader" => .Vae
+        _ => .Checkpoint
+    }
+    let key = match part { .Unet => "unet_name", .Clip => "clip_name", .Vae => "vae_name", .Checkpoint => "ckpt_name" }
+    let folder = match part { .Unet => "unet", .Clip => "clip", .Vae => "vae", .Checkpoint => "checkpoints" }
+    let name = a.string(key, "")?
+    let tiny = name is "tiny-sd15" | "tiny-sdxl"
+    let b = if tiny {
+        bloody.models.Bundle { xl: name == "tiny-sdxl", unet: bloody.models.Weights.tiny(), local: bloody.models.Weights.tiny(),
+            global: bloody.models.Weights.tiny(), vae: bloody.models.Weights.tiny() }
+    } else { bloody.models.load_bundle(model_path(mut s, folder, name)?, part)? }
+    let xl = b.xl
+    let outputs: Vec<bloody.graph.RuntimeValue> = []
+    if part is .Checkpoint | .Unet {
+        outputs.push(s.put(.Model(Network { weights: b.unet.clone(), xl, tiny })))
+    }
+    if part is .Checkpoint | .Clip {
+        outputs.push(s.put(.Clip(Clip { local: Network { weights: b.local.clone(), xl, tiny },
+            global: b.global.clone(), skip: if xl { 1 } else { 0 } })))
+    }
+    if part is .Checkpoint | .Vae {
+        outputs.push(s.put(.Vae(Network { weights: b.vae.clone(), xl, tiny })))
+    }
+    outputs
+}
