@@ -53,6 +53,7 @@ fn swap_axes(x: bloody.tensor.engine.HostTensor, outer: u64, rows: u64, cols: u6
 
 fn linear_layer(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, width: u64, bias: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
     let s = dims(x)
+    if s.len() == 0 || s[s.len() - 1] == 0 || width == 0 { fail .InvalidShape }
     let d = s[s.len() - 1]
     let w = parameter(p, "$name.weight", [width, d])?
     let wt = swap_axes(w, 1, width, d, 1, [d, width])?

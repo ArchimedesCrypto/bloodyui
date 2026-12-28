@@ -1,0 +1,111 @@
+namespace bloody.models
+
+test "modern T5 Viterbi byte fallback, relative bias and gated encoders" {
+    let pieces: Map<str, u64> = Map.new()
+    pieces.insert("▁", 0)
+    pieces.insert("ab", 1)
+    pieces.insert("▁ab", 2)
+    let tok = Unigram { pieces, scores: [-1.0, -1.0, -3.0], byte_base: 10, eos: 3, max_bytes: 5 }
+    assert tok.tokenize("  ab  ab ")? == [0, 1, 0, 1, 3]
+    assert tok.tokenize("é")? == [0, 205, 179, 3]
+    assert tok.tokenize("")? == [3]
+    let c = T5Config { vocab: 8, width: 8, heads: 2, ff: 12, layers: 2 }
+    assert relative_bucket(c, 0, 1) == 17 && relative_bucket(c, 129, 0) == 15
+    let ids = tok.tokenize("ab")?
+    let a = encode_t5(fixture(), c, ids)?
+    verify(a, encode_t5(fixture(), c, ids)?, [1, 3, 8])?
+    c.silu = true
+    let b = encode_t5(fixture(), c, ids)?
+    assert flat(a)? != flat(b)?
+    c.head_dim = 3
+    c.per_layer_bias = true
+    let umt = encode_t5(fixture(), c, ids)?
+    assert dims(umt) == dims(b) && flat(umt)? != flat(b)?
+    assert (try encode_t5(fixture(), c, [9])).is_err()
+}
+
+test "modern Flux patches, dual and single streams, SD3 multi-encoder conditioning" {
+    let p = fixture()
+    let x = sample([2, 2, 4, 6])?
+    let text = sample([2, 3, 6])?
+    let pooled = sample([2, 4])?
+    let c = DitConfig { width: 8, heads: 2, layers: 2, single_layers: 1, guidance: true }
+    let shape = image_shape(x, c)?
+    let packed = patches(x, shape, c, false)?
+    assert dims(packed) == [2, 6, 8]
+    assert packed.at(2)? == x.at(6)? && packed.at(4)? == x.at(24)?
+    assert flat(patches(packed, shape, c, true)?)? == flat(x)?
+    let y = flux(p, c, x, text, pooled, 0.4, 3.5)?
+    verify(y, flux(p, c, x, text, pooled, 0.4, 3.5)?, dims(x))?
+    assert flat(y)? != flat(flux(p, c, x, text, pooled, 0.4, 1.0)?)?
+    let extra = sample([2, 2, 8])?
+    let z = sd3(p, c, x, [text.clone(), extra.clone()], pooled, 10.0)?
+    verify(z, sd3(p, c, x, [text.clone(), extra.clone()], pooled, 10.0)?, dims(x))?
+    assert flat(z)? != flat(sd3(p, c, x, [text.clone(), bloody.tensor.engine.scale(extra, 0.0)], pooled, 10.0)?)?
+    assert (try flux(p, c, sample([2, 2, 3, 4])?, text, pooled, 0.4, 1.0)).is_err()
+}
+
+test "modern ControlNet sigma endpoints, additive strength, masks and UNet injection" {
+    let c = UnetConfig { widths: [4, 8], depths: [1, 0], heads: [2, 2], groups: 2, blocks: 1, context: 6 }
+    let x = sample([1, 4, 4, 4])?
+    let ctx = sample([1, 3, 6])?
+    let a = ControlNet { weights: fixture(), hint: sample([1, 3, 8, 8])?, hint_widths: [2, 4],
+        start_sigma: 1.0, end_sigma: 0.5 }
+    let b = a.clone()
+    b.strength = 0.5
+    b.start_sigma = 0.75
+    b.mask = .Some(sample([1, 1, 4, 4])?)
+    let chain = ControlNetChain { controls: [a, b] }
+    let one = chain.run(c, x, 10.0, 1.0, ctx, [])?
+    let both = chain.run(c, x, 10.0, 0.5, ctx, [])?
+    assert one.len() == 5 && both.len() == 5
+    assert one[0].at(0)? == both[0].at(0)?
+    let delta = both[0].at(1)? - one[0].at(1)? * (1.0 + 0.5 / 19.0)
+    assert delta > -1e-6 && delta < 1e-6
+    assert flat(one[0])? != flat(both[0])?
+    assert chain.run(c, x, 10.0, 0.4, ctx, [])?.len() == 0
+    assert chain.run(c, x, 10.0, 1.1, ctx, [])?.len() == 0
+    let y = unet_controlled(fixture(), c, x, 10.0, ctx, [], both)?
+    assert dims(y) == dims(x) && flat(y)? != flat(unet(fixture(), c, x, 10.0, ctx, [])?)?
+}
+
+test "modern RRDB nearest 2x and pixel shuffle 4x" {
+    let x = sample([1, 3, 2, 3])?
+    for scale in [2u64, 4] {
+        let c = RRDBConfig { width: 3, growth: 2, blocks: 1, scale, shuffle: scale == 4 }
+        let y = upscale(fixture(), c, x)?
+        verify(y, upscale(fixture(), c, x)?, [1, 3, 2 * scale, 3 * scale])?
+        assert y.at(0)? != y.at(1)?
+    }
+}
+
+test "modern Wan 3D patch order, temporal attention and cross-conditioning" {
+    let c = DitConfig { width: 12, heads: 2, layers: 1, temporal: 2 }
+    let x = sample([1, 2, 4, 4, 4])?
+    let text = sample([1, 3, 6])?
+    let packed = patches(x, dims(x), c, false)?
+    assert dims(packed) == [1, 8, 16] && packed.at(4)? == x.at(16)?
+    verify(x, patches(packed, dims(x), c, true)?, dims(x))?
+    let y = wan(fixture(), c, x, text, 0.5)?
+    verify(y, wan(fixture(), c, x, text, 0.5)?, dims(x))?
+    assert flat(y)? != flat(wan(fixture(), c, x, bloody.tensor.engine.scale(text, 0.0), 0.5)?)?
+}
+
+test "modern causal video VAE chunked encoding and decoding equal full clip" {
+    let c = VideoVaeConfig { width: 4, latent: 2 }
+    let p = fixture()
+    let x = sample([1, 3, 4, 4, 4])?
+    let whole = VideoCache.new()
+    let posterior = video_encode(p, c, x, mut whole)?
+    assert dims(posterior.log_variance) == [1, 2, 4, 2, 2]
+    let y = video_decode(p, c, posterior.mean, mut whole)?
+    assert dims(y) == dims(x)
+    let stream = VideoCache.new()
+    for t in 0..4 {
+        let single = reshape(video_frame(x, t)?, [1, 3, 1, 4, 4])?
+        let z = video_encode(p, c, single, mut stream)?
+        let frame = video_decode(p, c, z.mean, mut stream)?
+        verify(video_frame(z.mean, 0)?, video_frame(posterior.mean, t)?, [1, 2, 2, 2])?
+        verify(video_frame(frame, 0)?, video_frame(y, t)?, [1, 3, 4, 4])?
+    }
+}

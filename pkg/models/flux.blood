@@ -1,0 +1,31 @@
+namespace bloody.models
+
+/// NCHW latents, BTD text, BD pooled conditioning. Time and guidance are
+/// normalized scalars, embedded on the Flux 1000-step time scale.
+pub fn flux(p: Weights, c: DitConfig, x: bloody.tensor.engine.HostTensor, text: bloody.tensor.engine.HostTensor, pooled: bloody.tensor.engine.HostTensor,
+    t: f32, guidance: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let shape = image_shape(x, c)?
+    let g = patch_grid(shape, c)?
+    if dims(text).len() != 3 || dims(text)[0] != shape[0] || dims(pooled).len() != 2 || dims(pooled)[0] != shape[0] { fail .InvalidShape }
+    let cond = bloody.tensor.engine.add(dit_time(p, "time_in", t * 1000.0, c.width)?, time_mlp(p, "vector_in", pooled, c.width)?)?
+    if c.guidance { cond = bloody.tensor.engine.add(cond, dit_time(p, "guidance_in", guidance * 1000.0, c.width)?)? }
+    let img = linear_layer(p, "img_in", patches(x, shape, c, false)?, c.width, true)?
+    let txt = linear_layer(p, "txt_in", text, c.width, true)?
+    for i in 0..c.layers {
+        let (a, b) = joint_block(p, "double_blocks.$i", img, txt, cond, c, .Some(g))?
+        img = move a
+        txt = move b
+    }
+    let h = tokens_cat(txt, img)?
+    for i in 0..c.single_layers {
+        let name = "single_blocks.$i"
+        let mods = modulation(p, "$name.mods", cond, 3)?
+        let z = adaptive(h, mods, 0)?
+        let attn = attend(project_qkv(p, name, z, c)?, c, .Some(g), false)?
+        // Split the output projection into its attention and MLP column ranges.
+        let y = linear_layer(p, "$name.out", attn, c.width, false)?
+        h = gated(h, bloody.tensor.engine.add(y, dit_ff(p, "$name.ff", z, c.width)?)?, mods, 2)?
+    }
+    let tokens = token_range(h, dims(txt)[1], dims(img)[1])?
+    reshape(final_patches(p, c, tokens, cond, shape)?, dims(x))?
+}

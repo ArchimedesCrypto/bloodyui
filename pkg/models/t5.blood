@@ -1,0 +1,140 @@
+namespace bloody.models
+
+/// Scored SentencePiece vocabulary. Byte fallback IDs occupy [byte_base,byte_base+256).
+pub struct Unigram {
+    pub pieces: Map<str, u64>
+    pub scores: Vec<f32>
+    pub byte_base: u64
+    pub eos: u64
+    pub max_bytes: u64
+}
+
+pub fn Unigram.tokenize(v: Unigram, prompt: str) -> Vec<u64> fails { bloody.tensor.engine.Error } {
+    if v.byte_base > std.u64.MAX - 255 { fail .InvalidValue }
+    let text = ""
+    let space = true
+    for c in prompt.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            space = true
+            continue
+        }
+        if space { text.push("▁") }
+        space = false
+        std.text.push_char(mut text, std.text.Char(c))
+    }
+    let n = text.len()
+    let best: Vec<f32> = Vec.filled(n + 1, -1e30)
+    let prev: Vec<u64> = Vec.filled(n + 1, 0)
+    let ids: Vec<u64> = Vec.filled(n + 1, 0)
+    best[0] = 0.0
+    let penalty: f32 = -10.0
+    for score in v.scores { if score - 10.0 < penalty { penalty = score - 10.0 } }
+    for i in 0..n {
+        if text.is_char_boundary(i) {
+            let j = i
+            while j < n && j - i < v.max_bytes {
+                j += 1
+                if !text.is_char_boundary(j) { continue }
+                if v.pieces.get_view(text[i..j]) is .Some(id) {
+                    if id >= v.scores.len() { fail .InvalidValue }
+                    let score = best[i] + v.scores[id]
+                    if score > best[j] {
+                        best[j] = score
+                        prev[j] = i
+                        ids[j] = id.to_owned()
+                    }
+                }
+            }
+        }
+        if best[i] + penalty > best[i + 1] {
+            best[i + 1] = best[i] + penalty
+            prev[i + 1] = i
+            ids[i + 1] = v.byte_base + text.byte(i).to_u64()
+        }
+    }
+    let rev: Vec<u64> = []
+    let end = n
+    while end > 0 {
+        rev.push(ids[end])
+        end = prev[end]
+    }
+    let result: Vec<u64> = []
+    for i in 0..rev.len() { result.push(rev[rev.len() - 1 - i]) }
+    result.push(v.eos)
+    result
+}
+
+pub struct T5Config {
+    pub vocab: u64
+    pub width: u64
+    pub heads: u64
+    pub layers: u64
+    pub ff: u64
+    pub buckets: u64 = 32
+    pub max_distance: u64 = 128
+    pub silu: bool = false
+    pub head_dim: u64 = 0
+    pub per_layer_bias: bool = false
+}
+
+fn relative_bucket(c: T5Config, i: u64, j: u64) -> u64 {
+    let half = c.buckets / 2
+    let exact = half / 2
+    let offset = if j > i { half } else { 0 }
+    let distance = if j > i { j - i } else { i - j }
+    if distance < exact { return offset + distance }
+    if distance >= c.max_distance { return offset + half - 1 }
+    let fraction = std.f32.ln(distance.to_f32() / exact.to_f32()) / std.f32.ln(c.max_distance.to_f32() / exact.to_f32())
+    offset + exact + std.f32.floor(fraction * (half - exact).to_f32()).to_u64()
+}
+
+fn rms(p: Weights, name: str, x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    bloody.tensor.engine.mul(bloody.tensor.engine.rms_norm(x, 1e-6)?, parameter(p, "$name.weight", [s[s.len() - 1]])?)?
+}
+
+fn position_bias(p: Weights, c: T5Config, n: u64, layer: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let rel = parameter(p, "encoder.block.$layer.layer.0.SelfAttention.relative_attention_bias.weight", [c.buckets, c.heads])?
+    let values: Vec<f32> = []
+    for head in 0..c.heads {
+        for i in 0..n {
+            for j in 0..n { values.push(rel.at(relative_bucket(c, i, j) * c.heads + head)?) }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([1, c.heads, n, n], move values)?
+}
+
+pub fn encode_t5(p: Weights, c: T5Config, ids: [u64]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let n = ids.len()
+    let d = c.width
+    if n == 0 || d == 0 || c.heads == 0 || (c.head_dim == 0 && d % c.heads != 0) || c.buckets < 4 ||
+        c.buckets % 2 != 0 || c.max_distance <= c.buckets / 4 || c.layers == 0 || c.ff == 0 { fail .InvalidShape }
+    let depth = if c.head_dim == 0 { d / c.heads } else { c.head_dim }
+    let inner = depth.checked_mul(c.heads) catch { _ => fail .Overflow }
+    let table = parameter(p, "shared.weight", [c.vocab, d])?
+    let data: Vec<f32> = []
+    for id in ids {
+        if id >= c.vocab { fail .OutOfBounds }
+        for j in 0..d { data.push(table.at(id * d + j)?) }
+    }
+    let x = bloody.tensor.engine.HostTensor.new([1, n, d], move data)?
+    let bias = position_bias(p, c, n, 0)?
+    for i in 0..c.layers {
+        if c.per_layer_bias && i > 0 { bias = position_bias(p, c, n, i)? }
+        let name = "encoder.block.$i.layer"
+        let h = rms(p, "$name.0.layer_norm", x)?
+        let q = split_heads(linear_layer(p, "$name.0.SelfAttention.q", h, inner, false)?, c.heads)?
+        let k = split_heads(linear_layer(p, "$name.0.SelfAttention.k", h, inner, false)?, c.heads)?
+        let v = split_heads(linear_layer(p, "$name.0.SelfAttention.v", h, inner, false)?, c.heads)?
+        // T5 logits are unscaled, compensate for SDPA's implicit scale.
+        let attn = bloody.tensor.engine.sdpa(bloody.tensor.engine.scale(q, std.f32.sqrt(depth.to_f32())), k, v, false, .Some(bias.clone()))?
+        let joined = swap_axes(attn, 1, c.heads, n, depth, [1, n, inner])?
+        x = bloody.tensor.engine.add(x, linear_layer(p, "$name.0.SelfAttention.o", joined, d, false)?)?
+        h = rms(p, "$name.1.layer_norm", x)?
+        let a = linear_layer(p, "$name.1.DenseReluDense.wi_0", h, c.ff, false)?
+        let b = linear_layer(p, "$name.1.DenseReluDense.wi_1", h, c.ff, false)?
+        let gated = bloody.tensor.engine.mul(if c.silu { bloody.tensor.engine.silu(a) } else { bloody.tensor.engine.gelu_tanh(a) }, b)?
+        x = bloody.tensor.engine.add(x, linear_layer(p, "$name.1.DenseReluDense.wo", gated, d, false)?)?
+    }
+    rms(p, "encoder.final_layer_norm", x)?
+}

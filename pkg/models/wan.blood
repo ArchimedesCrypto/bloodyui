@@ -1,0 +1,119 @@
+namespace bloody.models
+
+/// Video latents are BCTHW. Spatial patches advance fastest in the sequence.
+pub fn wan(p: Weights, c: DitConfig, x: bloody.tensor.engine.HostTensor, text: bloody.tensor.engine.HostTensor, t: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let g = patch_grid(s, c)?
+    if dims(text).len() != 3 || dims(text)[0] != s[0] { fail .InvalidShape }
+    let h = linear_layer(p, "patch_embedding", patches(x, s, c, false)?, c.width, true)?
+    let ctx = linear_layer(p, "text_embedding", text, c.width, true)?
+    let cond = dit_time(p, "time_embedding", t, c.width)?
+    for i in 0..c.layers {
+        let name = "blocks.$i"
+        let mods = modulation(p, "$name.mods", cond, 6)?
+        let z = adaptive(h, mods, 0)?
+        let y = attend(project_qkv(p, "$name.self_attn", z, c)?, c, .Some(g), true)?
+        h = gated(h, linear_layer(p, "$name.self_attn.o", y, c.width, true)?, mods, 2)?
+        h = bloody.tensor.engine.add(h, attention(p, "$name.cross_attn", ln(p, "$name.norm", h)?, ctx, c.heads, false)?)?
+        h = gated(h, dit_ff(p, "$name.ffn", adaptive(h, mods, 3)?, c.width)?, mods, 5)?
+    }
+    final_patches(p, c, h, cond, s)?
+}
+
+/// A fresh cache starts a clip. Each causal layer retains its last two inputs.
+pub struct VideoCache {
+    priv encoder: Vec<bloody.tensor.engine.HostTensor>
+    priv moments: Vec<bloody.tensor.engine.HostTensor>
+    priv decoder: Vec<bloody.tensor.engine.HostTensor>
+    priv pixels: Vec<bloody.tensor.engine.HostTensor>
+}
+
+pub fn VideoCache.new() -> VideoCache {
+    VideoCache { encoder: [], moments: [], decoder: [], pixels: [] }
+}
+
+@derive(Copy)
+pub struct VideoVaeConfig {
+    pub width: u64
+    pub latent: u64
+}
+
+pub struct VideoMoments {
+    pub mean: bloody.tensor.engine.HostTensor
+    pub log_variance: bloody.tensor.engine.HostTensor
+}
+
+// OI3HW cross-correlation with two frames of left padding, spatial pad 1.
+// Sum temporal slices using the native NCHW convolution primitive.
+fn causal_frame(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, mut history: Vec<bloody.tensor.engine.HostTensor>, width: u64, stride: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let w = parameter(p, "$name.weight", [width, s[1], 3, 3, 3])?
+    let bias = flat(parameter(p, "$name.bias", [width])?)?
+    let taps = swap_axes(w, 1, width * s[1], 3, 9, [3, width, s[1], 3, 3])?
+    let size = width * s[1] * 9
+    let values = flat(taps)?
+    let cfg = bloody.tensor.engine.ConvConfig { stride, padding: 1 }
+    let kernel = bloody.tensor.engine.HostTensor.new([width, s[1], 3, 3], values[(2 * size)..(3 * size)].to_vec())?
+    let y = bloody.tensor.engine.conv2d(x, kernel, bias, cfg)?
+    for i in 0..history.len() {
+        if dims(history[i]) != s { fail .InvalidShape }
+        let offset = (2 - history.len() + i) * size
+        kernel = bloody.tensor.engine.HostTensor.new([width, s[1], 3, 3], values[offset..(offset + size)].to_vec())?
+        y = bloody.tensor.engine.add(y, bloody.tensor.engine.conv2d(history[i], kernel, [], cfg)?)?
+    }
+    if history.len() == 2 {
+        history[0] = history[1].clone()
+        history[1] = x.clone()
+    } else { history.push(x.clone()) }
+    y
+}
+
+fn video_frame(x: bloody.tensor.engine.HostTensor, t: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let data: Vec<f32> = []
+    let area = s[3] * s[4]
+    for i in 0..(s[0] * s[1]) {
+        for j in 0..area { data.push(x.at((i * s[2] + t) * area + j)?) }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], s[1], s[3], s[4]], move data)?
+}
+
+fn video_stack(frames: [bloody.tensor.engine.HostTensor], first: u64, channels: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(frames[0])
+    let data: Vec<f32> = []
+    let area = s[2] * s[3]
+    for b in 0..s[0] {
+        for ch in 0..channels {
+            for frame in frames {
+                for j in 0..area { data.push(frame.at((b * s[1] + first + ch) * area + j)?) }
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], channels, frames.len(), s[2], s[3]], move data)?
+}
+
+/// Compact causal VAE with 2x spatial compression. Return both posterior
+/// parameters so the sampler can choose deterministic or stochastic latents.
+pub fn video_encode(p: Weights, c: VideoVaeConfig, x: bloody.tensor.engine.HostTensor, mut cache: VideoCache) -> VideoMoments fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    if s.len() != 5 || s[1] != 3 || s[2] == 0 || s[3] % 2 != 0 || s[4] % 2 != 0 ||
+        c.width == 0 || c.latent == 0 { fail .InvalidShape }
+    let frames: Vec<bloody.tensor.engine.HostTensor> = []
+    for t in 0..s[2] {
+        let h = causal_frame(p, "encoder.down", video_frame(x, t)?, mut cache.encoder, c.width, 2)?
+        frames.push(causal_frame(p, "encoder.out", bloody.tensor.engine.silu(h), mut cache.moments, 2 * c.latent, 1)?)
+    }
+    VideoMoments { mean: video_stack(frames, 0, c.latent)?, log_variance: video_stack(frames, c.latent, c.latent)? }
+}
+
+pub fn video_decode(p: Weights, c: VideoVaeConfig, z: bloody.tensor.engine.HostTensor, mut cache: VideoCache) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(z)
+    if s.len() != 5 || s[1] != c.latent || s[2] == 0 || c.width == 0 || c.latent == 0 { fail .InvalidShape }
+    let frames: Vec<bloody.tensor.engine.HostTensor> = []
+    for t in 0..s[2] {
+        let h = causal_frame(p, "decoder.in", video_frame(z, t)?, mut cache.decoder, c.width, 1)?
+        let up = bloody.tensor.engine.upsample_nearest_2d(bloody.tensor.engine.silu(h), 2 * s[3], 2 * s[4])?
+        frames.push(causal_frame(p, "decoder.up", up, mut cache.pixels, 3, 1)?)
+    }
+    video_stack(frames, 0, 3)?
+}
