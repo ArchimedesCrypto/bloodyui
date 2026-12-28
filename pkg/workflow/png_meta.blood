@@ -1,0 +1,171 @@
+namespace bloody.workflow
+
+@derive(Copy, Eq, Show)
+pub enum PngError { InvalidPng, BadCrc, InvalidText, TooLarge, InflateFailed }
+
+@derive(Copy, Eq, Show)
+pub enum TextEncoding { Text, ZText, International, CompressedInternational }
+
+@derive(Eq, Show)
+pub struct PngMetadata {
+    pub workflow: Option<str> = .None
+    pub prompt: Option<str> = .None
+}
+
+priv fn big_endian(data: [u8], i: u64) -> u32 {
+    (data[i].to_u32() << 24) | (data[i + 1].to_u32() << 16)
+        | (data[i + 2].to_u32() << 8) | data[i + 3].to_u32()
+}
+
+priv fn terminated(data: [u8], start: u64) -> u64 fails { PngError } {
+    for i in start..data.len() {
+        if data[i] == 0 { return i }
+    }
+    fail .InvalidText
+}
+
+/// Count Latin-1 to UTF-8 expansion against the same budget as inflation.
+priv fn decode_text(kind: str, bytes: [u8], limit: u64) -> str fails { PngError } {
+    if bytes.len() > limit { fail .TooLarge }
+    if kind == "iTXt" { return std.text.from_utf8_slice(bytes) ?? fail .InvalidText }
+    let utf8 = std.bytes.Bytes.new()
+    for b in bytes {
+        if b < 128 { utf8.push_byte(b) }
+        else {
+            utf8.push_byte(0xc0 | (b >> 6))
+            utf8.push_byte(0x80 | (b & 0x3f))
+        }
+        if utf8.len() > limit { fail .TooLarge }
+    }
+    utf8.to_str() ?? fail .InvalidText
+}
+
+priv fn read_text_chunk(kind: str, body: [u8], limit: u64) -> str fails { PngError } {
+    let start: u64 = 0
+    let compressed = kind == "zTXt"
+    if compressed {
+        if body.len() < 1 || body[0] != 0 { fail .InvalidText }
+        start = 1
+    }
+    if kind == "iTXt" {
+        if body.len() < 4 || body[0] > 1 || body[1] != 0 { fail .InvalidText }
+        compressed = body[0] == 1
+        let language_end = terminated(body, 2)?
+        start = terminated(body, language_end + 1)? + 1
+    }
+    let payload = body[start..body.len()]
+    if compressed {
+        let options = std.compress.deflate.Options { max_out: limit }
+        let bytes = std.compress.deflate.inflate_zlib(payload, options) ?? fail .InflateFailed
+        return decode_text(kind, bytes, limit)?
+    }
+    decode_text(kind, payload, limit)?
+}
+
+priv fn emit_text(mut out: std.bytes.Bytes, key: str, value: str, encoding: TextEncoding)
+    fails { PngError } {
+    if value.contains("\0") { fail .InvalidText }
+    let kind = match encoding {
+        .Text => "tEXt"
+        .ZText => "zTXt"
+        .International | .CompressedInternational => "iTXt"
+    }
+    let compressed = encoding == .ZText || encoding == .CompressedInternational
+    let payload = std.bytes.Bytes.new()
+    if kind != "iTXt" {
+        for c in value.chars() {
+            if c > 255 {
+                kind = "iTXt"
+                payload.clear()
+                break
+            }
+            payload.push_byte(c.to_u8())
+        }
+    }
+    if kind == "iTXt" { payload.push_str(value) }
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_str(kind)
+    chunk.push_str(key)
+    chunk.push_byte(0)
+    if kind == "iTXt" {
+        chunk.push_byte(if compressed { 1 } else { 0 })
+        chunk.push_byte(0)
+        chunk.push_byte(0)
+        chunk.push_byte(0)
+    }
+    if kind == "zTXt" { chunk.push_byte(0) }
+    if compressed {
+        chunk.push_bytes(std.compress.deflate.deflate_zlib(payload.view_of()))
+    } else { chunk.push_bytes(payload.view_of()) }
+    if chunk.len() - 4 > 0x7fffffff { fail .TooLarge }
+    out.push_u32_be((chunk.len() - 4).to_u32())
+    out.push_bytes(chunk.view_of())
+    out.push_u32_be(std.hash.crc32(chunk.view_of()))
+}
+
+/// Shared framing and CRC validation. Rewriting copies unrelated chunks verbatim
+/// and never inflates either image data or the metadata it replaces.
+priv fn scan_png(data: [u8], limit: u64, replacement: Option<PngMetadata>,
+    encoding: TextEncoding, mut out: std.bytes.Bytes) -> PngMetadata fails { PngError } {
+    if data.len() < 8 || big_endian(data, 0) != 0x89504e47 || big_endian(data, 4) != 0x0d0a1a0a {
+        fail .InvalidPng
+    }
+    if replacement.is_some() { out.push_bytes(data[0..8]) }
+    let result = PngMetadata {}
+    let remaining = limit
+    let image = false
+    loop (pos: u64 = 8) {
+        if data.len() - pos < 12 { fail .InvalidPng }
+        let size = big_endian(data, pos).to_u64()
+        if size > 0x7fffffff || size > data.len() - pos - 12 { fail .InvalidPng }
+        let end = pos + 8 + size
+        let kind = std.text.from_utf8_slice(data[(pos + 4)..(pos + 8)]) ?? fail .InvalidPng
+        if std.hash.crc32(data[(pos + 4)..end]) != big_endian(data, end) { fail .BadCrc }
+        if pos == 8 && (kind != "IHDR" || size != 13) { fail .InvalidPng }
+        if kind == "IHDR" && pos != 8 { fail .InvalidPng }
+        if kind == "IDAT" { image = true }
+        let skip = false
+        if kind == "tEXt" || kind == "zTXt" || kind == "iTXt" {
+            let body = data[(pos + 8)..end]
+            let split = terminated(body, 0)?
+            if split == 0 || split > 79 { fail .InvalidText }
+            let key = std.text.from_utf8_slice(body[0..split]) ?? ""
+            if key == "workflow" || key == "prompt" {
+                if replacement is .Some(meta) {
+                    skip = if key == "workflow" { meta.workflow.is_some() } else { meta.prompt.is_some() }
+                } else {
+                    let value = read_text_chunk(kind, body[(split + 1)..body.len()], remaining)?
+                    remaining -= value.len()
+                    if key == "workflow" { result.workflow = .Some(move value) }
+                    else { result.prompt = .Some(move value) }
+                }
+            }
+        }
+        if replacement is .Some(meta) {
+            if kind == "IHDR" {
+                out.push_bytes(data[pos..(end + 4)])
+                if meta.workflow is .Some(v) { emit_text(mut out, "workflow", v, encoding)? }
+                if meta.prompt is .Some(v) { emit_text(mut out, "prompt", v, encoding)? }
+            } else if !skip { out.push_bytes(data[pos..(end + 4)]) }
+        }
+        if kind == "IEND" {
+            if size != 0 || end + 4 != data.len() || !image { fail .InvalidPng }
+            return result
+        }
+        continue(end + 4)
+    }
+}
+
+/// max_output is shared by both keys, including duplicate chunks.
+pub fn extract_png(data: [u8], max_output: u64) -> PngMetadata fails { PngError } {
+    let unused = std.bytes.Bytes.new()
+    scan_png(data, max_output, .None, .Text, mut unused)?
+}
+
+/// Replace only supplied keys, before IDAT so streaming readers see them.
+pub fn inject_png(data: [u8], metadata: PngMetadata, encoding: TextEncoding)
+    -> Vec<u8> fails { PngError } {
+    let out = std.bytes.Bytes.new()
+    let _ = scan_png(data, 0, .Some(metadata.clone()), encoding, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}

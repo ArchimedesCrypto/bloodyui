@@ -1,0 +1,9 @@
+Package {
+    name: "bloody_workflow"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bloody_schema", source: .Path { path: "../schema" }, caps: [] }
+    ]
+}

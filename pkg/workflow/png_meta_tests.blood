@@ -1,0 +1,62 @@
+namespace bloody.workflow
+
+/// 1x1 grayscale PNG generated independently with Python zlib and struct.
+priv fn tiny_png() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1,
+        0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84,
+        120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72, 175, 164, 113, 0, 0, 0, 0, 73, 69,
+        78, 68, 174, 66, 96, 130]
+}
+
+test "workflow PNG all text formats replace keys and enforce cumulative bounds" {
+    let encodings: Vec<TextEncoding> = [.Text, .ZText, .International, .CompressedInternational]
+    let meta = PngMetadata { workflow: .Some("[]"), prompt: .Some("{}") }
+    for encoding in encodings {
+        let data = inject_png(tiny_png(), meta, encoding)?
+        assert extract_png(data, 4)? == meta
+        let over = try extract_png(data, 3)
+        assert over.is_err()
+        let new = inject_png(data, PngMetadata { workflow: .Some("42") }, .Text)?
+        let expected = PngMetadata { workflow: .Some("42"), prompt: .Some("{}") }
+        assert extract_png(new, 4)? == expected
+    }
+}
+
+test "workflow PNG rejects corrupted metadata, image CRC and truncation" {
+    let data = inject_png(tiny_png(), PngMetadata { prompt: .Some("{}") }, .Text)?
+    data[48] = 0
+    let corrupt = try extract_png(data, 512)
+    assert corrupt is .Err(.BadCrc)
+    let png = tiny_png()
+    png[53] = 0
+    let bad_image = try inject_png(png, PngMetadata {}, .Text)
+    assert bad_image is .Err(.BadCrc)
+    let short = try extract_png(png[0..32], 512)
+    assert short.is_err()
+}
+
+test "workflow PNG rejects a highly compressed payload during inflation" {
+    let value = ""
+    for i in 0..8192 { value.push("aaaaaaaaaaaaaaaa") }
+    let data = inject_png(tiny_png(), PngMetadata { workflow: .Some(move value) }, .ZText)?
+    assert data.len() < 4096
+    let bomb = try extract_png(data, 4096)
+    assert bomb is .Err(.InflateFailed)
+}
+
+test "workflow PNG reads independently compressed Latin-1 and writes international text" {
+    let png = tiny_png()
+    let chunk: Vec<u8> = [0, 0, 0, 28, 122, 84, 88, 116, 112, 114, 111, 109, 112, 116, 0, 0,
+        120, 156, 171, 86, 170, 80, 178, 82, 74, 78, 76, 123, 169, 84, 11, 0, 25, 49, 4, 70, 178, 131, 247, 103]
+    let image = std.bytes.Bytes.new()
+    image.push_bytes(png[0..33])
+    image.push_bytes(chunk)
+    image.push_bytes(png[33..png.len()])
+    let meta = extract_png(image.view_of(), 13)?
+    assert meta.prompt == .Some(r#"{"x":"café"}"#)
+    let over = try extract_png(image.view_of(), 12)
+    assert over is .Err(.TooLarge)
+    let unicode = PngMetadata { prompt: .Some(r#"{"x":"星"}"#) }
+    let encoded = inject_png(png, unicode, .ZText)?
+    assert extract_png(encoded, 64)? == unicode
+}

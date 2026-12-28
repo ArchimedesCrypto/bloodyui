@@ -1,0 +1,152 @@
+namespace bloody.workflow
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub code: str
+    pub reason: str
+    pub node_id: str
+    pub class_type: str
+    pub suggested_replacement: Option<str> = .None
+}
+
+pub struct Compilation {
+    pub prompt: std.json.Value
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv fn mode(node: std.json.Value) -> u64 { field(node, "mode").as_u64() ?? 0 }
+
+/// Prefer the corresponding socket, then a connected socket of the output type.
+priv fn passthrough(node: std.json.Value, slot: u64) -> u64 fails { Error } {
+    if string_field(node, "type") == "Reroute" { return 0 }
+    let inputs = field(node, "inputs")
+    let output = field(node, "outputs").at(slot) ?? .Null
+    let kind = string_field(output, "type")
+    let fallback: Option<u64> = .None
+    for i in 0..inputs.len() {
+        let port = inputs.at(i) ?? fail .InvalidLink
+        if field(port, "link") is .Null { continue }
+        if !kind.is_empty() && kind != "*" && string_field(port, "type") != kind { continue }
+        if i == slot { return i }
+        if fallback.is_none() { fallback = .Some(i) }
+    }
+    fallback ?? fail .InvalidLink
+}
+
+/// Iterative traversal bounds cycles without depending on the native stack.
+priv fn resolve(g: Graph, registry: MigrationRegistry, target: str, input: u64,
+    link: str) -> Option<std.json.Value> fails { Error } {
+    let seen: Set<str> = []
+    loop (id = link.clone(), to = target.clone(), index = input) {
+        if !seen.insert(id.clone()) { fail .InvalidLink }
+        let edge = g.links.get(id) ?? fail .InvalidLink
+        if edge.target != to || edge.input != index { fail .InvalidLink }
+        let .Some(n) = g.nodes.get_view(edge.origin) else { fail .InvalidLink }
+        let kind = string_field(n, "type")
+        if mode(n) == 2 { return .None }
+        if mode(n) == 4 || kind == "Reroute" {
+            let next = passthrough(n, edge.slot)?
+            let port = field(n, "inputs").at(next) ?? fail .InvalidLink
+            let upstream = identifier(field(port, "link")) ?? fail .InvalidLink
+            continue(move upstream, edge.origin.clone(), next)
+        }
+        if kind == "PrimitiveNode" {
+            let widgets = field(n, "widgets_values")
+            let value = widgets.at(0) ?? widgets.get("value") ?? fail .InvalidLink
+            return .Some(move value)
+        }
+        let entry = migration(registry, kind)
+        let slot = edge.slot
+        for r in entry.output_slots {
+            if r.old_idx == edge.slot { slot = r.new_idx }
+        }
+        return .Some(pair(.Str(edge.origin.clone()), number(slot)))
+    }
+}
+
+priv fn widget_inputs(n: std.json.Value, entry: NodeMigration) -> Map<str, std.json.Value> {
+    let args = Map.new<str, std.json.Value>()
+    for d in entry.defaults { args.insert(d.name.clone(), d.value.clone()) }
+    let widgets = field(n, "widgets_values")
+    if widgets is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if name != "control_after_generate" {
+                args.insert(renamed(entry, name), values.get(i).clone())
+            }
+        }
+    } else {
+        let index: u64 = 0
+        for name in entry.widget_layout {
+            if index >= widgets.len() { break }
+            let value = widgets.at(index) ?? .Null
+            if name.is_empty() {
+                // Some exporters omit the seed control entirely. Only consume
+                // the slot when it actually holds a control, never a step count.
+                if entry.source_class == "KSampler" || entry.source_class == "KSamplerAdvanced" {
+                    let control = value.as_str() ?? ""
+                    if control != "fixed" && control != "increment" && control != "decrement"
+                        && control != "randomize" { continue }
+                }
+            } else { args.insert(renamed(entry, name), move value) }
+            index += 1
+        }
+    }
+    args
+}
+
+priv fn compile_inputs(g: Graph, registry: MigrationRegistry, id: str, n: std.json.Value,
+    entry: NodeMigration, schema: bloody.schema.NodeSchema) -> std.json.Value fails { Error } {
+    let args = widget_inputs(n, entry)
+    let ports = field(n, "inputs")
+    for i in 0..ports.len() {
+        let port = ports.at(i) ?? fail .InvalidLink
+        let link = field(port, "link")
+        if link is .Null { continue }
+        let name = renamed(entry, string_field(port, "name"))
+        let key = identifier(link) ?? fail .InvalidLink
+        let source = resolve(g, registry, id, i, key)?
+        if source is .Some(value) { args.insert(name.clone(), value.clone()) }
+        else { let _ = args.remove(name) }
+    }
+    let out = std.json.object()
+    for spec in schema.inputs {
+        if spec.section == .Hidden { continue }
+        if args.remove(spec.name) is .Some(value) { out.push(spec.name, value) }
+    }
+    if schema.flags.accept_all_inputs {
+        for key in args.keys_view() { out.push(key, args.get(key) ?? .Null) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn compile_workflow(doc: Document, schemas: bloody.schema.NodeRegistrySnapshot,
+    registry: MigrationRegistry) -> Compilation fails { Error } {
+    let g = graph(doc.root)?
+    let prompt = std.json.object()
+    let diagnostics: Vec<Diagnostic> = []
+    for id in g.nodes.keys_view() {
+        let .Some(n) = g.nodes.get_view(id) else { fail .InvalidNode }
+        let kind = string_field(n, "type")
+        if mode(n) == 2 || mode(n) == 4 || kind == "Reroute" || kind == "PrimitiveNode" { continue }
+        let entry = migration(registry, kind)
+        let .Some(schema) = schemas.lookup(entry.destination_class) else {
+            let suggestion: Option<str> = if entry.destination_class == kind { .None }
+                else { .Some(entry.destination_class.clone()) }
+            diagnostics.push(Diagnostic { code: "missing_node_type", reason: "unsupported_python_node",
+                node_id: id.clone(), class_type: kind.clone(), suggested_replacement: move suggestion })
+            continue
+        }
+        let node = std.json.object()
+        node.push("class_type", .Str(entry.destination_class.clone()))
+        node.push("inputs", compile_inputs(g, registry, id, n, entry, schema)?)
+        if field(n, "api_fields") is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if key != "class_type" && key != "inputs" { node.push(key, values.get(i).clone()) }
+            }
+        }
+        prompt.push(id, std.json.ObjectBuilder.finish(move node))
+    }
+    Compilation { prompt: std.json.ObjectBuilder.finish(move prompt), diagnostics: move diagnostics }
+}

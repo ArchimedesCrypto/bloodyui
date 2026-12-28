@@ -1,0 +1,107 @@
+namespace bloody.workflow
+
+pub struct InputRename { pub old_id: str, pub new_id: str }
+@derive(Copy)
+pub struct OutputRemap { pub old_idx: u64, pub new_idx: u64 }
+pub struct InputDefault { pub name: str, pub value: std.json.Value }
+
+/// Layout names are pre-rename. An empty slot consumes a frontend-only widget.
+pub struct NodeMigration {
+    pub source_class: str
+    pub destination_class: str
+    pub widget_layout: Vec<str> = []
+    pub input_renames: Vec<InputRename> = []
+    pub output_slots: Vec<OutputRemap> = []
+    pub defaults: Vec<InputDefault> = []
+}
+
+pub struct MigrationRegistry {
+    pub version: u64 = 1
+    pub entries: Vec<NodeMigration> = []
+}
+
+/// Source layouts pinned independently of runtime schema registration order.
+priv fn tier0_layout(id: str) -> Vec<str> {
+    match id {
+        "CheckpointLoaderSimple" => ["ckpt_name"]
+        "UNETLoader" => ["unet_name", "weight_dtype"]
+        "CLIPLoader" => ["clip_name", "type", "device"]
+        "VAELoader" => ["vae_name"]
+        "LoraLoader" => ["lora_name", "strength_model", "strength_clip"]
+        "CLIPTextEncode" => ["text"]
+        "EmptyLatentImage" => ["width", "height", "batch_size"]
+        "KSampler" => ["seed", "", "steps", "cfg", "sampler_name", "scheduler", "denoise"]
+        "KSamplerAdvanced" => ["add_noise", "noise_seed", "", "steps", "cfg", "sampler_name",
+            "scheduler", "start_at_step", "end_at_step", "return_with_leftover_noise"]
+        "LoadImage" => ["image", ""]
+        "SaveImage" => ["filename_prefix"]
+        _ => []
+    }
+}
+
+pub fn migrations_v1() -> MigrationRegistry {
+    MigrationRegistry { entries: [
+        NodeMigration {
+            source_class: "ResizeImagesByLongerEdge", destination_class: "ImageScaleToMaxDimension",
+            widget_layout: ["longer_edge"],
+            input_renames: [InputRename { old_id: "images", new_id: "image" },
+                InputRename { old_id: "longer_edge", new_id: "largest_size" }],
+            output_slots: [OutputRemap { old_idx: 0, new_idx: 0 }],
+            defaults: [InputDefault { name: "upscale_method", value: .Str("lanczos") }]
+        }
+    ] }
+}
+
+priv fn migration(registry: MigrationRegistry, id: str) -> NodeMigration {
+    for entry in registry.entries {
+        if entry.source_class == id { return entry.clone() }
+    }
+    NodeMigration { source_class: id.clone(), destination_class: id.clone(), widget_layout: tier0_layout(id) }
+}
+
+priv fn renamed(entry: NodeMigration, name: str) -> str {
+    for r in entry.input_renames {
+        if r.old_id == name { return r.new_id.clone() }
+    }
+    name.clone()
+}
+
+/// ComfyUI groups replacements by old class and represents constants as set_value.
+pub fn node_replacements(registry: MigrationRegistry) -> std.json.Value {
+    let root = std.json.object()
+    for entry in registry.entries {
+        if entry.source_class == entry.destination_class { continue }
+        let row = std.json.object()
+        row.push("old_node_id", .Str(entry.source_class.clone()))
+        row.push("new_node_id", .Str(entry.destination_class.clone()))
+        let widgets = std.buf.new<std.json.Value>()
+        for name in entry.widget_layout { widgets.push(.Str(name.clone())) }
+        row.push("old_widget_ids", .List(move widgets))
+        let inputs = std.buf.new<std.json.Value>()
+        for r in entry.input_renames {
+            let item = std.json.object()
+            item.push("old_id", .Str(r.old_id.clone()))
+            item.push("new_id", .Str(r.new_id.clone()))
+            inputs.push(std.json.ObjectBuilder.finish(move item))
+        }
+        for d in entry.defaults {
+            let item = std.json.object()
+            item.push("new_id", .Str(d.name.clone()))
+            item.push("set_value", d.value)
+            inputs.push(std.json.ObjectBuilder.finish(move item))
+        }
+        row.push("input_mapping", .List(move inputs))
+        let outputs = std.buf.new<std.json.Value>()
+        for r in entry.output_slots {
+            let item = std.json.object()
+            item.push("old_idx", number(r.old_idx))
+            item.push("new_idx", number(r.new_idx))
+            outputs.push(std.json.ObjectBuilder.finish(move item))
+        }
+        row.push("output_mapping", .List(move outputs))
+        let rows = std.buf.new<std.json.Value>()
+        rows.push(std.json.ObjectBuilder.finish(move row))
+        root.push(entry.source_class, .List(move rows))
+    }
+    std.json.ObjectBuilder.finish(move root)
+}
