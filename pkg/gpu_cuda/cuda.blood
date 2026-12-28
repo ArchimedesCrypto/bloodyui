@@ -1,6 +1,6 @@
 namespace bloody.gpu_cuda
 
-/// Foreign CUDA Driver API bridge service (zero `std.Unsafe` in Blood code).
+/// Foreign CUDA Driver API bridge service.
 pub shareable extern service CudaSys {
     fn init() -> i32 = "bloody_cuda_init";
     fn device_count(mut out_count: i32) -> i32 = "bloody_cuda_device_count";
@@ -17,6 +17,8 @@ pub shareable extern service CudaSys {
     fn module_unload(mod_handle: u64) -> i32 = "bloody_cuda_module_unload";
     fn launch_vec_add(mod_handle: u64, stream: u64, a_dptr: u64, b_dptr: u64, out_dptr: u64, n: u32) -> i32 = "bloody_cuda_launch_vec_add";
     fn launch_matmul(mod_handle: u64, stream: u64, a_dptr: u64, b_dptr: u64, c_dptr: u64, m: u32, n: u32, k: u32) -> i32 = "bloody_cuda_launch_matmul";
+    fn launch_p0(module: u64, stream: u64, @ptr name: [u8], length: u64, grid: u32, bx: u32, by: u32, @ptr args: [u64], count: u64) -> i32 = "bloody_cuda_launch_p0";
+    fn cache_device(mut context_id: u64, mut major: i32, mut minor: i32, mut driver: i32) -> i32 = "bloody_cuda_cache_device";
     fn stream_create(mut out_stream: u64) -> i32 = "bloody_cuda_stream_create";
     fn stream_destroy(stream: u64) -> i32 = "bloody_cuda_stream_destroy";
     fn stream_sync(stream: u64) -> i32 = "bloody_cuda_stream_sync";
@@ -42,6 +44,7 @@ pub linear struct CudaBuffer {
 
 /// Linear CUDA PTX module handle.
 pub linear struct CudaModule {
+    priv cache_key: str
     priv handle: u64
 }
 
@@ -215,7 +218,7 @@ pub fn CudaModule.load_ptx(ptx: [u8]) -> CudaModule
 {
     let handle: u64 = 0
     check_cu(CudaSys.module_load_ptx(ptx, ptx.len(), mut handle))?
-    CudaModule { handle }
+    CudaModule { handle, cache_key: "" }
 }
 
 pub fn CudaModule.launch_vec_add(
@@ -243,6 +246,6 @@ pub fn CudaModule.launch_matmul(
 }
 
 pub fn CudaModule.unload(move m: CudaModule) needs { CudaSys } {
-    let CudaModule { handle } = m
+    let CudaModule { handle, .. } = m
     let _ = CudaSys.module_unload(handle)
 }

@@ -1,0 +1,155 @@
+namespace bloody.gpu_cuda
+
+@derive(Copy)
+pub enum P0Op {
+    AddF32
+    MulF32
+    ScaleF32
+    AddBias2dF32
+    CastF32ToF16
+    CastF16ToF32
+    CastF32ToBf16
+    CastBf16ToF32
+    SiluF32
+    GeluTanhF32
+    GeluExactF32
+    QuickGeluF32
+    GegluF32
+    SwigluF32
+    MatmulTiledF32
+    BatchedMatmulF32
+    LayerNormF32
+    RmsNormF32
+    GroupNormF32
+    SoftmaxLastDimF32
+    SdpaF32
+    Conv2dNchwF32
+    UpsampleNearest2dF32
+    UpsampleBilinear2dF32
+    EmbeddingGatherF32
+}
+
+pub struct KernelSpec {
+    pub entry: str
+    pub dtypes: str
+    pub layout: str
+    pub block_x: u32
+    pub block_y: u32
+    pub shared_bytes: u32
+}
+
+priv fn spec(entry: str, dtypes: str, layout: str, x: u32, y: u32, shared: u32) -> KernelSpec {
+    KernelSpec { entry: entry.clone(), dtypes: dtypes.clone(), layout: layout.clone(), block_x: x, block_y: y, shared_bytes: shared }
+}
+
+pub fn kernel_spec(op: P0Op) -> KernelSpec {
+    match op {
+        .AddF32 => spec("add_f32", "f32,f32->f32", "dense", 256, 1, 0)
+        .MulF32 => spec("mul_f32", "f32,f32->f32", "dense", 256, 1, 0)
+        .ScaleF32 => spec("scale_f32", "f32->f32", "dense", 256, 1, 0)
+        .AddBias2dF32 => spec("add_bias_2d_f32", "f32,f32->f32", "dense", 256, 1, 0)
+        .CastF32ToF16 => spec("cast_f32_to_f16", "f32->f16", "dense", 256, 1, 0)
+        .CastF16ToF32 => spec("cast_f16_to_f32", "f16->f32", "dense", 256, 1, 0)
+        .CastF32ToBf16 => spec("cast_f32_to_bf16", "f32->bf16", "dense", 256, 1, 0)
+        .CastBf16ToF32 => spec("cast_bf16_to_f32", "bf16->f32", "dense", 256, 1, 0)
+        .SiluF32 => spec("silu_f32", "f32->f32", "dense", 256, 1, 0)
+        .GeluTanhF32 => spec("gelu_tanh_f32", "f32->f32", "dense", 256, 1, 0)
+        .GeluExactF32 => spec("gelu_exact_f32", "f32->f32", "dense", 256, 1, 0)
+        .QuickGeluF32 => spec("quick_gelu_f32", "f32->f32", "dense", 256, 1, 0)
+        .GegluF32 => spec("geglu_f32", "f32,f32->f32", "dense", 256, 1, 0)
+        .SwigluF32 => spec("swiglu_f32", "f32,f32->f32", "dense", 256, 1, 0)
+        .MatmulTiledF32 => spec("matmul_tiled_f32", "f32,f32,f32?->f32", "MK,KN|NK", 16, 16, 2048)
+        .BatchedMatmulF32 => spec("batched_matmul_f32", "f32,f32->f32", "BMK,BKN", 16, 16, 2048)
+        .LayerNormF32 => spec("layer_norm_f32", "f32,f32,f32->f32", "dense", 256, 1, 1024)
+        .RmsNormF32 => spec("rms_norm_f32", "f32,f32->f32", "dense", 256, 1, 1024)
+        .GroupNormF32 => spec("group_norm_f32", "f32,f32,f32->f32", "NCHW", 256, 1, 1024)
+        .SoftmaxLastDimF32 => spec("softmax_last_dim_f32", "f32->f32", "dense", 256, 1, 1024)
+        .SdpaF32 => spec("sdpa_f32", "f32,f32,f32->f32", "(B*H)QD,(B*H)KD,(B*H)KD", 128, 1, 128)
+        .Conv2dNchwF32 => spec("conv2d_nchw_f32", "f32,f32,f32?->f32", "NCHW", 256, 1, 0)
+        .UpsampleNearest2dF32 => spec("upsample_nearest_2d_f32", "f32->f32", "NCHW", 256, 1, 0)
+        .UpsampleBilinear2dF32 => spec("upsample_bilinear_2d_f32", "f32->f32", "NCHW", 256, 1, 0)
+        .EmbeddingGatherF32 => spec("embedding_gather_f32", "f32,u32->f32", "dense", 256, 1, 0)
+    }
+}
+
+// Versioned, length-prefixed fields, followed by the exact PTX image.
+priv fn field(mut data: std.bytes.Bytes, value: str) {
+    data.push_u64_le(value.len())
+    data.push_str(value)
+}
+
+pub fn pipeline_key(ptx: [u8], kernel: KernelSpec, major: u32, minor: u32, tag: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("cuda-p0-v1")
+    field(mut data, kernel.entry)
+    data.push_u32_le(major)
+    data.push_u32_le(minor)
+    field(mut data, tag)
+    field(mut data, kernel.dtypes)
+    field(mut data, kernel.layout)
+    data.push_u32_le(kernel.block_x)
+    data.push_u32_le(kernel.block_y)
+    data.push_u32_le(kernel.shared_bytes)
+    let h = std.hash.Blake3.new()
+    h.update(data)
+    h.update(ptx)
+    std.enc.hex_32(h.finish())
+}
+
+/// Caller supplies an existing directory. Only reuse a byte-identical image.
+/// The CUDA driver manages JIT binaries separately.
+pub fn persist_pipeline(dir: str, ptx: [u8], kernel: KernelSpec, major: u32, minor: u32, tag: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let key = pipeline_key(ptx, kernel, major, minor, tag)
+    let path = "$dir/$key.ptx"
+    if (try std.sys.Fs.read(path)) is .Ok(existing) {
+        if existing.view_of() == ptx { return true }
+    }
+    std.sys.Fs.write_atomic(path, ptx)?
+    false
+}
+
+/// A module is either checked out as a linear CudaModule or owned by the map.
+/// Close before destroying the context. Live handles never cross context IDs.
+pub linear struct PipelineCache {
+    priv modules: Map<str, u64>
+}
+
+pub fn PipelineCache.open() -> PipelineCache {
+    PipelineCache { modules: Map.new() }
+}
+
+pub fn PipelineCache.acquire(mut cache: PipelineCache, ptx: [u8], op: P0Op, compiler: str) -> (CudaModule, bool)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let id: u64 = 0
+    let major: i32 = 0
+    let minor: i32 = 0
+    let driver: i32 = 0
+    check_cu(CudaSys.cache_device(mut id, mut major, mut minor, mut driver))?
+    let digest = pipeline_key(ptx, kernel_spec(op), major.to_u32(), minor.to_u32(), "$driver/$compiler")
+    let key = "$id/$digest"
+    if cache.modules.remove(key) is .Some(handle) {
+        return (CudaModule { handle, cache_key: move key }, true)
+    }
+    let handle: u64 = 0
+    check_cu(CudaSys.module_load_ptx(ptx, ptx.len(), mut handle))?
+    (CudaModule { handle, cache_key: move key }, false)
+}
+
+pub fn PipelineCache.release(mut cache: PipelineCache, move module: CudaModule) needs { CudaSys } {
+    let CudaModule { handle, cache_key } = module
+    if cache_key.is_empty() || cache.modules.contains(cache_key) {
+        let _ = CudaSys.module_unload(handle)
+        return
+    }
+    cache.modules.insert(move cache_key, handle)
+}
+
+pub fn PipelineCache.close(move cache: PipelineCache) needs { CudaSys } {
+    let PipelineCache { modules } = cache
+    for handle in modules.values_view() {
+        let _ = CudaSys.module_unload(handle)
+    }
+}

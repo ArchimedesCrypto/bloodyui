@@ -95,7 +95,9 @@ int32_t bloody_cuda_htod(uint64_t dst_dptr, const uint8_t* src_ptr, uint64_t byt
     if (!src_ptr || dst_dptr == 0) return (int32_t)CUDA_ERROR_INVALID_VALUE;
     CUstream stream = (CUstream)(uintptr_t)stream_handle;
     if (stream != NULL) {
-        return (int32_t)cuMemcpyHtoDAsync((CUdeviceptr)dst_dptr, src_ptr, (size_t)bytes, stream);
+        CUresult result = cuMemcpyHtoDAsync((CUdeviceptr)dst_dptr, src_ptr, (size_t)bytes, stream);
+        // The borrowed host memory must be retired before returning to Blood.
+        return result == CUDA_SUCCESS ? cuStreamSynchronize(stream) : result;
     }
     return (int32_t)cuMemcpyHtoD((CUdeviceptr)dst_dptr, src_ptr, (size_t)bytes);
 }
@@ -105,7 +107,9 @@ int32_t bloody_cuda_dtoh(uint8_t* dst_ptr, uint64_t src_dptr, uint64_t bytes, ui
     if (!dst_ptr || src_dptr == 0) return (int32_t)CUDA_ERROR_INVALID_VALUE;
     CUstream stream = (CUstream)(uintptr_t)stream_handle;
     if (stream != NULL) {
-        return (int32_t)cuMemcpyDtoHAsync(dst_ptr, (CUdeviceptr)src_dptr, (size_t)bytes, stream);
+        CUresult result = cuMemcpyDtoHAsync(dst_ptr, (CUdeviceptr)src_dptr, (size_t)bytes, stream);
+        // The borrowed host memory must be retired before returning to Blood.
+        return result == CUDA_SUCCESS ? cuStreamSynchronize(stream) : result;
     }
     return (int32_t)cuMemcpyDtoH(dst_ptr, (CUdeviceptr)src_dptr, (size_t)bytes);
 }
@@ -172,6 +176,10 @@ int32_t bloody_cuda_launch_matmul(
 
     CUdeviceptr pa = (CUdeviceptr)a_dptr;
     CUdeviceptr pb = (CUdeviceptr)b_dptr;
+    size_t count;
+    r = cuFuncGetParamCount(fn, &count);
+    if (r != CUDA_SUCCESS) return r;
+    if (count != 6) return CUDA_ERROR_INVALID_VALUE;
     CUdeviceptr pc = (CUdeviceptr)c_dptr;
     unsigned int um = (unsigned int)m;
     unsigned int un = (unsigned int)n;
@@ -237,4 +245,47 @@ int32_t bloody_cuda_event_query(uint64_t event_handle, int32_t* out_ready) {
 
 int32_t bloody_cuda_event_sync(uint64_t event_handle) {
     return (int32_t)cuEventSynchronize((CUevent)(uintptr_t)event_handle);
+}
+
+// Each argument occupies one little-endian slot. The driver reads either the
+// low 32 bits (uint/float) or the whole slot (device pointer).
+int32_t bloody_cuda_launch_p0(uint64_t module, uint64_t stream, const uint8_t *name,
+    uint64_t length, uint32_t grid, uint32_t bx, uint32_t by,
+    const uint64_t *args, uint64_t count) {
+    char entry[64];
+    void *params[16];
+    if (!module || !name || !length || length >= sizeof entry || !args || count > 16)
+        return CUDA_ERROR_INVALID_VALUE;
+    memcpy(entry, name, length);
+    entry[length] = 0;
+    CUfunction fn;
+    CUresult r = cuModuleGetFunction(&fn, (CUmodule)(uintptr_t)module, entry);
+    if (r != CUDA_SUCCESS) return r;
+    size_t expected;
+    r = cuFuncGetParamCount(fn, &expected);
+    if (r != CUDA_SUCCESS) return r;
+    if (count != expected) return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < count; ++i) {
+        size_t offset, size;
+        r = cuFuncGetParamInfo(fn, i, &offset, &size);
+        if (r != CUDA_SUCCESS) return r;
+        if (size != 4 && size != 8) return CUDA_ERROR_INVALID_VALUE;
+        params[i] = (void *)&args[i];
+    }
+    return cuLaunchKernel(fn, grid, 1, 1, bx, by, 1, 0, (CUstream)(uintptr_t)stream, params, NULL);
+}
+
+int32_t bloody_cuda_cache_device(uint64_t *context_id, int32_t *major, int32_t *minor, int32_t *driver) {
+    CUcontext ctx;
+    CUdevice dev;
+    unsigned long long id;
+    CUresult r = cuCtxGetCurrent(&ctx);
+    if (r != CUDA_SUCCESS) return r;
+    if ((r = cuCtxGetId(ctx, &id)) != CUDA_SUCCESS) return r;
+    *context_id = id;
+    if ((r = cuCtxGetDevice(&dev)) != CUDA_SUCCESS) return r;
+    if ((r = cuDriverGetVersion(driver)) != CUDA_SUCCESS) return r;
+    if ((r = cuDeviceGetAttribute(major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev)) != CUDA_SUCCESS)
+        return r;
+    return cuDeviceGetAttribute(minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
 }

@@ -1,0 +1,309 @@
+namespace bloody.gpu_cuda
+
+// Keep every flattened index, tile grid and byte conversion in range.
+priv fn extent(dims: [u64]) -> u64 fails { bloody.gpu_hal.ComputeError } {
+    let n: u64 = 1
+    for d in dims {
+        if d == 0 || d > 2_147_483_647 / n { fail bloody.gpu_hal.ComputeError.InvalidShape }
+        n *= d
+    }
+    n
+}
+
+priv fn require_span(b: CudaBuffer, n: u64, bytes: u64) fails { bloody.gpu_hal.ComputeError } {
+    if n == 0 || n > 2_147_483_647 || n > b.bytes / bytes { fail bloody.gpu_hal.ComputeError.InvalidShape }
+}
+
+// Output may alias an input only for elementwise, same-width accesses
+// or a reduction that finishes reading its row before writing it.
+priv fn distinct(out: CudaBuffer, inputs: [u64]) fails { bloody.gpu_hal.ComputeError } {
+    for ptr in inputs {
+        if out.dptr == ptr { fail bloody.gpu_hal.ComputeError.InvalidBinding }
+    }
+}
+
+priv fn dispatch(m: CudaModule, s: CudaStream, op: P0Op, blocks: u64, args: [u64])
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let kernel = kernel_spec(op)
+    let name = std.bytes.of_str(kernel.entry)
+    check_cu(CudaSys.launch_p0(m.handle, s.handle, name, name.len(), blocks.to_u32(),
+        kernel.block_x, kernel.block_y, args, args.len()))?
+}
+
+priv fn unary(m: CudaModule, s: CudaStream, op: P0Op, a: CudaBuffer, out: CudaBuffer,
+    n: u64, input_size: u64, output_size: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if input_size != output_size { distinct(out, [a.dptr])? }
+    require_span(a, n, input_size)?
+    require_span(out, n, output_size)?
+    dispatch(m, s, op, (n + 255) / 256, [a.dptr, out.dptr, n])?
+}
+
+priv fn binary(m: CudaModule, s: CudaStream, op: P0Op, a: CudaBuffer, b: CudaBuffer,
+    out: CudaBuffer, n: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    require_span(a, n, 4)?
+    require_span(b, n, 4)?
+    require_span(out, n, 4)?
+    dispatch(m, s, op, (n + 255) / 256, [a.dptr, b.dptr, out.dptr, n])?
+}
+
+pub fn CudaModule.add_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, b: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    binary(m, s, .AddF32, a, b, out, n)?
+}
+
+pub fn CudaModule.mul_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, b: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    binary(m, s, .MulF32, a, b, out, n)?
+}
+
+pub fn CudaModule.scale_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64, scale: f32)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    require_span(a, n, 4)?
+    require_span(out, n, 4)?
+    dispatch(m, s, .ScaleF32, (n + 255) / 256, [a.dptr, out.dptr, n, scale.to_bits().to_u64()])?
+}
+
+pub fn CudaModule.add_bias_2d_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, bias: CudaBuffer, out: CudaBuffer, rows: u64, cols: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let n = extent([rows, cols])?
+    require_span(a, n, 4)?
+    distinct(out, [bias.dptr])?
+    require_span(bias, cols, 4)?
+    require_span(out, n, 4)?
+    dispatch(m, s, .AddBias2dF32, (n + 255) / 256, [a.dptr, bias.dptr, out.dptr, n, cols])?
+}
+
+pub fn CudaModule.cast_f32_to_f16(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .CastF32ToF16, a, out, n, 4, 2)?
+}
+
+pub fn CudaModule.cast_f16_to_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .CastF16ToF32, a, out, n, 2, 4)?
+}
+
+pub fn CudaModule.cast_f32_to_bf16(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .CastF32ToBf16, a, out, n, 4, 2)?
+}
+
+pub fn CudaModule.cast_bf16_to_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .CastBf16ToF32, a, out, n, 2, 4)?
+}
+
+pub fn CudaModule.silu_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .SiluF32, a, out, n, 4, 4)?
+}
+
+pub fn CudaModule.gelu_tanh_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .GeluTanhF32, a, out, n, 4, 4)?
+}
+
+pub fn CudaModule.gelu_exact_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .GeluExactF32, a, out, n, 4, 4)?
+}
+
+pub fn CudaModule.quick_gelu_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    unary(m, s, .QuickGeluF32, a, out, n, 4, 4)?
+}
+
+pub fn CudaModule.geglu_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, b: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    binary(m, s, .GegluF32, a, b, out, n)?
+}
+
+pub fn CudaModule.swiglu_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, b: CudaBuffer, out: CudaBuffer, n: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    binary(m, s, .SwigluF32, a, b, out, n)?
+}
+
+priv fn flag(value: bool) -> u64 { if value { 1 } else { 0 } }
+
+priv fn gemm_grid(a: CudaBuffer, b: CudaBuffer, out: CudaBuffer, batches: u64,
+    rows: u64, cols: u64, inner: u64) -> u64 fails { bloody.gpu_hal.ComputeError } {
+    distinct(out, [a.dptr, b.dptr])?
+    require_span(a, extent([batches, rows, inner])?, 4)?
+    require_span(b, extent([batches, inner, cols])?, 4)?
+    require_span(out, extent([batches, rows, cols])?, 4)?
+    batches * ((rows + 15) / 16) * ((cols + 15) / 16)
+}
+
+@derive(Copy)
+pub struct GemmOptions {
+    pub use_bias: bool
+    pub transpose_b: bool
+}
+
+/// When use_bias is false the bias buffer is ignored and may be any input.
+pub fn CudaModule.matmul_tiled_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, b: CudaBuffer,
+    bias: CudaBuffer, out: CudaBuffer, rows: u64, cols: u64, inner: u64, options: GemmOptions)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let grid = gemm_grid(a, b, out, 1, rows, cols, inner)?
+    if options.use_bias { require_span(bias, cols, 4)? }
+    let ptr = if options.use_bias { bias.dptr } else { 0u64 }
+    distinct(out, [ptr])?
+    dispatch(m, s, .MatmulTiledF32, grid, [a.dptr, b.dptr, out.dptr, rows, cols, inner, ptr, flag(options.transpose_b)])?
+}
+
+pub fn CudaModule.batched_matmul_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, b: CudaBuffer,
+    out: CudaBuffer, batches: u64, rows: u64, cols: u64, inner: u64)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let grid = gemm_grid(a, b, out, batches, rows, cols, inner)?
+    dispatch(m, s, .BatchedMatmulF32, grid, [a.dptr, b.dptr, out.dptr, rows, cols, inner])?
+}
+
+priv fn norm_shape(a: CudaBuffer, w: CudaBuffer, out: CudaBuffer, n: u64, channels: u64, eps: f32)
+    fails { bloody.gpu_hal.ComputeError }
+{
+    if !(eps > 0.0) { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    require_span(a, n, 4)?
+    require_span(out, n, 4)?
+    distinct(out, [w.dptr])?
+    require_span(w, channels, 4)?
+}
+
+pub fn CudaModule.layer_norm_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, w: CudaBuffer,
+    bias: CudaBuffer, out: CudaBuffer, rows: u64, width: u64, eps: f32)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    norm_shape(a, w, out, extent([rows, width])?, width, eps)?
+    distinct(out, [bias.dptr])?
+    require_span(bias, width, 4)?
+    dispatch(m, s, .LayerNormF32, rows, [a.dptr, w.dptr, bias.dptr, out.dptr, width, eps.to_bits().to_u64()])?
+}
+
+pub fn CudaModule.rms_norm_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, w: CudaBuffer,
+    out: CudaBuffer, rows: u64, width: u64, eps: f32)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    norm_shape(a, w, out, extent([rows, width])?, width, eps)?
+    dispatch(m, s, .RmsNormF32, rows, [a.dptr, w.dptr, out.dptr, width, eps.to_bits().to_u64()])?
+}
+
+pub fn CudaModule.group_norm_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, w: CudaBuffer,
+    bias: CudaBuffer, out: CudaBuffer, batches: u64, channels: u64, spatial: u64, groups: u64, eps: f32)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    if groups == 0 || channels % groups != 0 { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    norm_shape(a, w, out, extent([batches, channels, spatial])?, channels, eps)?
+    distinct(out, [bias.dptr])?
+    require_span(bias, channels, 4)?
+    dispatch(m, s, .GroupNormF32, batches * groups,
+        [a.dptr, w.dptr, bias.dptr, out.dptr, channels / groups * spatial, channels, spatial, eps.to_bits().to_u64()])?
+}
+
+pub fn CudaModule.softmax_last_dim_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer,
+    rows: u64, width: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let n = extent([rows, width])?
+    require_span(a, n, 4)?
+    require_span(out, n, 4)?
+    dispatch(m, s, .SoftmaxLastDimF32, rows, [a.dptr, out.dptr, width])?
+}
+
+pub fn CudaModule.sdpa_f32(m: CudaModule, s: CudaStream, q: CudaBuffer, k: CudaBuffer, v: CudaBuffer,
+    out: CudaBuffer, batch_heads: u64, queries: u64, keys: u64, depth: u64, causal: bool)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let nq = extent([batch_heads, queries, depth])?
+    let nk = extent([batch_heads, keys, depth])?
+    distinct(out, [q.dptr, k.dptr, v.dptr])?
+    require_span(q, nq, 4)?
+    require_span(out, nq, 4)?
+    require_span(k, nk, 4)?
+    require_span(v, nk, 4)?
+    dispatch(m, s, .SdpaF32, batch_heads * queries * ((depth + 127) / 128),
+        [q.dptr, k.dptr, v.dptr, out.dptr, queries, keys, depth, flag(causal)])?
+}
+
+pub struct Conv2d {
+    pub batches: u64
+    pub inputs: u64
+    pub height: u64
+    pub width: u64
+    pub outputs: u64
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride: u64
+    pub padding: u64
+}
+
+pub fn Conv2d.output_size(c: Conv2d) -> (u64, u64) fails { bloody.gpu_hal.ComputeError } {
+    let _ = extent([c.batches, c.inputs, c.height, c.width])?
+    let _ = extent([c.outputs, c.inputs, c.kernel_h, c.kernel_w])?
+    if c.stride == 0 || c.stride > 2_147_483_647 || c.padding > 1_073_741_823 {
+        fail bloody.gpu_hal.ComputeError.InvalidShape
+    }
+    let h = c.height + 2 * c.padding
+    let w = c.width + 2 * c.padding
+    if h < c.kernel_h || w < c.kernel_w { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    ((h - c.kernel_h) / c.stride + 1, (w - c.kernel_w) / c.stride + 1)
+}
+
+pub fn CudaModule.conv2d_nchw_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, w: CudaBuffer,
+    bias: CudaBuffer, out: CudaBuffer, c: Conv2d, use_bias: bool)
+    needs { CudaSys } fails { bloody.gpu_hal.ComputeError }
+{
+    let (oh, ow) = c.output_size()?
+    let n = extent([c.batches, c.outputs, oh, ow])?
+    require_span(a, c.batches * c.inputs * c.height * c.width, 4)?
+    require_span(w, c.outputs * c.inputs * c.kernel_h * c.kernel_w, 4)?
+    require_span(out, n, 4)?
+    if use_bias { require_span(bias, c.outputs, 4)? }
+    let ptr = if use_bias { bias.dptr } else { 0u64 }
+    distinct(out, [a.dptr, w.dptr, ptr])?
+    dispatch(m, s, .Conv2dNchwF32, (n + 255) / 256, [a.dptr, w.dptr, ptr, out.dptr, n,
+        c.inputs, c.height, c.width, c.outputs, c.kernel_h, c.kernel_w, oh, ow, c.stride, c.padding])?
+}
+
+priv fn resize(m: CudaModule, s: CudaStream, op: P0Op, a: CudaBuffer, out: CudaBuffer,
+    planes: u64, h: u64, w: u64, oh: u64, ow: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    distinct(out, [a.dptr])?
+    let n = extent([planes, oh, ow])?
+    require_span(a, extent([planes, h, w])?, 4)?
+    require_span(out, n, 4)?
+    dispatch(m, s, op, (n + 255) / 256, [a.dptr, out.dptr, n, h, w, oh, ow])?
+}
+
+pub fn CudaModule.upsample_nearest_2d_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer,
+    planes: u64, h: u64, w: u64, oh: u64, ow: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    resize(m, s, .UpsampleNearest2dF32, a, out, planes, h, w, oh, ow)?
+}
+
+pub fn CudaModule.upsample_bilinear_2d_f32(m: CudaModule, s: CudaStream, a: CudaBuffer, out: CudaBuffer,
+    planes: u64, h: u64, w: u64, oh: u64, ow: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    resize(m, s, .UpsampleBilinear2dF32, a, out, planes, h, w, oh, ow)?
+}
+
+/// IDs are packed u32. Out-of-range IDs gather a row of zeros.
+pub fn CudaModule.embedding_gather_f32(m: CudaModule, s: CudaStream, table: CudaBuffer, ids: CudaBuffer,
+    out: CudaBuffer, tokens: u64, vocab: u64, width: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    distinct(out, [table.dptr, ids.dptr])?
+    let n = extent([tokens, width])?
+    require_span(table, extent([vocab, width])?, 4)?
+    require_span(ids, tokens, 4)?
+    require_span(out, n, 4)?
+    dispatch(m, s, .EmbeddingGatherF32, (n + 255) / 256, [table.dptr, ids.dptr, out.dptr, n, vocab, width])?
+}
