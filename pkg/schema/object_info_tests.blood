@@ -1,0 +1,82 @@
+namespace bloody.schema
+
+test "Tier 0 object_info round trips through the JSON DOM" {
+    let catalog = tier0_catalog(Tier0Files { checkpoints: ["m.safetensors"], images: ["input.png"] })?
+    let value = object_info(catalog)
+    let root = std.json.decode<std.json.Value>(value.encode())?
+    assert root == value
+    assert root.len() == 15
+    let ids: Vec<str> = ["CheckpointLoaderSimple", "UNETLoader", "CLIPLoader", "VAELoader",
+        "LoraLoader", "CLIPTextEncode", "EmptyLatentImage", "KSampler", "KSamplerAdvanced",
+        "SamplerCustomAdvanced", "VAEDecode", "VAEEncode", "LoadImage", "SaveImage", "PreviewImage"]
+    for id in ids {
+        let n = root.get(id)?
+        assert n.get("name")?.as_str() == .Some(id.clone())
+        assert n.get("is_input_list")? == .Bool(false)
+        assert n.get("output")?.len() == n.get("output_is_list")?.len()
+        assert n.get("output")?.len() == n.get("output_name")?.len()
+        assert n.get("input_order")?.get("required")?.len() == n.get("input")?.get("required")?.len()
+    }
+    let sampler = root.get("KSampler")?
+    assert sampler.get("python_module")? == .Str("nodes")
+    assert sampler.get("input_order")?.get("required")?.encode() ==
+        r#"["model","seed","steps","cfg","sampler_name","scheduler","positive","negative","latent_image","denoise"]"#
+    let required = sampler.get("input")?.get("required")?
+    assert required.get("seed")?.at(1)?.get("max")?.as_u64() == .Some(18446744073709551615)
+    assert required.get("cfg")?.at(1)?.get("round")?.as_f64() == .Some(0.01)
+    assert required.get("sampler_name")?.at(0)?.len() == 46
+    assert required.get("scheduler")?.at(0)?.len() == 9
+    assert sampler.get("output_is_list")?.encode() == "[false]"
+    assert sampler.get_view("deprecated") is .None
+    let custom = root.get("SamplerCustomAdvanced")?
+    assert custom.get("python_module")? == .Str("comfy_extras.nodes_custom_sampler")
+    assert custom.get("output_tooltips")?.encode() == "[null,null]"
+    assert custom.get("input")?.get("required")?.get("noise")?.encode() == r#"["NOISE",{}]"#
+    assert custom.get("experimental")? == .Bool(false)
+    assert custom.get("output_matchtypes")?.is_null()
+    let save = root.get("SaveImage")?
+    assert save.get("output_node")? == .Bool(true)
+    assert save.get("input")?.get("hidden")?.get("extra_pnginfo")? == .Str("EXTRA_PNGINFO")
+    assert root.get("CLIPLoader")?.get("input_order")?.get("optional")?.encode() == r#"["device"]"#
+    let image = root.get("LoadImage")?.get("input")?.get("required")?.get("image")?
+    assert image.at(0)?.at(0)? == .Str("input.png")
+    assert image.at(1)?.get("image_upload")? == .Bool(true)
+    let ckpt = root.get("CheckpointLoaderSimple")?.get("input")?.get("required")?.get("ckpt_name")?
+    assert ckpt.at(0)?.at(0)? == .Str("m.safetensors")
+}
+
+test "builder projects V3 port metadata and aligned match templates" {
+    let b = node.SchemaBuilder.new("Foo", "test")
+    b.schema.flags.is_input_list = true
+    let t = SocketType.MatchType { template_id: "T", allowed_types: "IMAGE,MASK" }
+    b.input(InputSpec { name: "x", socket_type: t.clone(), lazy: true, raw_link: true, force_input: true })
+    b.output(OutputSpec { socket_type: .Int })
+    b.output(OutputSpec { socket_type: t.clone(), name: "selected", is_list: true })
+    let n = node.SchemaBuilder.build(move b)
+    let info = node_info(n)
+    assert info.get("is_input_list")? == .Bool(true)
+    assert info.get("output_is_list")?.encode() == "[false,true]"
+    assert info.get("output_matchtypes")?.encode() == r#"[null,"T"]"#
+    let x = info.get("input")?.get("required")?.get("x")?
+    assert x.at(0)? == .Str("COMFY_MATCHTYPE_V3")
+    assert x.at(1)?.get("template")?.get("allowed_types")? == .Str("IMAGE,MASK")
+    assert x.at(1)?.get("forceInput")? == .Bool(true)
+    assert x.at(1)?.get("rawLink")? == .Bool(true)
+    assert x.at(1)?.get("lazy")? == .Bool(true)
+}
+
+test "snapshot refuses duplicate ids" {
+    let nodes: Vec<NodeSchema> = [NodeSchema { id: "a" }, NodeSchema { id: "a" }]
+    let result = try snapshot(move nodes)
+    assert result.is_err()
+}
+
+test "V3 hidden API and output fields are added once" {
+    let n = NodeSchema { id: "sink", flags: NodeFlags { api_node: true, output_node: true },
+        inputs: [InputSpec { name: "prompt", section: .Hidden, socket_type: .Hidden(.Prompt) }] }
+    let info = node_info(n)
+    let hidden = info.get("input")?.get("hidden")?
+    assert hidden.len() == 5
+    assert hidden.get("auth_token_comfy_org")?.at(0)? == .Str("AUTH_TOKEN_COMFY_ORG")
+    assert info.get("input_order")?.get("hidden")?.len() == 5
+}

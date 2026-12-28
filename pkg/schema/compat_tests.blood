@@ -1,0 +1,73 @@
+namespace bloody.schema
+
+test "socket names and nonempty union intersection" {
+    let tags: Vec<str> = ["MODEL", "CLIP", "VAE", "CONDITIONING", "LATENT", "IMAGE", "MASK",
+        "NOISE", "GUIDER", "SAMPLER", "SIGMAS", "INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "EXT"]
+    for tag in tags {
+        assert socket(tag).wire_name() == tag
+        assert compatible(socket(tag), .Any)
+        assert compatible(.Any, socket(tag))
+        assert compatible(socket(tag), socket(tag))
+    }
+    assert compatible(socket("IMAGE, MASK"), socket("MASK,EXT"))
+    assert !compatible(socket("IMAGE,MASK"), socket("MODEL,CLIP"))
+    assert !compatible(socket("IMAGE,"), socket(",MASK"))
+    assert !compatible(.Combo, .String)
+}
+
+test "match templates narrow across links and reject conflicts without changing the binding" {
+    let p = InputSpec { name: "a", socket_type: .MatchType { template_id: "T", allowed_types: "IMAGE,MASK" } }
+    let b = Bindings {}
+    validate_link(mut b, p, .Any)?
+    validate_link(mut b, p, socket("MASK,MODEL"))?
+    assert b.resolve("T") == .Some(.Mask)
+    let conflict = try validate_link(mut b, p, .Image)
+    assert conflict.error()?.code == "return_type_mismatch"
+    assert b.resolve("T") == .Some(.Mask)
+    assert b.resolve("U") is .None
+}
+
+test "input validation distinguishes absence links and wrapped list literals" {
+    let n = NodeSchema { id: "Test", inputs: [
+        InputSpec { name: "data", socket_type: .Custom("ITEMS") },
+        InputSpec { name: "label", socket_type: .String, section: .Optional },
+        InputSpec { name: "prompt", socket_type: .Hidden(.Prompt), section: .Hidden }
+    ] }
+    let missing = try validate_inputs(n, std.json.Value.parse("{}")?)
+    assert missing.error()?.code == "required_input_missing"
+    assert missing.error()?.input_name == "data"
+    let args = std.json.Value.parse(r#"{"data":{"__value__":["12",0]}}"#)?
+    validate_inputs(n, args)?
+    assert !is_link(args.get("data")?)
+    assert wrapped_list(args.get("data")?) is .Some(_)
+    assert is_link(std.json.Value.parse(r#"["12",0]"#)?)
+    assert !is_link(std.json.Value.parse(r#"["12",-1]"#)?)
+    validate_inputs(n, std.json.Value.parse(r#"{"data":["12",0]}"#)?)?
+}
+
+test "numeric bounds types and combo membership" {
+    let cat = tier0_catalog(Tier0Files {})?
+    let n = cat.lookup("KSampler")
+    assert n is .Some(_)
+    if n is .Some(s) {
+        validate_literal(s.inputs[1], std.json.Value.from_u64(18446744073709551615))?
+        validate_literal(s.inputs[2], std.json.Value.from_u64(1))?
+        let low = try validate_literal(s.inputs[2], std.json.Value.from_u64(0))
+        assert low.error()?.code == "value_smaller_than_min"
+        let high = try validate_literal(s.inputs[3], std.json.Value.from_f64(100.01))
+        assert high.error()?.code == "value_bigger_than_max"
+        let bad = try validate_literal(s.inputs[2], .Str("bad"))
+        assert bad.error()?.code == "invalid_input_type"
+        validate_literal(s.inputs[4], .Str("euler"))?
+        let unknown = try validate_literal(s.inputs[4], .Str("missing"))
+        assert unknown.error()?.code == "value_not_in_list"
+    }
+}
+
+test "wrapped multiselect validates every member and never becomes a link" {
+    let p = InputSpec { name: "items", socket_type: .Combo,
+        widget: .Some(WidgetMeta { options: ["a", "b"], multiselect: true }) }
+    validate_literal(p, std.json.Value.parse(r#"{"__value__":["a","b"]}"#)?)?
+    let bad = try validate_literal(p, std.json.Value.parse(r#"{"__value__":["a",0]}"#)?)
+    assert bad.error()?.code == "value_not_in_list"
+}

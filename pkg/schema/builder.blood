@@ -1,0 +1,21 @@
+namespace node
+
+pub struct SchemaBuilder {
+    pub schema: bloody.schema.NodeSchema
+}
+
+pub fn SchemaBuilder.new(id: str, category: str) -> SchemaBuilder {
+    SchemaBuilder { schema: bloody.schema.NodeSchema { id: id.clone(), display_name: id.clone(), category: category.clone() } }
+}
+
+pub fn SchemaBuilder.input(mut b: SchemaBuilder, move spec: bloody.schema.InputSpec) {
+    b.schema.inputs.push(move spec)
+}
+
+pub fn SchemaBuilder.output(mut b: SchemaBuilder, move spec: bloody.schema.OutputSpec) {
+    b.schema.outputs.push(move spec)
+}
+
+pub fn SchemaBuilder.build(move b: SchemaBuilder) -> bloody.schema.NodeSchema {
+    b.schema
+}

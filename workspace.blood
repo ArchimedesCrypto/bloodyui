@@ -3,11 +3,12 @@ Workspace {
     members: [
         "apps/cli"
         "pkg/core"
-        "pkg/storage"
         "pkg/gpu_hal"
         "pkg/gpu_cuda"
         "pkg/tensor"
         "pkg/weights"
+        "pkg/schema"
+        "pkg/storage"
         "pkg/verify_models"
     ]
 }

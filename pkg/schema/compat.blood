@@ -1,0 +1,138 @@
+namespace bloody.schema
+
+/// Validation is per node. Bindings narrow as more links constrain a template.
+pub struct Bindings {
+    priv allowed: Map<str, str> = []
+}
+
+pub struct ValidationError {
+    pub code: str
+    pub input_name: str
+}
+
+priv fn problem(p: InputSpec, code: str) -> ValidationError {
+    ValidationError { code: code.clone(), input_name: p.name.clone() }
+}
+
+priv fn domain(t: SocketType) -> str {
+    match t {
+        .MatchType { allowed_types, .. } => allowed_types.clone()
+        _ => t.wire_name()
+    }
+}
+
+priv fn intersect(a: str, b: str) -> str {
+    let left = a.split(",")
+    let right = b.split(",")
+    let result: Vec<str> = []
+    let seen: Set<str> = []
+    for x in left {
+        for y in right {
+            let l = x.trim()
+            let r = y.trim()
+            if l == "" || r == "" { continue }
+            if l == r || l == "*" || r == "*" {
+                let common = if l == "*" { r.clone() } else { l.clone() }
+                if seen.insert(common.clone()) { result.push(move common) }
+            }
+        }
+    }
+    std.text.join(result, ",")
+}
+
+pub fn compatible(a: SocketType, b: SocketType) -> bool {
+    intersect(domain(a), domain(b)) != ""
+}
+
+pub fn Bindings.resolve(b: Bindings, id: str) -> Option<SocketType> {
+    let .Some(names) = b.allowed.get_cloned(id) else { return .None }
+    .Some(socket(names))
+}
+
+/// Resolve upstream templates in their own node scope before validating this link.
+pub fn validate_link(mut b: Bindings, p: InputSpec, upstream: SocketType) fails { ValidationError } {
+    let common = intersect(domain(p.socket_type), domain(upstream))
+    if p.socket_type is .MatchType { template_id, .. } {
+        if b.allowed.get_cloned(template_id) is .Some(old) {
+            common = intersect(old, common)
+        }
+        if common != "" { b.allowed.insert(template_id.clone(), common.clone()) }
+    }
+    if common == "" { fail problem(p, "return_type_mismatch") }
+}
+
+pub fn wrapped_list(v: std.json.Value) -> Option<std.json.Value> {
+    let .Some(items) = v.get_view("__value__") else { return .None }
+    if items.is_array() { return .Some(items.to_owned()) }
+    .None
+}
+
+pub fn is_link(v: std.json.Value) -> bool {
+    if !v.is_array() || v.len() != 2 { return false }
+    let .Some(id) = v.at_view(0) else { return false }
+    let .Some(slot) = v.at_view(1) else { return false }
+    id.is_str() && slot.as_u64() is .Some(_)
+}
+
+/// Avoid rounding adjacent large integers to the same f64.
+priv fn less(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_u64() is .Some(x) && b.as_u64() is .Some(y) { return x < y }
+    if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { return x < y }
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return x < y }
+    false
+}
+
+priv fn check_option(p: InputSpec, w: WidgetMeta, v: std.json.Value) fails { ValidationError } {
+    if v.as_str() is .Some(s) {
+        for option in w.options {
+            if s == option { return }
+        }
+    }
+    fail problem(p, "value_not_in_list")
+}
+
+pub fn validate_literal(p: InputSpec, v: std.json.Value) fails { ValidationError } {
+    if v.is_array() { fail problem(p, "invalid_input_type") }
+    if p.socket_type is .Combo && p.widget is .Some(w) {
+        if w.multiselect && wrapped_list(v) is .Some(items) {
+            for i in 0..items.len() {
+                if items.at_view(i) is .Some(item) { check_option(p, w, item)? }
+            }
+            return
+        }
+        check_option(p, w, v)?
+        return
+    }
+    let valid = match p.socket_type {
+        .Int => v.as_i64() is .Some(_) || v.as_u64() is .Some(_)
+        .Float => v.as_f64() is .Some(_)
+        .String | .Combo => v.is_str()
+        .Boolean => v.is_bool()
+        .Any | .Custom(_) => true
+        .MatchType { .. } | .Union(_) => {
+            let actual: SocketType = if v.is_bool() { .Boolean }
+                else if v.is_str() { .String }
+                else if v.as_i64() is .Some(_) || v.as_u64() is .Some(_) { .Int }
+                else if v.is_number() { .Float }
+                else { fail problem(p, "invalid_input_type") }
+            compatible(p.socket_type, actual)
+        }
+        _ => false
+    }
+    if !valid { fail problem(p, "invalid_input_type") }
+    let .Some(w) = p.widget else { return }
+    if w.min is .Some(minimum) && less(v, minimum) { fail problem(p, "value_smaller_than_min") }
+    if w.max is .Some(maximum) && less(maximum, v) { fail problem(p, "value_bigger_than_max") }
+}
+
+/// Links are checked separately by validate_link once the graph resolves their source.
+pub fn validate_inputs(n: NodeSchema, inputs: std.json.Value) fails { ValidationError } {
+    for p in n.inputs {
+        if p.section == .Hidden { continue }
+        if inputs.get_view(p.name) is .Some(value) {
+            if !is_link(value) { validate_literal(p, value)? }
+        } else if p.section == .Required {
+            fail problem(p, "required_input_missing")
+        }
+    }
+}

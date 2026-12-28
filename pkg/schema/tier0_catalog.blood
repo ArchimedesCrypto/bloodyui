@@ -1,0 +1,668 @@
+namespace bloody.schema
+
+/// File choices come from the host's inventory, already filtered and ordered.
+/// Include resolved approximate VAE names here. pixel_space is added below.
+pub struct Tier0Files {
+    pub checkpoints: Vec<str> = []
+    pub diffusion_models: Vec<str> = []
+    pub text_encoders: Vec<str> = []
+    pub vae: Vec<str> = []
+    pub loras: Vec<str> = []
+    pub images: Vec<str> = []
+}
+
+priv fn samplers() -> Vec<str> {
+    [
+        "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp", "heun",
+        "heunpp2", "exp_heun_2_x0", "exp_heun_2_x0_sde", "dpm_2", "dpm_2_ancestral",
+        "lms", "ab3", "dpm_fast", "dpm_adaptive", "dpmpp_2s_ancestral",
+        "dpmpp_2s_ancestral_cfg_pp", "dpmpp_sde", "dpmpp_sde_gpu", "dpmpp_2m", "dpmpp_2m_cfg_pp",
+        "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun", "dpmpp_2m_sde_heun_gpu", "dpmpp_3m_sde",
+        "dpmpp_3m_sde_gpu", "ddpm", "lcm", "ipndm", "ipndm_v",
+        "deis", "cfgpp_ud10_ab", "res_multistep", "res_multistep_cfg_pp", "res_multistep_ancestral",
+        "res_multistep_ancestral_cfg_pp", "gradient_estimation", "gradient_estimation_cfg_pp", "er_sde", "seeds_2",
+        "seeds_3", "sa_solver", "sa_solver_pece", "ddim", "uni_pc",
+        "uni_pc_bh2"
+    ]
+}
+
+priv fn schedulers() -> Vec<str> {
+    ["simple", "sgm_uniform", "karras", "exponential", "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal"]
+}
+
+priv fn describe_CheckpointLoaderSimple(files: Tier0Files) -> NodeSchema {
+    NodeSchema {
+        id: "CheckpointLoaderSimple",
+        legacy: true, display_name: "Load Checkpoint",
+        category: "model/loaders",
+        description: "Loads a diffusion model checkpoint, diffusion models are used to denoise latents.",
+        search_aliases: ["load model", "checkpoint", "model loader", "load checkpoint", "ckpt", "model"],
+        cache_policy: .External,
+        inputs: [
+            InputSpec {
+                name: "ckpt_name",
+                socket_type: .Combo,
+                tooltip: .Some("The name of the checkpoint (model) to load."),
+                widget: .Some(WidgetMeta {
+                    options: files.checkpoints.clone()
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Model, tooltip: .Some("The model used for denoising latents.") },
+            OutputSpec { socket_type: .Clip, tooltip: .Some("The CLIP model used for encoding text prompts.") },
+            OutputSpec { socket_type: .Vae, tooltip: .Some("The VAE model used for encoding and decoding images to and from latent space.") },
+        ]
+    }
+}
+
+priv fn describe_UNETLoader(files: Tier0Files) -> NodeSchema {
+    NodeSchema {
+        id: "UNETLoader",
+        legacy: true, display_name: "Load Diffusion Model",
+        category: "model/loaders",
+        cache_policy: .External,
+        inputs: [
+            InputSpec {
+                name: "unet_name",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: files.diffusion_models.clone()
+                })
+            },
+            InputSpec {
+                name: "weight_dtype",
+                socket_type: .Combo,
+                advanced: true,
+                widget: .Some(WidgetMeta {
+                    options: ["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"]
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Model },
+        ]
+    }
+}
+
+priv fn describe_CLIPLoader(files: Tier0Files) -> NodeSchema {
+    NodeSchema {
+        id: "CLIPLoader",
+        legacy: true, display_name: "Load CLIP",
+        category: "model/loaders",
+        description: "Recipes:\nsd: clip-l\nstable cascade: clip-g\nsd3: t5 xxl / clip-g / clip-l\nstable audio: t5 base\nmochi: t5 xxl\ncogvideox: t5 xxl (226-token padding)\ncosmos: old t5 xxl\nlumina2: gemma 2 2B\nwan: umt5 xxl\nhidream: llama-3.1 (Recommend) or t5\nomnigen2: qwen vl 2.5 3B\njoyimage: qwen3-vl 8B\nlens: gpt-oss-20b\npixeldit: gemma 2 2B elm\nminimax: MiniMax H3 Qwen3-VL or Music3 Qwen/RVQ\nflux3: qwen3-vl 4B\nfibo2: qwen3-vl 4B",
+        cache_policy: .External,
+        inputs: [
+            InputSpec {
+                name: "clip_name",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: files.text_encoders.clone()
+                })
+            },
+            InputSpec {
+                name: "type",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: clip_types()
+                })
+            },
+            InputSpec {
+                name: "device",
+                socket_type: .Combo,
+                section: .Optional,
+                advanced: true,
+                widget: .Some(WidgetMeta {
+                    options: ["default", "cpu"]
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Clip },
+        ]
+    }
+}
+
+priv fn describe_VAELoader(files: Tier0Files) -> NodeSchema {
+    let options = files.vae.clone()
+    options.push("pixel_space")
+    NodeSchema {
+        id: "VAELoader",
+        legacy: true, display_name: "Load VAE",
+        category: "model/loaders",
+        cache_policy: .External,
+        inputs: [
+            InputSpec {
+                name: "vae_name",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: options
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Vae },
+        ]
+    }
+}
+
+priv fn describe_LoraLoader(files: Tier0Files) -> NodeSchema {
+    NodeSchema {
+        id: "LoraLoader",
+        legacy: true, display_name: "Load LoRA (Model and CLIP)",
+        category: "model/loaders",
+        description: "This LoRA loader is used to modify both diffusion and CLIP models, altering the way in which latents are denoised such as applying styles. Multiple LoRA nodes can be linked together.",
+        search_aliases: ["lora", "load lora", "apply lora", "lora loader", "lora model"],
+        essentials_category: .Some("Image Generation"),
+        cache_policy: .External,
+        inputs: [
+            InputSpec {
+                name: "model",
+                socket_type: .Model,
+                tooltip: .Some("The diffusion model the LoRA will be applied to.")
+            },
+            InputSpec {
+                name: "clip",
+                socket_type: .Clip,
+                tooltip: .Some("The CLIP model the LoRA will be applied to.")
+            },
+            InputSpec {
+                name: "lora_name",
+                socket_type: .Combo,
+                tooltip: .Some("The name of the LoRA."),
+                widget: .Some(WidgetMeta {
+                    options: files.loras.clone()
+                })
+            },
+            InputSpec {
+                name: "strength_model",
+                socket_type: .Float,
+                tooltip: .Some("How strongly to modify the diffusion model. This value can be negative."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_f64(1.0)),
+                    min: .Some(std.json.Value.from_f64(-100.0)),
+                    max: .Some(std.json.Value.from_f64(100.0)),
+                    step: .Some(std.json.Value.from_f64(0.01))
+                })
+            },
+            InputSpec {
+                name: "strength_clip",
+                socket_type: .Float,
+                tooltip: .Some("How strongly to modify the CLIP model. This value can be negative."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_f64(1.0)),
+                    min: .Some(std.json.Value.from_f64(-100.0)),
+                    max: .Some(std.json.Value.from_f64(100.0)),
+                    step: .Some(std.json.Value.from_f64(0.01))
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Model, tooltip: .Some("The modified diffusion model.") },
+            OutputSpec { socket_type: .Clip, tooltip: .Some("The modified CLIP model.") },
+        ]
+    }
+}
+
+priv fn describe_CLIPTextEncode() -> NodeSchema {
+    NodeSchema {
+        id: "CLIPTextEncode",
+        legacy: true, display_name: "CLIP Text Encode (Prompt)",
+        category: "model/conditioning",
+        description: "Encodes a text prompt using a CLIP model into an embedding that can be used to guide the diffusion model towards generating specific images.",
+        search_aliases: ["text", "prompt", "text prompt", "positive prompt", "negative prompt", "encode text", "text encoder", "encode prompt"],
+        cache_policy: .Pure,
+        inputs: [
+            InputSpec {
+                name: "text",
+                socket_type: .String,
+                tooltip: .Some("The text to be encoded."),
+                widget: .Some(WidgetMeta {
+                    multiline: true,
+                    dynamic_prompts: true
+                })
+            },
+            InputSpec {
+                name: "clip",
+                socket_type: .Clip,
+                tooltip: .Some("The CLIP model used for encoding the text.")
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Conditioning, tooltip: .Some("A conditioning containing the embedded text used to guide the diffusion model.") },
+        ]
+    }
+}
+
+priv fn describe_EmptyLatentImage() -> NodeSchema {
+    NodeSchema {
+        id: "EmptyLatentImage",
+        legacy: true, display_name: "Empty Latent Image",
+        category: "model/latent",
+        description: "Create a new batch of empty latent images to be denoised via sampling.",
+        search_aliases: ["empty", "empty latent", "new latent", "create latent", "blank latent", "blank"],
+        cache_policy: .Pure,
+        inputs: [
+            InputSpec {
+                name: "width",
+                socket_type: .Int,
+                tooltip: .Some("The width of the latent images in pixels."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(1024)),
+                    min: .Some(std.json.Value.from_u64(16)),
+                    max: .Some(std.json.Value.from_u64(16384)),
+                    step: .Some(std.json.Value.from_u64(8))
+                })
+            },
+            InputSpec {
+                name: "height",
+                socket_type: .Int,
+                tooltip: .Some("The height of the latent images in pixels."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(1024)),
+                    min: .Some(std.json.Value.from_u64(16)),
+                    max: .Some(std.json.Value.from_u64(16384)),
+                    step: .Some(std.json.Value.from_u64(8))
+                })
+            },
+            InputSpec {
+                name: "batch_size",
+                socket_type: .Int,
+                tooltip: .Some("The number of latent images in the batch."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(1)),
+                    min: .Some(std.json.Value.from_u64(1)),
+                    max: .Some(std.json.Value.from_u64(4096))
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Latent, tooltip: .Some("The empty latent image batch.") },
+        ]
+    }
+}
+
+priv fn describe_KSampler() -> NodeSchema {
+    NodeSchema {
+        id: "KSampler",
+        legacy: true, display_name: "KSampler",
+        category: "model/sampling",
+        description: "Uses the provided model, positive and negative conditioning to denoise the latent image.",
+        search_aliases: ["sampler", "sample", "generate", "denoise", "diffuse", "txt2img", "img2img"],
+        cache_policy: .Seeded,
+        inputs: [
+            InputSpec {
+                name: "model",
+                socket_type: .Model,
+                tooltip: .Some("The model used for denoising the input latent.")
+            },
+            InputSpec {
+                name: "seed",
+                socket_type: .Int,
+                tooltip: .Some("The random seed used for creating the noise."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(0)),
+                    min: .Some(std.json.Value.from_u64(0)),
+                    max: .Some(std.json.Value.from_u64(18446744073709551615)),
+                    control_after_generate: true
+                })
+            },
+            InputSpec {
+                name: "steps",
+                socket_type: .Int,
+                tooltip: .Some("The number of steps used in the denoising process."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(20)),
+                    min: .Some(std.json.Value.from_u64(1)),
+                    max: .Some(std.json.Value.from_u64(10000))
+                })
+            },
+            InputSpec {
+                name: "cfg",
+                socket_type: .Float,
+                tooltip: .Some("The Classifier-Free Guidance scale balances creativity and adherence to the prompt. Higher values result in images more closely matching the prompt however too high values will negatively impact quality."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_f64(8.0)),
+                    min: .Some(std.json.Value.from_f64(0.0)),
+                    max: .Some(std.json.Value.from_f64(100.0)),
+                    step: .Some(std.json.Value.from_f64(0.1)),
+                    round: .Some(0.01)
+                })
+            },
+            InputSpec {
+                name: "sampler_name",
+                socket_type: .Combo,
+                tooltip: .Some("The algorithm used when sampling, this can affect the quality, speed, and style of the generated output."),
+                widget: .Some(WidgetMeta {
+                    options: samplers()
+                })
+            },
+            InputSpec {
+                name: "scheduler",
+                socket_type: .Combo,
+                tooltip: .Some("The scheduler controls how noise is gradually removed to form the image."),
+                widget: .Some(WidgetMeta {
+                    options: schedulers()
+                })
+            },
+            InputSpec {
+                name: "positive",
+                socket_type: .Conditioning,
+                tooltip: .Some("The conditioning describing the attributes you want to include in the image.")
+            },
+            InputSpec {
+                name: "negative",
+                socket_type: .Conditioning,
+                tooltip: .Some("The conditioning describing the attributes you want to exclude from the image.")
+            },
+            InputSpec {
+                name: "latent_image",
+                socket_type: .Latent,
+                tooltip: .Some("The latent image to denoise.")
+            },
+            InputSpec {
+                name: "denoise",
+                socket_type: .Float,
+                tooltip: .Some("The amount of denoising applied, lower values will maintain the structure of the initial image allowing for image to image sampling."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_f64(1.0)),
+                    min: .Some(std.json.Value.from_f64(0.0)),
+                    max: .Some(std.json.Value.from_f64(1.0)),
+                    step: .Some(std.json.Value.from_f64(0.01))
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Latent, tooltip: .Some("The denoised latent.") },
+        ]
+    }
+}
+
+priv fn describe_KSamplerAdvanced() -> NodeSchema {
+    NodeSchema {
+        id: "KSamplerAdvanced",
+        legacy: true, display_name: "KSampler (Advanced)",
+        category: "model/sampling",
+        cache_policy: .Seeded,
+        inputs: [
+            InputSpec { name: "model", socket_type: .Model },
+            InputSpec {
+                name: "add_noise",
+                socket_type: .Combo,
+                advanced: true,
+                widget: .Some(WidgetMeta {
+                    options: ["enable", "disable"]
+                })
+            },
+            InputSpec {
+                name: "noise_seed",
+                socket_type: .Int,
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(0)),
+                    min: .Some(std.json.Value.from_u64(0)),
+                    max: .Some(std.json.Value.from_u64(18446744073709551615)),
+                    control_after_generate: true
+                })
+            },
+            InputSpec {
+                name: "steps",
+                socket_type: .Int,
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(20)),
+                    min: .Some(std.json.Value.from_u64(1)),
+                    max: .Some(std.json.Value.from_u64(10000))
+                })
+            },
+            InputSpec {
+                name: "cfg",
+                socket_type: .Float,
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_f64(8.0)),
+                    min: .Some(std.json.Value.from_f64(0.0)),
+                    max: .Some(std.json.Value.from_f64(100.0)),
+                    step: .Some(std.json.Value.from_f64(0.1)),
+                    round: .Some(0.01)
+                })
+            },
+            InputSpec {
+                name: "sampler_name",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: samplers()
+                })
+            },
+            InputSpec {
+                name: "scheduler",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: schedulers()
+                })
+            },
+            InputSpec { name: "positive", socket_type: .Conditioning },
+            InputSpec { name: "negative", socket_type: .Conditioning },
+            InputSpec { name: "latent_image", socket_type: .Latent },
+            InputSpec {
+                name: "start_at_step",
+                socket_type: .Int,
+                advanced: true,
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(0)),
+                    min: .Some(std.json.Value.from_u64(0)),
+                    max: .Some(std.json.Value.from_u64(10000))
+                })
+            },
+            InputSpec {
+                name: "end_at_step",
+                socket_type: .Int,
+                advanced: true,
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(std.json.Value.from_u64(10000)),
+                    min: .Some(std.json.Value.from_u64(0)),
+                    max: .Some(std.json.Value.from_u64(10000))
+                })
+            },
+            InputSpec {
+                name: "return_with_leftover_noise",
+                socket_type: .Combo,
+                advanced: true,
+                widget: .Some(WidgetMeta {
+                    options: ["disable", "enable"]
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Latent },
+        ]
+    }
+}
+
+priv fn describe_SamplerCustomAdvanced() -> NodeSchema {
+    NodeSchema {
+        id: "SamplerCustomAdvanced",
+        python_module: "comfy_extras.nodes_custom_sampler",
+        category: "model/sampling/custom",
+        cache_policy: .Seeded,
+        inputs: [
+            InputSpec { name: "noise", socket_type: .Noise },
+            InputSpec { name: "guider", socket_type: .Guider },
+            InputSpec { name: "sampler", socket_type: .Sampler },
+            InputSpec { name: "sigmas", socket_type: .Sigmas },
+            InputSpec { name: "latent_image", socket_type: .Latent },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Latent, name: "output" },
+            OutputSpec { socket_type: .Latent, name: "denoised_output" },
+        ]
+    }
+}
+
+priv fn describe_VAEDecode() -> NodeSchema {
+    NodeSchema {
+        id: "VAEDecode",
+        legacy: true, display_name: "VAE Decode",
+        category: "model/latent",
+        description: "Decodes latent images back into pixel space images.",
+        search_aliases: ["decode", "decode latent", "latent to image", "render latent"],
+        cache_policy: .Pure,
+        inputs: [
+            InputSpec {
+                name: "samples",
+                socket_type: .Latent,
+                tooltip: .Some("The latent to be decoded.")
+            },
+            InputSpec {
+                name: "vae",
+                socket_type: .Vae,
+                tooltip: .Some("The VAE model used for decoding the latent.")
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Image, tooltip: .Some("The decoded image.") },
+        ]
+    }
+}
+
+priv fn describe_VAEEncode() -> NodeSchema {
+    NodeSchema {
+        id: "VAEEncode",
+        legacy: true, display_name: "VAE Encode",
+        category: "model/latent",
+        search_aliases: ["encode", "encode image", "image to latent"],
+        cache_policy: .Pure,
+        inputs: [
+            InputSpec { name: "pixels", socket_type: .Image },
+            InputSpec { name: "vae", socket_type: .Vae },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Latent },
+        ]
+    }
+}
+
+priv fn describe_LoadImage(files: Tier0Files) -> NodeSchema {
+    NodeSchema {
+        id: "LoadImage",
+        legacy: true, display_name: "Load Image",
+        category: "image",
+        search_aliases: ["load image", "open image", "import image", "image input", "upload image", "read image", "image loader"],
+        essentials_category: .Some("Basics"),
+        cache_policy: .External,
+        inputs: [
+            InputSpec {
+                name: "image",
+                socket_type: .Combo,
+                widget: .Some(WidgetMeta {
+                    options: files.images.clone(),
+                    image_upload: true
+                })
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Image },
+            OutputSpec { socket_type: .Mask },
+        ]
+    }
+}
+
+priv fn describe_SaveImage() -> NodeSchema {
+    NodeSchema {
+        id: "SaveImage",
+        legacy: true, display_name: "Save Image",
+        category: "image",
+        description: "Saves the input images to your ComfyUI output directory.",
+        search_aliases: ["save", "save image", "export image", "output image", "write image", "download"],
+        essentials_category: .Some("Basics"),
+        cache_policy: .Effectful,
+        flags: NodeFlags { output_node: true },
+        inputs: [
+            InputSpec {
+                name: "images",
+                socket_type: .Image,
+                tooltip: .Some("The images to save.")
+            },
+            InputSpec {
+                name: "filename_prefix",
+                socket_type: .String,
+                tooltip: .Some("The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."),
+                widget: .Some(WidgetMeta {
+                    default_value: .Some(.Str("ComfyUI"))
+                })
+            },
+            InputSpec {
+                name: "prompt",
+                socket_type: .Hidden(.Prompt),
+                section: .Hidden
+            },
+            InputSpec {
+                name: "extra_pnginfo",
+                socket_type: .Hidden(.ExtraPngInfo),
+                section: .Hidden
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Image, name: "images" },
+        ]
+    }
+}
+
+priv fn describe_PreviewImage() -> NodeSchema {
+    NodeSchema {
+        id: "PreviewImage",
+        legacy: true, display_name: "Preview Image",
+        category: "image",
+        description: "Preview the images without saving them to the ComfyUI output directory.",
+        search_aliases: ["preview", "preview image", "show image", "view image", "display image", "image viewer"],
+        essentials_category: .Some("Basics"),
+        cache_policy: .Effectful,
+        flags: NodeFlags { output_node: true },
+        inputs: [
+            InputSpec { name: "images", socket_type: .Image },
+            InputSpec {
+                name: "prompt",
+                socket_type: .Hidden(.Prompt),
+                section: .Hidden
+            },
+            InputSpec {
+                name: "extra_pnginfo",
+                socket_type: .Hidden(.ExtraPngInfo),
+                section: .Hidden
+            },
+        ],
+        outputs: [
+            OutputSpec { socket_type: .Image, name: "images" },
+        ]
+    }
+}
+
+priv fn clip_types() -> Vec<str> {
+    [
+        "stable_diffusion", "stable_cascade", "sd3", "stable_audio", "mochi",
+        "ltxv", "pixart", "cosmos", "lumina2", "wan",
+        "hidream", "chroma", "ace", "omnigen2", "qwen_image",
+        "hunyuan_image", "flux2", "ovis", "longcat_image", "cogvideox",
+        "lens", "pixeldit", "ideogram4", "boogu", "krea2",
+        "joyimage", "mage", "minimax", "yue2", "flux3",
+        "moss_image", "fibo2", "pan2"
+    ]
+}
+
+pub fn tier0_catalog(files: Tier0Files) -> NodeRegistrySnapshot fails { DuplicateNode } {
+    let nodes: Vec<NodeSchema> = [
+        describe_CheckpointLoaderSimple(files),
+        describe_UNETLoader(files),
+        describe_CLIPLoader(files),
+        describe_VAELoader(files),
+        describe_LoraLoader(files),
+        describe_CLIPTextEncode(),
+        describe_EmptyLatentImage(),
+        describe_KSampler(),
+        describe_KSamplerAdvanced(),
+        describe_SamplerCustomAdvanced(),
+        describe_VAEDecode(),
+        describe_VAEEncode(),
+        describe_LoadImage(files),
+        describe_SaveImage(),
+        describe_PreviewImage()
+    ]
+    snapshot(move nodes)?
+}
