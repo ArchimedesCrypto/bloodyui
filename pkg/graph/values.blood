@@ -1,0 +1,76 @@
+namespace bloody.graph
+
+pub struct ExecutionBlocker { pub message: Option<str> = .None }
+
+pub enum RuntimeValue {
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Str(str)
+    Json(std.json.Value)
+    Bytes(Vec<u8>)
+    OpaqueHandle { kind: str, id: u64, gen: u64 }
+    Blocker(ExecutionBlocker)
+    None
+}
+
+pub struct ExecutionBlocked { pub message: str }
+
+pub struct MappedCall {
+    /// Each port contains one item in scalar mode, the full list in list mode.
+    pub inputs: Vec<Vec<RuntimeValue>> = []
+    pub blocker: Option<ExecutionBlocker> = .None
+}
+
+pub fn MappedCall.diagnostic(call: MappedCall) -> Option<ExecutionBlocked> {
+    if call.blocker is .Some(b) && b.message is .Some(msg) {
+        return .Some(ExecutionBlocked { message: msg.clone() })
+    }
+    .None
+}
+
+/// An empty scalar input has no last element to repeat. A source with no ports runs once.
+pub fn map_input_lists(inputs: Vec<Vec<RuntimeValue>>, is_input_list: bool) -> Vec<MappedCall> {
+    let count: u64 = 1
+    if !is_input_list {
+        for port in inputs {
+            if port.is_empty() { return [] }
+            if port.len() > count { count = port.len() }
+        }
+    }
+    let calls: Vec<MappedCall> = []
+    for i in 0..count {
+        let call = MappedCall {}
+        for port in inputs {
+            let items: Vec<RuntimeValue> = if is_input_list { port.clone() }
+                else if i < port.len() { [port[i].clone()] }
+                else { [port[port.len() - 1].clone()] }
+            for item in items {
+                if item is .Blocker(b) && call.blocker is .None { call.blocker = .Some(b.clone()) }
+            }
+            call.inputs.push(move items)
+        }
+        calls.push(move call)
+    }
+    calls
+}
+
+/// Results are indexed by invocation then output slot. Blocked invocations need no results.
+pub fn collect_outputs(calls: Vec<MappedCall>, results: Vec<Vec<Vec<RuntimeValue>>>,
+    output_is_list: Vec<bool>) -> Vec<Vec<RuntimeValue>> fails { Error } {
+    if results.len() != calls.len() { fail problem("call_count") }
+    let outputs: Vec<Vec<RuntimeValue>> = []
+    for j in 0..output_is_list.len() { outputs.push([]) }
+    for i in 0..calls.len() {
+        if calls[i].blocker is .None && results[i].len() != outputs.len() { fail problem("output_count") }
+        for j in 0..outputs.len() {
+            if calls[i].blocker is .Some(b) {
+                outputs[j].push(.Blocker(b.clone()))
+            } else {
+                if !output_is_list[j] && results[i][j].len() != 1 { fail problem("scalar_output") }
+                for value in results[i][j] { outputs[j].push(value.clone()) }
+            }
+        }
+    }
+    outputs
+}

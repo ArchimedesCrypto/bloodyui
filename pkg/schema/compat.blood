@@ -136,3 +136,6 @@ pub fn validate_inputs(n: NodeSchema, inputs: std.json.Value) fails { Validation
         }
     }
 }
+
+/// Start a fresh template scope for one node.
+pub fn Bindings.new() -> Bindings { Bindings {} }

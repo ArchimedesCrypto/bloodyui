@@ -1,0 +1,99 @@
+namespace bloody.graph
+
+@derive(Copy)
+pub struct ExpansionLimits {
+    pub max_depth: u32 = 32
+    pub max_nodes: u64 = 10000
+}
+
+pub fn RunGraph.promote(mut run: RunGraph, index: NodeIndex, name: str) fails { Error } {
+    let i = index.to_u64()
+    if i >= run.plan.nodes.len() || run.completed.contains(i) { fail problem("invalid_node") }
+    let ports: Vec<str> = []
+    if run.promoted.get_cloned(i) is .Some(prior) { ports = prior.clone() }
+    for existing in ports {
+        if existing == name { fail problem("lazy_no_progress") }
+    }
+    for k in 0..run.plan.nodes[i].spec.inputs.len() {
+        let port = run.plan.nodes[i].spec.inputs[k].clone()
+        if port.name == name && port.lazy && run.plan.nodes[i].inputs[k] is .Link(o) {
+            let dep = o.node
+            run.plan.nodes[i].eager.push(dep)
+            ports.push(name.clone())
+            run.promoted.insert(i, move ports)
+            return
+        }
+    }
+    fail problem("invalid_lazy_port")
+}
+
+pub fn RunGraph.complete(mut run: RunGraph, index: NodeIndex, outputs: Vec<Vec<RuntimeValue>>) fails { Error } {
+    let i = index.to_u64()
+    if i >= run.plan.nodes.len() || run.completed.contains(i) { fail problem("invalid_node") }
+    if run.plan.nodes[index.to_u64()].spec.outputs.len() != outputs.len() { fail problem("output_count") }
+    run.completed.insert(i, outputs.clone())
+}
+
+/// Parent remains a join point for mapped calls. Each return adds a strong edge
+/// before cycle detection, including links back into an earlier expansion.
+pub fn RunGraph.expand(mut run: RunGraph, b: node.GraphBuilder, registry: bloody.schema.NodeRegistrySnapshot,
+    limits: ExpansionLimits) fails { Error } {
+    let .Some(parent) = run.plan.indices.get_cloned(b.parent) else { fail problem("invalid_node") }
+    let i = parent.to_u64()
+    let owner = run.plan.nodes[i].source.clone()
+    if !run.plan.nodes[i].spec.flags.enable_expand || run.completed.contains(i) ||
+        !run.plan.reachable.contains(i) { fail problem("invalid_expansion") }
+    if owner.depth >= limits.max_depth { fail problem("depth_limit") }
+    let base = run.plan.nodes.len()
+    if base + b.nodes.len() > limits.max_nodes { fail problem("node_limit") }
+    if b.returns.len() != run.plan.nodes[i].spec.outputs.len() { fail problem("output_count") }
+    let prefix = b.id("")
+    if run.returns.contains(prefix) { fail problem("duplicate_expansion") }
+    for node in b.nodes {
+        if !node.external_id.starts_with(prefix) || node.external_id == prefix || !node.inputs.is_object() {
+            fail problem("invalid_expansion")
+        }
+    }
+    let plan = run.plan.clone()
+    append_nodes(mut plan.nodes, mut plan.indices, b.nodes, registry, .Some(move owner))?
+    let links: Vec<OutputRef> = []
+    for link in b.returns {
+        let .Some(dep) = plan.indices.get_cloned(link.id) else { fail problem("bad_linked_input") }
+        if link.slot >= 65535 || link.slot >= plan.nodes[dep.to_u64()].spec.outputs.len() {
+            fail problem("bad_linked_input")
+        }
+        plan.nodes[i].eager.push(dep)
+        links.push(OutputRef { node: dep, slot: SocketIndex(link.slot.to_u16()) })
+    }
+    check_nodes(mut plan.nodes, base)
+    for j in 0..plan.nodes.len() {
+        if j < base && !run.plan.nodes[j].valid { continue }
+        if !plan.nodes[j].errors.is_empty() { fail problem(plan.nodes[j].errors[0].code) }
+    }
+    if !plan.nodes[i].valid { fail problem("invalid_expansion") }
+    for j in base..plan.nodes.len() {
+        if !plan.nodes[j].valid { fail problem("invalid_expansion") }
+        if plan.nodes[j].spec.flags.output_node { plan.roots.push(NodeIndex(j.to_u32())) }
+    }
+    for k in 0..links.len() {
+        let output = links[k]
+        let actual = plan.nodes[output.node.to_u64()].spec.outputs[output.slot.to_u64()].socket_type.clone()
+        if !bloody.schema.compatible(plan.nodes[i].spec.outputs[k].socket_type, actual) {
+            fail problem("return_type_mismatch")
+        }
+    }
+    plan.reachable = ancestors(plan.nodes, plan.roots)
+    run.returns.insert(move prefix, move links)
+    run.plan = move plan
+}
+
+/// Resolve a mapped invocation's return slots from completed producer lists.
+pub fn RunGraph.expanded_outputs(run: RunGraph, prefix: str) -> Vec<Vec<RuntimeValue>> fails { Error } {
+    let .Some(links) = run.returns.get_view(prefix) else { fail problem("unknown_expansion") }
+    let outputs: Vec<Vec<RuntimeValue>> = []
+    for link in links {
+        let .Some(slots) = run.completed.get_view(link.node.to_u64()) else { fail problem("pending_output") }
+        outputs.push(slots[link.slot.to_u64()].clone())
+    }
+    outputs
+}

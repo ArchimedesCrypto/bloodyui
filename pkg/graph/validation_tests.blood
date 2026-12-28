@@ -1,0 +1,112 @@
+namespace bloody.graph
+
+priv fn registry() -> bloody.schema.NodeRegistrySnapshot fails { bloody.schema.DuplicateNode } {
+    let input = bloody.schema.InputSpec { name: "x", socket_type: .Int }
+    let output = bloody.schema.OutputSpec { socket_type: .Int }
+    bloody.schema.snapshot([
+        bloody.schema.NodeSchema { id: "Pass", inputs: [input.clone()], outputs: [output.clone()],
+            flags: bloody.schema.NodeFlags { enable_expand: true } },
+        bloody.schema.NodeSchema { id: "Lazy", inputs: [
+            bloody.schema.InputSpec { name: "x", socket_type: .Int, lazy: true }
+        ], outputs: [output.clone()] },
+        bloody.schema.NodeSchema { id: "Text", outputs: [bloody.schema.OutputSpec { socket_type: .String }] },
+        bloody.schema.NodeSchema { id: "Out", inputs: [input.clone()],
+            flags: bloody.schema.NodeFlags { output_node: true } },
+        bloody.schema.NodeSchema { id: "StartLoop", outputs: [output.clone()] },
+        bloody.schema.NodeSchema { id: "EndLoop", inputs: [
+            bloody.schema.InputSpec { name: "flow", socket_type: .Int, raw_link: true }, input.clone()
+        ], outputs: [output.clone()] }
+    ])?
+}
+
+priv fn validate(json: str) -> ValidatedGraph fails { Error, bloody.schema.DuplicateNode } {
+    validate_prompt(decode_wire_prompt(json)?, registry()?)
+}
+
+test "graph: frozen sd15 API workflow resolves through Tier 0" {
+    provide { std.sys.Host } {
+        let json = std.sys.Fs.read_text("tests/parity/workflows/sd15_txt2img_api.json")?
+        let catalog = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {
+            checkpoints: ["v1-5-pruned-emaonly-fp16.safetensors"]
+        })?
+        let graph = validate_prompt(decode_wire_prompt(json)?, catalog)
+        assert graph.error is .None
+        assert graph.node_errors.len() == 0
+        let plan = execution_plan(graph)?
+        assert plan.reachable.len() == 7
+        assert plan.roots.len() == 1
+        assert plan.nodes[plan.roots[0].to_u64()].source.external_id == "9"
+    }
+}
+
+test "graph: raw links and wrapped list literals remain distinct" {
+    let p = bloody.schema.InputSpec { name: "x", socket_type: .Any }
+    let link = std.json.Value.parse(r#"{"x":["01",0]}"#)?
+    assert raw_input(link, p) is .Link(_)
+    p.raw_link = true
+    assert raw_input(link, p) is .RawLink(_)
+    assert raw_input(std.json.Value.parse(r#"{"x":{"__value__":["01",0]}}"#)?, p) is .WrappedList(_)
+    assert raw_input(std.json.Value.Null, p) is .Missing
+}
+
+test "graph: bad branches retain diagnostics and target selection intersects outputs" {
+    let json = r#"{"good":{"class_type":"Out","inputs":{"x":"7"}},"bad":{"class_type":"Out","inputs":{"x":["no",0]}}}"#
+    let g = validate(json)?
+    assert g.error is .None
+    assert g.roots.len() == 1
+    assert g.node_errors.get("bad")?[0].code == "bad_linked_input"
+    assert g.nodes[0].inputs[0] is .Literal(n) && n.as_u64() == .Some(7)
+    let targeted = validate("{\"prompt\":$json,\"partial_execution_targets\":[\"bad\"]}")?
+    assert targeted.error == .Some("prompt_outputs_failed_validation")
+    assert validate("{}")?.error == .Some("prompt_no_outputs")
+    let missing = validate(r#"{"a":{"class_type":"Unknown","inputs":{}},"b":{"class_type":"Out","inputs":{"x":1}}}"#)?
+    assert missing.error == .Some("missing_node_type")
+}
+
+test "graph: slot bounds socket types and cycles" {
+    let g = validate(r#"{"a":{"class_type":"Text","inputs":{}},"b":{"class_type":"Out","inputs":{"x":["a",1]}},"c":{"class_type":"Out","inputs":{"x":["a",0]}}}"#)?
+    assert g.node_errors.get("b")?[0].code == "bad_linked_input"
+    assert g.node_errors.get("c")?[0].code == "return_type_mismatch"
+    let cycle = validate(r#"{"a":{"class_type":"Pass","inputs":{"x":["b",0]}},"b":{"class_type":"Lazy","inputs":{"x":["a",0]}},"c":{"class_type":"Out","inputs":{"x":["a",0]}}}"#)?
+    assert cycle.error == .Some("prompt_outputs_failed_validation")
+    assert cycle.node_errors.get("b")?[0].code == "dependency_cycle"
+}
+
+test "graph: loop boundaries reject escapes and unmatched starts" {
+    let body = r#""s":{"class_type":"StartLoop","inputs":{}},"b":{"class_type":"Pass","inputs":{"x":["s",0]}},"e":{"class_type":"EndLoop","inputs":{"flow":["s",0],"x":["b",0]}}"#
+    let closed = validate("{$body,\"o\":{\"class_type\":\"Out\",\"inputs\":{\"x\":[\"e\",0]}}}")?
+    assert closed.error is .None
+    let escape = validate("{$body,\"o\":{\"class_type\":\"Out\",\"inputs\":{\"x\":[\"b\",0]}}}")?
+    assert escape.error == .Some("prompt_outputs_failed_validation")
+    assert escape.node_errors.get("s")?[0].code == "loop_boundary"
+    let unmatched = validate(r#"{"s":{"class_type":"StartLoop","inputs":{}},"o":{"class_type":"Out","inputs":{"x":["s",0]}}}"#)?
+    assert unmatched.error == .Some("prompt_outputs_failed_validation")
+}
+
+test "graph: coercion precedes bounds and combo checks retain input names" {
+    let reg = bloody.schema.snapshot([bloody.schema.NodeSchema {
+        id: "Widget", flags: bloody.schema.NodeFlags { output_node: true },
+        inputs: [
+            bloody.schema.InputSpec { name: "count", socket_type: .Int,
+                widget: .Some(bloody.schema.WidgetMeta { min: .Some(std.json.Value.from_i64(1)) }) },
+            bloody.schema.InputSpec { name: "choice", socket_type: .Combo,
+                widget: .Some(bloody.schema.WidgetMeta { options: ["red", "blue"] }) }
+        ]
+    }])?
+    let wire = decode_wire_prompt(r#"{"w":{"class_type":"Widget","inputs":{"count":"0","choice":"green"}}}"#)?
+    let g = validate_prompt(wire, reg)
+    let errors = g.node_errors.get("w")?
+    assert errors[0].input_name == "count"
+    assert errors[0].code == "value_smaller_than_min"
+    assert errors[1].code == "value_not_in_list"
+    let ok = validate_prompt(decode_wire_prompt(r#"{"w":{"class_type":"Widget","inputs":{"count":1.9,"choice":"red"}}}"#)?, reg)
+    assert ok.error is .None
+    assert ok.nodes[0].inputs[0] is .Literal(n) && n.as_i64() == .Some(1)
+}
+
+test "graph: malformed slots and duplicate external IDs never alias an output" {
+    let g = validate(r#"{"a":{"class_type":"Pass","inputs":{"x":1}},"o":{"class_type":"Out","inputs":{"x":["a",65536]}}}"#)?
+    assert g.node_errors.get("o")?[0].code == "bad_linked_input"
+    let duplicate = try decode_wire_prompt(r#"{"x":{"class_type":"Pass","inputs":{}},"x":{"class_type":"Out","inputs":{}}}"#)
+    assert duplicate.error()?.code == "duplicate_node"
+}

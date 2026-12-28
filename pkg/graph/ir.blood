@@ -1,0 +1,129 @@
+namespace bloody.graph
+
+pub type NodeIndex = u32 where self < 0xffffffff
+pub type SocketIndex = u16 where self < 0xffff
+
+@derive(Copy, Eq, Show)
+pub struct OutputRef {
+    pub node: NodeIndex
+    pub slot: SocketIndex
+}
+
+pub struct WireLink {
+    pub id: str
+    pub slot: u64
+}
+
+pub enum RawInput {
+    Link(WireLink)
+    RawLink(WireLink)
+    Literal(std.json.Value)
+    WrappedList(std.json.Value)
+    Missing
+}
+
+pub struct WireNode {
+    pub external_id: str
+    pub class_type: str
+    pub inputs: std.json.Value
+}
+
+pub struct WirePrompt {
+    pub document: std.json.Value
+    pub nodes: Vec<WireNode> = []
+    pub partial_execution_targets: Option<Vec<str>> = .None
+}
+
+pub struct Error { pub code: str }
+
+fn problem(code: str) -> Error { Error { code: code.clone() } }
+
+/// Accept both a bare API graph (including a node named "prompt") and a POST envelope.
+pub fn decode_wire_prompt(json: str) -> WirePrompt fails { Error } {
+    let doc = std.json.Value.parse(json) catch { _ => fail problem("invalid_json") }
+    let wire = WirePrompt { document: doc.clone() }
+    let graph = doc.clone()
+    if doc.get_view("prompt") is .Some(body) && !(body.get_view("class_type") is .Some(.Str(_))) {
+        graph = body.to_owned()
+        if doc.get_view("partial_execution_targets") is .Some(targets) {
+            let .List(items) = targets else { fail problem("invalid_targets") }
+            let ids: Vec<str> = []
+            for i in 0..items.len() {
+                let .Str(id) = items[i] else { fail problem("invalid_targets") }
+                ids.push(id.clone())
+            }
+            wire.partial_execution_targets = .Some(move ids)
+        }
+    }
+    let .Object { keys, values } = graph else { fail problem("invalid_prompt") }
+    let seen: Set<str> = []
+    for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) { fail problem("duplicate_node") }
+        let .Some(.Str(kind)) = values[i].get_view("class_type") else { fail problem("missing_node_type") }
+        let .Some(inputs) = values[i].get_view("inputs") else { fail problem("invalid_inputs") }
+        if !inputs.is_object() { fail problem("invalid_inputs") }
+        wire.nodes.push(WireNode { external_id: keys[i].clone(), class_type: kind.clone(), inputs: inputs.to_owned() })
+    }
+    wire
+}
+
+pub fn raw_input(inputs: std.json.Value, port: bloody.schema.InputSpec) -> RawInput {
+    let .Some(v) = inputs.get_view(port.name) else { return .Missing }
+    if bloody.schema.is_link(v) && v.at_view(0) is .Some(.Str(id)) &&
+        v.at_view(1) is .Some(n) && n.as_u64() is .Some(slot) {
+        let link = WireLink { id: id.clone(), slot: slot }
+        if port.raw_link { return .RawLink(move link) }
+        return .Link(move link)
+    }
+    if bloody.schema.wrapped_list(v) is .Some(_) { return .WrappedList(v.to_owned()) }
+    .Literal(v.to_owned())
+}
+
+pub struct Source {
+    pub external_id: str
+    pub class_type: str
+    pub display_node_id: str
+    pub parent_id: Option<str> = .None
+    pub depth: u32 = 0
+}
+
+pub enum Binding { Link(OutputRef), RawLink(OutputRef), Literal(std.json.Value), Missing }
+
+pub struct NodeError {
+    pub code: str
+    pub input_name: str = ""
+}
+
+pub struct Node {
+    pub source: Source
+    pub spec: bloody.schema.NodeSchema
+    /// Aligned with spec.inputs, including missing and hidden ports.
+    pub inputs: Vec<Binding> = []
+    pub eager: Vec<NodeIndex> = []
+    pub lazy: Vec<NodeIndex> = []
+    pub errors: Vec<NodeError> = []
+    pub valid: bool = true
+}
+
+pub struct ValidatedGraph {
+    pub nodes: Vec<Node> = []
+    pub indices: Map<str, NodeIndex> = []
+    pub roots: Vec<NodeIndex> = []
+    pub node_errors: Map<str, Vec<NodeError>> = []
+    pub error: Option<str> = .None
+}
+
+pub struct ExecutionPlan {
+    pub nodes: Vec<Node>
+    pub roots: Vec<NodeIndex>
+    pub indices: Map<str, NodeIndex>
+    pub reachable: Set<u64> = []
+}
+
+pub struct RunGraph {
+    pub plan: ExecutionPlan
+    pub promoted: Map<u64, Vec<str>> = []
+    pub completed: Map<u64, Vec<Vec<RuntimeValue>>> = []
+    /// Indexed by invocation prefix so asynchronous commits cannot reorder calls.
+    pub returns: Map<str, Vec<OutputRef>> = []
+}
