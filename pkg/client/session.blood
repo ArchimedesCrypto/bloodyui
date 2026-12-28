@@ -1,0 +1,40 @@
+namespace bloody.client
+
+@derive(Copy, Eq)
+pub enum RouteProfile { ApiPrefixed, LegacyUnprefixed }
+
+pub enum SessionError {
+    Transport
+    Http(u16, str)
+    InvalidResponse
+    InvalidPrompt
+    Ambiguous(str)
+    StaleConnection
+}
+
+pub struct Capabilities {
+    pub profile: RouteProfile
+    pub features: std.json.Value
+    pub negotiated: bloody.protocol.ClientFeatureFlags
+}
+
+/// Owned snapshots retain extension fields alongside the typed event.
+pub enum SessionEvent {
+    Json(bloody.protocol.WsEvent, str)
+    Binary(bloody.protocol.BinaryEvent)
+    PeerFlags(bloody.protocol.ClientFeatureFlags, str)
+    Extension(str)
+}
+
+pub service BackendSession {
+    fn capabilities() -> Capabilities
+    fn fetch_object_info() -> Map<str, std.json.Value> fails { SessionError }
+    fn submit_prompt(request: bloody.protocol.PromptRequest) -> bloody.protocol.PromptAccepted fails { SessionError }
+    fn queue_state() -> bloody.protocol.QueueState fails { SessionError }
+    fn interrupt(prompt_id: str) fails { SessionError }
+    fn fetch_history(prompt_id: str) -> Map<str, bloody.protocol.HistoryEntry> fails { SessionError }
+    fn list_models(folder: str) -> Vec<str> fails { SessionError }
+    fn system_stats() -> bloody.protocol.SystemStats fails { SessionError }
+    fn list_jobs(query: bloody.protocol.JobsQuery) -> bloody.protocol.JobsResponse fails { SessionError }
+    fn cancel_job(job_id: str) -> bloody.protocol.CancelResponse fails { SessionError }
+}

@@ -1,0 +1,166 @@
+namespace bloody.client
+
+priv const ID: str = "01234567-89ab-cdef-8012-3456789abcde"
+priv const EMPTY_QUEUE: str = r#"{"queue_running":[],"queue_pending":[]}"#
+priv const HISTORY: str = r#"{"01234567-89ab-cdef-8012-3456789abcde":{"prompt":[0,"01234567-89ab-cdef-8012-3456789abcde",{},{},[]],"outputs":{},"status":{"status_str":"success","completed":true,"messages":[]},"meta":{}}}"#
+priv const FLAGS: str = r#"{"type":"feature_flags","data":{"supports_preview_metadata":true,"supports_progress_text_metadata":true}}"#
+
+priv fn ok(body: str) -> Option<Response> {
+    .Some(Response { status: 200, body: body.clone() })
+}
+
+priv fn prompt() -> bloody.protocol.PromptRequest fails { std.json.Bad, bloody.protocol.InvalidPromptId } {
+    bloody.protocol.decode_prompt(r#"{"prompt":{"3":{"class_type":"Test"}},"prompt_id":"01234567-89ab-cdef-8012-3456789abcde"}"#)?
+}
+
+test "remote workflow from status to history preserves typed events and extensions" {
+    let script: Vec<Option<Response>> = [
+        ok(r#"{"custom":42}"#), ok(r#"{"Test":{"extension":true}}"#),
+        ok(r#"{"prompt_id":"01234567-89ab-cdef-8012-3456789abcde","number":0,"node_errors":{}}"#), ok(HISTORY)
+    ]
+    provide { MockTransport(script), RemoteSession("c +") } {
+        let hello = RemoteControl.connect()?
+        assert hello.path == "/ws?clientId=c%20%2B"
+        assert hello.greeting == FLAGS
+        let g = hello.generation
+        assert RemoteControl.receive_text(g, r#"{"type":"status","data":{"status":{"exec_info":{"queue_remaining":0}},"sid":"sid"}}"#)? is .Json(.Status { .. }, _)
+        let _ = RemoteControl.receive_text(g, FLAGS)?
+        assert BackendSession.capabilities().negotiated.supports_preview_metadata
+        assert BackendSession.capabilities().features.get("custom")?.as_f64() == .Some(42.0)
+        assert BackendSession.fetch_object_info()?.get_cloned("Test").is_some()
+        assert BackendSession.submit_prompt(prompt()?)?.prompt_id == ID
+        assert RemoteControl.prompt_state(ID) == .Some(.Accepted)
+        assert RemoteControl.receive_text(g, r#"{"type":"executing","data":{"node":"3","prompt_id":"01234567-89ab-cdef-8012-3456789abcde"}}"#)? is .Json(.Executing { .. }, _)
+        assert RemoteControl.receive_text(g, r#"{"type":"progress","data":{"node":"3","prompt_id":"01234567-89ab-cdef-8012-3456789abcde","value":1,"max":2}}"#)? is .Json(.Progress { .. }, _)
+        let flags = BackendSession.capabilities().negotiated
+        let meta = bloody.protocol.PreviewMetadata {
+            node_id: "3", prompt_id: ID, display_node_id: "3", parent_node_id: .None,
+            real_node_id: "3", image_type: "image/png"
+        }
+        let preview = flags.preview(meta, [1, 2])?
+        let .Binary(frame) = RemoteControl.receive_binary(g, bloody.protocol.encode_binary(preview)?)? else { assert false; return }
+        assert frame == preview
+        let text = flags.text(ID, "3", "ready")
+        let .Binary(message) = RemoteControl.receive_binary(g, bloody.protocol.encode_binary(text)?)? else { assert false; return }
+        assert message == text
+        let _ = RemoteControl.receive_text(g, r#"{"type":"execution_success","data":{"prompt_id":"01234567-89ab-cdef-8012-3456789abcde","timestamp":1}}"#)?
+        assert RemoteControl.prompt_state(ID) == .Some(.Completed)
+        assert BackendSession.fetch_history(ID)?.contains(ID)
+        let calls = MockLog.requests()
+        assert calls[0].path == "/api/features"
+        assert calls[1].path == "/api/object_info"
+        assert calls[2].path == "/api/prompt"
+        let .Some(body) = calls[2].body else { assert false; return }
+        assert bloody.protocol.decode_prompt(body)?.client_id == .Some("sid")
+        assert calls[3].path == "/api/history/$ID"
+    }
+}
+
+test "remote reconnect recovers an ambiguous POST without replay" {
+    let script: Vec<Option<Response>> = [ok("{}"), .None, ok("{}"), ok(EMPTY_QUEUE), ok(HISTORY)]
+    provide { MockTransport(script), RemoteSession("c") } {
+        let first = RemoteControl.connect()?
+        let _ = RemoteControl.receive_text(first.generation, FLAGS)?
+        let request = prompt()?
+        assert (try BackendSession.submit_prompt(request)) is .Err(.Ambiguous(_))
+        assert RemoteControl.prompt_state(ID) == .Some(.Ambiguous)
+        let next = RemoteControl.connect()?
+        assert next.generation == first.generation + 1
+        assert !BackendSession.capabilities().negotiated.supports_progress_text_metadata
+        assert next.greeting == FLAGS
+        assert (try RemoteControl.receive_text(first.generation, FLAGS)) is .Err(.StaleConnection)
+        let legacy = bloody.protocol.BinaryEvent.Preview(.Jpeg, [1])
+        assert RemoteControl.receive_binary(next.generation, bloody.protocol.encode_binary(legacy)?)? is .Binary(.Preview(.Jpeg, _))
+        RemoteControl.reconcile()?
+        assert RemoteControl.prompt_state(ID) == .Some(.Completed)
+        assert (try BackendSession.submit_prompt(request)) is .Err(.InvalidPrompt)
+        let calls = MockLog.requests()
+        assert calls.len() == 5
+        assert calls[1].path == "/api/prompt"
+        assert calls[3].path == "/api/queue"
+        assert calls[4].path == "/api/history/$ID"
+        assert calls[3].body.is_none() && calls[4].body.is_none()
+    }
+}
+
+test "remote legacy routes keep jobs and socket on dedicated mounts" {
+    let script: Vec<Option<Response>> = [
+        .Some(Response { status: 404, body: "" }), ok("{}"), ok(r#"["model"]"#), ok(""),
+        ok(r#"{"jobs":[],"pagination":{"offset":0,"total":0,"has_more":false}}"#),
+        ok(r#"{"cancelled":true}"#)
+    ]
+    provide { MockTransport(script), RemoteSession("c") } {
+        assert RemoteControl.connect()?.path == "/ws?clientId=c"
+        assert BackendSession.capabilities().profile == .LegacyUnprefixed
+        assert BackendSession.list_models("a/b")?[0] == "model"
+        BackendSession.interrupt(ID)?
+        let query = std.json.decode<bloody.protocol.JobsQuery>(r#"{"status":"pending","workflow_id":"a&b","limit":2}"#)?
+        assert BackendSession.list_jobs(query)?.jobs.is_empty()
+        assert BackendSession.cancel_job("a/b")?.cancelled
+        let calls = MockLog.requests()
+        assert calls[1].path == "/features"
+        assert calls[2].path == "/models/a%2Fb"
+        assert calls[3].path == "/interrupt"
+        assert calls[3].body == .Some(r#"{"prompt_id":"01234567-89ab-cdef-8012-3456789abcde"}"#)
+        assert calls[4].path == "/api/jobs?status=pending&workflow_id=a%26b&limit=2"
+        assert calls[5].path == "/api/jobs/a%2Fb/cancel"
+    }
+    assert view_url(.ApiPrefixed, "雪 +.png", "output", "a/b", .Some("webp;90"), .None) ==
+        "/api/view?filename=%E9%9B%AA%20%2B.png&type=output&subfolder=a%2Fb&preview=webp%3B90"
+}
+
+test "remote reconciliation requires both reads before loss and keeps queued work live" {
+    let script: Vec<Option<Response>> = [
+        ok("{}"), .None, ok(EMPTY_QUEUE), .None,
+        ok(r#"{"queue_running":[],"queue_pending":[[0,"01234567-89ab-cdef-8012-3456789abcde",{},{},[]]]}"#), ok("{}"),
+        ok(EMPTY_QUEUE), ok("{}")
+    ]
+    provide { MockTransport(script), RemoteSession("c") } {
+        let _ = RemoteControl.connect()?
+        let request = prompt()?
+        assert (try BackendSession.submit_prompt(request)) is .Err(.Ambiguous(_))
+        assert (try RemoteControl.reconcile()) is .Err(.Transport)
+        assert RemoteControl.prompt_state(ID) == .Some(.Ambiguous)
+        RemoteControl.reconcile()?
+        assert RemoteControl.prompt_state(ID) == .Some(.Accepted)
+        RemoteControl.reconcile()?
+        assert RemoteControl.prompt_state(ID) == .Some(.Lost)
+        RemoteControl.reconcile()?
+        assert MockLog.requests().len() == 8
+    }
+}
+
+test "remote probe does not downgrade authentication errors" {
+    let script: Vec<Option<Response>> = [.Some(Response { status: 401, body: "login" })]
+    provide { MockTransport(script), RemoteSession("c") } {
+        assert (try RemoteControl.connect()) is .Err(.Http(401, _))
+        assert MockLog.requests().len() == 1
+    }
+}
+
+test "remote live adapter uses HTTP client for upstream stats and cancellation" {
+    let config = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move config), LiveTransport("https://example.test"), RemoteSession("c") } {
+        http.ClientStubCtrl.on_get("/api/features", 200, "{}")
+        http.ClientStubCtrl.on_get("/api/system_stats", 200, r#"{"system":{"os":"linux","ram_total":2,"ram_free":1,"comfyui_version":"1","argv":[]},"devices":[]}"#)
+        http.ClientStubCtrl.on_post("/api/jobs/job/cancel", 200, r#"{"cancelled":true}"#)
+        let _ = RemoteControl.connect()?
+        assert BackendSession.system_stats()?.system.runtime == "Python"
+        assert BackendSession.cancel_job("job")?.cancelled
+    }
+}
+
+test "remote frame errors and extension events remain distinct" {
+    let script: Vec<Option<Response>> = [ok("{}")]
+    provide { MockTransport(script), RemoteSession("c") } {
+        let hello = RemoteControl.connect()?
+        let g = hello.generation
+        let frame: Vec<u8> = [0, 0, 0, 2]
+        assert (try RemoteControl.receive_binary(g, frame)) is .Err(.InvalidResponse)
+        assert (try RemoteControl.receive_text(g, r#"{"type":"progress","data":{}}"#)) is .Err(.InvalidResponse)
+        assert RemoteControl.receive_text(g, r#"{"type":"custom","data":{"extra":2}}"#)? is .Extension(_)
+        let event = bloody.protocol.BinaryEvent.Text(.None, "node", "legacy")
+        let .Binary(decoded) = RemoteControl.receive_binary(g, bloody.protocol.encode_binary(event)?)? else { assert false; return }
+        assert decoded == event
+    }
+}

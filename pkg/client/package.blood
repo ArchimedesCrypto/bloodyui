@@ -1,0 +1,9 @@
+Package {
+    name: "bloody_client"
+    version: "0.1.0"
+    caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process]
+    deps: [
+        Dep { name: "bloody_protocol", source: .Path { path: "../protocol" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process] }
+    ]
+}

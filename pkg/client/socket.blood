@@ -1,0 +1,39 @@
+namespace bloody.client
+
+/// Scoped to one generation. The caller owns the socket and defers abort.
+pub struct RemoteSocket {
+    priv generation: u64
+    priv socket: http.WsConn
+}
+
+pub fn dial(ws_origin: str, config: http.WsDialConfig) -> RemoteSocket
+    needs { RemoteControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { SessionError } {
+    let hello = RemoteControl.connect()?
+    let path = hello.path
+    let socket = http.WsConn.connect("$ws_origin$path", [], .None, config) catch { _ => fail .Transport }
+    errdefer http.WsConn.abort(move socket)
+    socket.send_text(hello.greeting, http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)) catch {
+        _ => fail .Transport
+    }
+    RemoteControl.reconcile()?
+    RemoteSocket { generation: hello.generation, socket }
+}
+
+pub fn RemoteSocket.abort(move stream: RemoteSocket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.WsConn.abort(move stream.socket)
+}
+
+pub fn RemoteSocket.next_event(mut stream: RemoteSocket, deadline: u64) -> Option<SessionEvent>
+    needs { RemoteControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { SessionError } {
+    loop {
+        let event = stream.socket.next_event(deadline) catch { _ => fail .Transport }
+        match event {
+            .Some(.Message(.Text(json))) => return .Some(RemoteControl.receive_text(stream.generation, json)?)
+            .Some(.Message(.Binary(bytes))) => return .Some(RemoteControl.receive_binary(stream.generation, bytes)?)
+            .Some(.Closed(_)) | .None => return .None
+            _ => {}
+        }
+    }
+}

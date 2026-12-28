@@ -14,8 +14,14 @@ Workspace {
         "pkg/graph"
         "pkg/storage"
         "pkg/protocol"
+        "pkg/client"
         "pkg/preview_bridge"
         "pkg/ui_native"
         "pkg/verify_models"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

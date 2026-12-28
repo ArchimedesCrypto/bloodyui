@@ -1,0 +1,51 @@
+namespace bloody.client
+
+priv fn component(value: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_byte(hex.byte(b.to_u64() / 16) & 127)
+            out.push_byte(hex.byte(b.to_u64() % 16) & 127)
+        }
+    }
+    out
+}
+
+pub fn RouteProfile.path(profile: RouteProfile, path: str) -> str {
+    if profile == .ApiPrefixed { return "/api$path" }
+    path.clone()
+}
+
+priv fn param(mut url: str, key: str, value: str) {
+    url.push(if url.contains("?") { "&" } else { "?" })
+    url.push(key)
+    url.push("=")
+    url.push(component(value))
+}
+
+pub fn view_url(profile: RouteProfile, filename: str, folder_type: str, subfolder: str, preview: Option<str>, channel: Option<str>) -> str {
+    let url = profile.path("/view")
+    param(mut url, "filename", filename)
+    param(mut url, "type", folder_type)
+    param(mut url, "subfolder", subfolder)
+    if preview is .Some(v) { param(mut url, "preview", v) }
+    if channel is .Some(v) { param(mut url, "channel", v) }
+    url
+}
+
+priv fn jobs_url(q: bloody.protocol.JobsQuery) -> str {
+    let url = "/api/jobs"
+    if q.status is .Some(v) { param(mut url, "status", v) }
+    if q.workflow_id is .Some(v) { param(mut url, "workflow_id", v) }
+    if q.sort_by is .Some(v) { param(mut url, "sort_by", v) }
+    if q.sort_order is .Some(v) { param(mut url, "sort_order", v) }
+    if q.limit is .Some(v) { param(mut url, "limit", "$v") }
+    if q.offset is .Some(v) { param(mut url, "offset", "$v") }
+    url
+}

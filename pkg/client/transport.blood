@@ -1,0 +1,48 @@
+namespace bloody.client
+
+pub struct Response {
+    pub status: u16
+    pub body: str
+}
+
+/// A body denotes a single JSON POST. Providers must never retry a POST.
+pub service HttpTransport {
+    fn request(path: str, body: Option<str>) -> Response fails { SessionError }
+}
+
+pub layer LiveTransport(origin: str): HttpTransport needs { http.Client } {
+    fn request(path: str, body: Option<str>) -> Response fails { SessionError } {
+        let url = "$origin$path"
+        let req = if body is .Some(json) {
+            http.ClientRequest.post(url).with_json_body(json)
+        } else { http.ClientRequest.get(url) }
+        let reply = http.Client.execute(req) catch { _ => fail .Transport }
+        Response { status: reply.status, body: reply.text() catch { _ => fail .InvalidResponse } }
+    }
+}
+
+pub struct RecordedRequest {
+    pub path: str
+    pub body: Option<str>
+}
+
+pub service MockLog {
+    fn requests() -> Vec<RecordedRequest>
+}
+
+/// Responses are consumed in order. None simulates loss after sending.
+pub layer MockTransport(script: Vec<Option<Response>>): HttpTransport, MockLog {
+    let log: std.sync.Mutex<Vec<RecordedRequest>> = std.sync.Mutex.new([])
+    fn request(path: str, body: Option<str>) -> Response fails { SessionError } {
+        let i = log.with { mut calls =>
+            calls.push(RecordedRequest { path: path.clone(), body: body.clone() })
+            calls.len() - 1
+        }
+        if i >= script.len() { fail .Transport }
+        let .Some(reply) = script[i] else { fail .Transport }
+        reply.clone()
+    }
+    fn requests() -> Vec<RecordedRequest> {
+        log.with { mut calls => calls.clone() }
+    }
+}

@@ -1,0 +1,183 @@
+namespace bloody.client
+
+pub service RemoteControl {
+    fn connect() -> Handshake fails { SessionError }
+    fn reconcile() fails { SessionError }
+    fn prompt_state(id: str) -> Option<PromptState>
+    fn receive_text(generation: u64, json: str) -> SessionEvent fails { SessionError }
+    fn receive_binary(generation: u64, bytes: Vec<u8>) -> SessionEvent fails { SessionError }
+}
+
+priv fn checked(reply: Response) -> str fails { SessionError } {
+    if reply.status < 200 || reply.status >= 300 { fail .Http(reply.status, reply.body.clone()) }
+    reply.body.clone()
+}
+
+priv fn decode<T: std.Json>(json: str) -> T fails { SessionError } {
+    std.json.decode<T>(json) catch { std.json.Bad { .. } => fail .InvalidResponse }
+}
+
+priv fn get<T: std.Json>(path: str) -> T needs { HttpTransport } fails { SessionError } {
+    decode<T>(checked(HttpTransport.request(path, .None)?)?)?
+}
+
+priv fn probe() -> Capabilities needs { HttpTransport } fails { SessionError } {
+    let profile = RouteProfile.ApiPrefixed
+    let reply = HttpTransport.request("/api/features", .None)?
+    if reply.status == 404 || reply.status == 405 {
+        profile = .LegacyUnprefixed
+        reply = HttpTransport.request("/features", .None)?
+    }
+    let features = decode<std.json.Value>(checked(reply)?)?
+    if !features.is_object() { fail .InvalidResponse }
+    Capabilities { profile, features, negotiated: bloody.protocol.ClientFeatureFlags {} }
+}
+
+priv fn history_for(profile: RouteProfile, id: str) -> Map<str, bloody.protocol.HistoryEntry> needs { HttpTransport } fails { SessionError } {
+    let key = component(id)
+    get<Map<str, bloody.protocol.HistoryEntry>>(profile.path("/history/$key"))?
+}
+
+priv fn submit(mut c: Connection, profile: RouteProfile, request: bloody.protocol.PromptRequest) -> bloody.protocol.PromptAccepted needs { HttpTransport } fails { SessionError } {
+    let .Some(id) = request.prompt_id else { fail .InvalidPrompt }
+    if !bloody.protocol.canonical_uuid(id) || c.prompts.get_cloned(id).is_some() { fail .InvalidPrompt }
+    let snapshot = request.clone()
+    snapshot.client_id = .Some(c.client_id.clone())
+    c.prompts.insert(id.clone(), .Ambiguous)
+    let reply = HttpTransport.request(profile.path("/prompt"), .Some(std.json.encode(snapshot))) catch {
+        _ => fail .Ambiguous(id.clone())
+    }
+    if reply.status == 400 && (try decode<bloody.protocol.PromptRejected>(reply.body)).is_ok() {
+        let _ = c.prompts.remove(id)
+        fail .Http(reply.status, reply.body.clone())
+    }
+    if reply.status < 200 || reply.status >= 300 { fail .Ambiguous(id.clone()) }
+    let accepted = decode<bloody.protocol.PromptAccepted>(reply.body) catch { _ => fail .Ambiguous(id.clone()) }
+    if accepted.prompt_id != id { fail .Ambiguous(id.clone()) }
+    c.prompts.insert(id.clone(), .Accepted)
+    accepted
+}
+
+priv fn recover(mut c: Connection, profile: RouteProfile) needs { HttpTransport } fails { SessionError } {
+    let ids: Vec<str> = []
+    c.prompts.for_each { id, state =>
+        if state == .Accepted || state == .Ambiguous { ids.push(id.clone()) }
+    }
+    if ids.is_empty() { return }
+    let queue = get<bloody.protocol.QueueState>(profile.path("/queue"))?
+    for id in ids {
+        let history = history_for(profile, id)?
+        c.prompts.insert(id.clone(), reconcile_prompt(id, queue, history))
+    }
+}
+
+/// Upstream omits the native runtime fields required by SystemInfo.
+@derive(std.Json)
+priv struct RemoteStats {
+    system: Map<str, std.json.Value>
+    devices: Vec<bloody.protocol.DeviceStats>
+}
+
+pub layer RemoteSession(client_id: str): BackendSession, RemoteControl needs { HttpTransport } {
+    let state: std.sync.Mutex<Connection> = new_state(client_id)
+    let caps: std.sync.Mutex<Capabilities> = new_caps()
+
+    fn connect() -> Handshake fails { SessionError } {
+        let found = probe()?
+        caps.with { mut current => current = found.clone() }
+        state.with { mut c => c.begin() }
+    }
+
+    fn capabilities() -> Capabilities {
+        let result = caps.with { mut current => current.clone() }
+        result.negotiated = state.with { mut c => c.negotiated }
+        result
+    }
+
+    fn reconcile() fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        let result = state.with { mut c => try recover(mut c, profile) }
+        result?
+    }
+
+    fn prompt_state(id: str) -> Option<PromptState> {
+        state.with { mut c => c.prompts.get_cloned(id) }
+    }
+
+    fn receive_text(generation: u64, json: str) -> SessionEvent fails { SessionError } {
+        let result = state.with { mut c => try on_text(mut c, generation, json) }
+        result?
+    }
+
+    fn receive_binary(generation: u64, bytes: Vec<u8>) -> SessionEvent fails { SessionError } {
+        let layout = state.with { mut c => (c.generation, c.negotiated.supports_progress_text_metadata) }
+        if generation == 0 || generation != layout.0 { fail .StaleConnection }
+        let event = bloody.protocol.decode_binary(bytes, layout.1) catch { _ => fail .InvalidResponse }
+        .Binary(move event)
+    }
+
+    fn fetch_object_info() -> Map<str, std.json.Value> fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        get<Map<str, std.json.Value>>(profile.path("/object_info"))?
+    }
+
+    fn submit_prompt(request: bloody.protocol.PromptRequest) -> bloody.protocol.PromptAccepted fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        let result = state.with { mut c => try submit(mut c, profile, request) }
+        result?
+    }
+
+    fn queue_state() -> bloody.protocol.QueueState fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        get<bloody.protocol.QueueState>(profile.path("/queue"))?
+    }
+
+    fn interrupt(prompt_id: str) fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        let body = std.json.encode(bloody.protocol.InterruptRequest { prompt_id: .Some(prompt_id.clone()) })
+        let _ = checked(HttpTransport.request(profile.path("/interrupt"), .Some(move body))?)?
+    }
+
+    fn fetch_history(prompt_id: str) -> Map<str, bloody.protocol.HistoryEntry> fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        history_for(profile, prompt_id)?
+    }
+
+    fn list_models(folder: str) -> Vec<str> fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        let key = component(folder)
+        get<Vec<str>>(profile.path("/models/$key"))?
+    }
+
+    fn system_stats() -> bloody.protocol.SystemStats fails { SessionError } {
+        let profile = caps.with { mut current => current.profile }
+        let stats = get<RemoteStats>(profile.path("/system_stats"))?
+        if !stats.system.contains("blood_version") {
+            stats.system.insert("blood_version", .Str(""))
+            if !stats.system.contains("runtime") { stats.system.insert("runtime", .Str("Python")) }
+        }
+        bloody.protocol.SystemStats {
+            system: decode<bloody.protocol.SystemInfo>(std.json.encode(stats.system))?
+            devices: stats.devices
+        }
+    }
+
+    fn list_jobs(query: bloody.protocol.JobsQuery) -> bloody.protocol.JobsResponse fails { SessionError } {
+        get<bloody.protocol.JobsResponse>(jobs_url(query))?
+    }
+
+    fn cancel_job(job_id: str) -> bloody.protocol.CancelResponse fails { SessionError } {
+        let key = component(job_id)
+        decode<bloody.protocol.CancelResponse>(checked(HttpTransport.request("/api/jobs/$key/cancel", .Some("{}"))?)?)?
+    }
+}
+
+priv fn new_state(id: str) -> std.sync.Mutex<Connection> {
+    std.sync.Mutex.new(Connection { client_id: id.clone(), prompts: Map.new() })
+}
+
+priv fn new_caps() -> std.sync.Mutex<Capabilities> {
+    std.sync.Mutex.new(Capabilities {
+        profile: .ApiPrefixed, features: std.json.Value.Null, negotiated: bloody.protocol.ClientFeatureFlags {}
+    })
+}

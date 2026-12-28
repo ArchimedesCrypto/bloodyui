@@ -1,0 +1,62 @@
+namespace bloody.client
+
+@derive(Copy, Eq)
+pub enum PromptState { Ambiguous, Accepted, Completed, Failed, Interrupted, Lost }
+
+pub struct Connection {
+    pub generation: u64 = 0
+    pub client_id: str
+    pub negotiated: bloody.protocol.ClientFeatureFlags = bloody.protocol.ClientFeatureFlags {}
+    pub prompts: Map<str, PromptState>
+}
+
+pub struct Handshake {
+    pub generation: u64
+    pub path: str
+    pub greeting: str
+}
+
+pub fn Connection.begin(mut c: Connection) -> Handshake {
+    c.generation += 1
+    c.negotiated = bloody.protocol.ClientFeatureFlags {}
+    let flags = bloody.protocol.ClientFeatureFlags {
+        supports_preview_metadata: true, supports_progress_text_metadata: true
+    }
+    let key = component(c.client_id)
+    Handshake {
+        generation: c.generation
+        path: "/ws?clientId=$key"
+        greeting: std.json.encode(bloody.protocol.ClientEvent.FeatureFlags { data: flags })
+    }
+}
+
+pub fn Connection.observe(mut c: Connection, event: bloody.protocol.WsEvent) {
+    match event {
+        .Status { data } => {
+            if data.sid is .Some(id) { c.client_id = id.clone() }
+        }
+        .FeatureFlags { data } => {
+            c.negotiated = bloody.protocol.ClientFeatureFlags {
+                supports_preview_metadata: data.supports_preview_metadata
+                supports_progress_text_metadata: data.supports_progress_text_metadata
+            }
+        }
+        .ExecutionSuccess { data } => c.prompts.insert(data.prompt_id.clone(), .Completed)
+        .ExecutionError { data } => c.prompts.insert(data.prompt_id.clone(), .Failed)
+        .ExecutionInterrupted { data } => c.prompts.insert(data.prompt_id.clone(), .Interrupted)
+        .ExecutionStart { data } => c.prompts.insert(data.prompt_id.clone(), .Accepted)
+        _ => {}
+    }
+}
+
+/// No transition carries a request body. Missing evidence never authorizes a POST.
+pub fn reconcile_prompt(id: str, queue: bloody.protocol.QueueState, history: Map<str, bloody.protocol.HistoryEntry>) -> PromptState {
+    if history.get_view(id) is .Some(entry) {
+        if entry.status.completed { return .Completed }
+        if entry.status.status_str == "interrupted" { return .Interrupted }
+        return .Failed
+    }
+    for row in queue.queue_running { if row.prompt_id == id { return .Accepted } }
+    for row in queue.queue_pending { if row.prompt_id == id { return .Accepted } }
+    .Lost
+}
