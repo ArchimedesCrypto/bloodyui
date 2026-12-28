@@ -1,0 +1,225 @@
+namespace bloody.cli
+
+priv fn float_bytes(values: [f32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for x in values { bytes.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv linear enum Source {
+    Gguf(std.ReadMap)
+    Safe(bloody.weights.SafetensorsFile)
+    Synthetic(Vec<u8>)
+}
+
+priv fn close_map(move map: std.ReadMap) -> bool {
+    std.ReadMap.close(move map) catch { std.os.Errno { .. } => return false }
+    true
+}
+
+priv fn close_source(move src: Source) {
+    match src {
+        .Gguf(map) => { let _ = close_map(move map) }
+        .Safe(file) => bloody.weights.SafetensorsFile.close_quiet(move file)
+        .Synthetic(_) => {}
+    }
+}
+
+priv fn inspect_gguf(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? fail .Checkpoint
+    defer close_source(.Gguf(move map))
+    let bytes = map.view_of()
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() { fail .Checkpoint }
+    let arch = gguf.get_str(bytes, "general.architecture") ?? "unknown"
+    let name = gguf.get_str(bytes, "general.name") ?? "unknown"
+    std.sys.Stdio.write_out("$path GGUF v${info.version} tensors=${info.tensor_count} metadata=${info.kv_count} alignment=${info.alignment} architecture=$arch name=$name\n") ?? fail .Output
+    let it = gguf.TensorIter.new(info)
+    while it.remaining() > 0 {
+        let .Some(t) = it.next(bytes) else { fail .Checkpoint }
+        let key = t.name.to_str(bytes) ?? fail .Checkpoint
+        let dtype = match t.elem_type {
+            0 => "F32"
+            1 => "F16"
+            8 => "Q8_0"
+            12 => "Q4_K"
+            _ => "type=${t.elem_type}"
+        }
+        std.sys.Stdio.write_out("$key $dtype\n") ?? fail .Output
+    }
+}
+
+@derive(Copy)
+priv struct Layer {
+    fmt: bloody.weights.QuantFormat
+    n: u64
+    k: u64
+    index: u64 = 0
+    start: u64 = 0
+    size: u64
+    gelu: bool = false
+}
+
+priv fn upload_layer(src: Source, l: Layer, w: bloody.gpu_cuda.CudaBuffer, s: bloody.gpu_cuda.CudaStream)
+    needs { bloody.gpu_cuda.CudaSys } fails { CliError } {
+    match src {
+        .Safe(f) => w.upload(f.tensor_bytes(l.index) ?? fail .Checkpoint,s) ?? fail .Cuda
+        .Gguf(map) => w.upload(map.view_of()[l.start..l.start+l.size],s) ?? fail .Cuda
+        .Synthetic(data) => w.upload(data[l.start..l.start+l.size],s) ?? fail .Cuda
+    }
+}
+
+priv fn lookup(src: Source, names: [str]) -> Vec<Layer> fails { CliError } {
+    let entries: Vec<bloody.weights.TensorEntry> = []
+    match src {
+        .Safe(f) => entries = f.index().tensors
+        .Gguf(map) => {
+            let tensors = bloody.weights.parse_gguf_bytes(map.view_of()) ?? fail .Checkpoint
+            for t in tensors {
+                entries.push(bloody.weights.TensorEntry { name: t.name.clone(), dtype: t.dtype,
+                    shape: t.shape.clone(), data_start: t.data_start, data_end: t.data_end })
+            }
+        }
+        .Synthetic(_) => fail .Usage
+    }
+    let layers: Vec<Layer> = []
+    for name in names {
+        for i in 0..entries.len() {
+            let t = entries[i]
+            let gelu = name == "gelu@${t.name}"
+            if name != t.name && !gelu { continue }
+            if t.shape.len() != 2 || t.shape[0] == 0 || t.shape[1] == 0 { fail .Architecture }
+            if !layers.is_empty() && layers[layers.len()-1].n != t.shape[1] { fail .Architecture }
+            let fmt: bloody.weights.QuantFormat = match t.dtype {
+                .F8E4M3FN => .Fp8E4M3Fn
+                .Q8_0 => .Q8_0
+                .Q4_K => .Q4_K
+                _ => fail .Architecture
+            }
+            layers.push(Layer { fmt, n: t.shape[0], k: t.shape[1], index: i,
+                start: t.data_start, size: t.data_end-t.data_start, gelu })
+            break
+        } else { fail .Architecture }
+    }
+    if layers.is_empty() { fail .Usage }
+    layers
+}
+
+priv fn fused(m: bloody.gpu_cuda.CudaModule, s: bloody.gpu_cuda.CudaStream,
+    x: bloody.gpu_cuda.CudaBuffer, w: bloody.gpu_cuda.CudaBuffer, scales: bloody.gpu_cuda.CudaBuffer,
+    out: bloody.gpu_cuda.CudaBuffer, rows: u64, l: Layer)
+    needs { bloody.gpu_cuda.CudaSys } fails { CliError } {
+    match l.fmt {
+        .Fp8E4M3Fn => m.gemm_fp8_e4m3fn_f32(s,x,w,out,rows,l.n,l.k) ?? fail .Cuda
+        .Nf4 => m.gemm_nf4_f32(s,x,w,scales,out,rows,l.n,l.k) ?? fail .Cuda
+        .Q8_0 => m.gemm_q8_0_f32(s,x,w,out,rows,l.n,l.k) ?? fail .Cuda
+        .Q4_K => m.gemm_q4_k_f32(s,x,w,out,rows,l.n,l.k) ?? fail .Cuda
+        _ => fail .Architecture
+    }
+}
+
+priv fn read_float(bytes: [u8], i: u64) -> f32 {
+    let p = i * 4
+    std.f32.from_bits(bytes[p].to_u32() | (bytes[p+1].to_u32() << 8) |
+        (bytes[p+2].to_u32() << 16) | (bytes[p+3].to_u32() << 24))
+}
+priv fn open_source(path: str) -> Source needs { std.sys.Fs } fails { CliError } {
+    if path.ascii_lower_str().ends_with(".gguf") {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? fail .Checkpoint
+        return .Gguf(move map)
+    }
+    let f = bloody.weights.SafetensorsFile.open(path) ?? fail .Checkpoint
+    .Safe(move f)
+}
+
+priv struct Projection {
+    output: Vec<u8>
+    peak_weights: u64
+    free_bytes: u64
+}
+
+priv fn project(path: str, names: [str]) needs { std.sys.Fs, std.sys.Stdio, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let src = open_source(path)?
+    defer close_source(move src)
+    let layers = lookup(src, names)?
+    let x: Vec<f32> = []
+    for i in 0..layers[0].k { x.push(((i%17).to_f32()-8.0)*0.125) }
+    let ctx = bloody.gpu_cuda.CudaContext.open(0) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaContext.close(move ctx)
+    let result = streamed(ctx,src, layers, x)?
+    std.sys.Stdio.write_out("LOW_VRAM layers=${layers.len()} weight_bytes=${result.peak_weights} outputs=${result.output.len()/4} first=${read_float(result.output,0)}\n") ?? fail .Output
+}
+
+priv fn module_for(level: u64) -> bloody.gpu_cuda.CudaModule needs { std.sys.Fs, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let ptx = std.sys.Fs.read("target/p${level}_kernels_sm86.ptx") ?? fail .Cuda
+    bloody.gpu_cuda.CudaModule.load_ptx(ptx) ?? fail .Cuda
+}
+
+// One packed tensor per ticket. HtoD retires its borrowed host slice before
+// returning. A separate transfer stream lets it overlap the preceding GEMM.
+priv fn streamed(ctx: bloody.gpu_cuda.CudaContext, src: Source, layers: [Layer], x: [f32]) -> Projection
+    needs { std.sys.Fs, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let width = layers[0].k
+    if x.len() == 0 || x.len()%width != 0 { fail .Architecture }
+    let rows = x.len()/width
+    let largest: u64 = 0
+    let blocks: Vec<bloody.tensor.engine.StreamBlock> = []
+    for l in layers {
+        largest = std.num.max(largest,l.size)
+        width = std.num.max(width,l.n)
+        blocks.push(bloody.tensor.engine.StreamBlock { units: 1, unit_bytes: l.size })
+    }
+    if width > 2147483647/rows { fail .Architecture }
+    let plan = bloody.tensor.engine.BlockStreamPlan.new(.LowVram,largest,0,blocks) ?? fail .Architecture
+    let p0 = module_for(0)?
+    defer bloody.gpu_cuda.CudaModule.unload(move p0)
+    let p1 = module_for(1)?
+    defer bloody.gpu_cuda.CudaModule.unload(move p1)
+    let s = bloody.gpu_cuda.CudaStream.open() ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaStream.close(move s)
+    let copy = bloody.gpu_cuda.CudaStream.open() ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaStream.close(move copy)
+    let a = bloody.gpu_cuda.CudaBuffer.alloc(width*rows*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move a)
+    let b = bloody.gpu_cuda.CudaBuffer.alloc(width*rows*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move b)
+    let w0 = bloody.gpu_cuda.CudaBuffer.alloc(plan.slot_bytes) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move w0)
+    let w1 = bloody.gpu_cuda.CudaBuffer.alloc(plan.slot_bytes) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move w1)
+    let done0 = bloody.gpu_cuda.CudaEvent.open() ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaEvent.close(move done0)
+    let done1 = bloody.gpu_cuda.CudaEvent.open() ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaEvent.close(move done1)
+    a.upload(float_bytes(x),s) ?? fail .Cuda
+    for e in plan.events {
+        let l = layers[e.block]
+        match e.op {
+            .Upload => {
+                if e.slot == 0 { upload_layer(src,l,w0,copy)? }
+                else { upload_layer(src,l,w1,copy)? }
+            }
+            .Compute => {
+                if e.slot == 0 {
+                    fused(p1,s,a,w0,w0,b,rows,l)?
+                    if l.gelu { p0.gelu_tanh_f32(s,b,b,l.n*rows) ?? fail .Cuda }
+                    done0.record(s) ?? fail .Cuda
+                } else {
+                    fused(p1,s,b,w1,w1,a,rows,l)?
+                    if l.gelu { p0.gelu_tanh_f32(s,a,a,l.n*rows) ?? fail .Cuda }
+                    done1.record(s) ?? fail .Cuda
+                }
+            }
+            .WaitFence => {
+                if e.slot == 0 { done0.sync() ?? fail .Cuda }
+                else { done1.sync() ?? fail .Cuda }
+            }
+            .ReleaseSlot => {}
+        }
+    }
+    let output: Vec<u8> = Vec.filled(rows*layers[layers.len()-1].n*4,0)
+    if layers.len()%2 == 0 { a.download(mut output,s) ?? fail .Cuda }
+    else { b.download(mut output,s) ?? fail .Cuda }
+    let mem = ctx.mem_info() ?? fail .Cuda
+    Projection { output, free_bytes: mem.0, peak_weights: w0.bytes()+w1.bytes() }
+}

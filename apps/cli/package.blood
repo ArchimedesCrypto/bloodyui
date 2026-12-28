@@ -4,6 +4,8 @@ Package {
     entry: "bloody.cli.main"
     caps: [.Stdio, .Fs, .Env, .Clock, .Db]
     deps: [
+        Dep { name: "gguf", source: .Blood, caps: [] }
+        Dep { name: "bloody_tensor", source: .Path { path: "../../pkg/tensor" }, caps: [] }
         Dep { name: "bloody_workflow", source: .Path { path: "../../pkg/workflow" }, caps: [] }
         Dep { name: "bloody_nodes_core", source: .Path { path: "../../pkg/nodes_core" }, caps: [.Fs, .Clock, .Db, .Stdio] }
         Dep { name: "bloody_models", source: .Path { path: "../../pkg/models" }, caps: [.Fs] }

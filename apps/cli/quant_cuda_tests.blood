@@ -1,12 +1,5 @@
 namespace bloody.cli
 
-// This package already depends on both sides of the CUDA/weights boundary.
-priv fn float_bytes(values: [f32]) -> Vec<u8> {
-    let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
-    for x in values { bytes.push_u32_le(x.to_bits()) }
-    std.bytes.Bytes.into_vec(move bytes)
-}
-
 test "P1 multi-tile GEMMs match weights.quant_gemm" {
     provide { std.sys.Host, bloody.gpu_cuda.CudaSys } {
         let ctx = bloody.gpu_cuda.CudaContext.open(0)?

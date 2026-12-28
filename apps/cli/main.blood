@@ -24,17 +24,27 @@ priv fn probe_active_caps() -> bloody.gpu_hal.DeviceCaps
 }
 
 @derive(Copy)
-priv enum CliError { Usage, Checkpoint, Architecture, Workflow, Render, Output }
+priv enum CliError { Usage, Cuda, Checkpoint, Architecture, Workflow, Render, Output }
 
 priv fn inspect(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if path.ascii_lower_str().ends_with(".gguf") { inspect_gguf(path)?; return }
     let f = bloody.weights.SafetensorsFile.open(path) ?? fail .Checkpoint
     defer bloody.weights.SafetensorsFile.close_quiet(move f)
-    let spec = bloody.models.detect(f.index()) ?? fail .Architecture
+    let index = f.index()
+    let spec = bloody.models.detect(index) catch {
+        _ => {
+            std.sys.Stdio.write_out("$path tensors=${f.tensor_count()} metadata=${index.has_metadata}\n") ?? fail .Output
+            for t in index.tensors {
+                std.sys.Stdio.write_out("${t.name} ${t.dtype} ${t.shape}\n") ?? fail .Output
+            }
+            return
+        }
+    }
     std.sys.Stdio.write_out("$path tensors=${f.tensor_count()} architecture=${spec.architecture} component=${spec.component} prediction=${spec.prediction} context=${spec.context_width}\n") ?? fail .Output
 }
 
 priv fn run(args: Vec<str>, caps: bloody.gpu_hal.DeviceCaps)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, bloody.gpu_cuda.CudaSys } fails { CliError } {
     let vram_mib = caps.total_vram_bytes / (1024 * 1024)
     if args.is_empty() || args[0] == "info" {
         let msg = "bloodyUI v0.1.0 — backend=${caps.backend} device=${caps.device_index} vram=${vram_mib} MiB fp16=${caps.supports_fp16} bf16=${caps.supports_bf16} tensor_cores=${caps.supports_tensor_cores}\n"
@@ -42,6 +52,8 @@ priv fn run(args: Vec<str>, caps: bloody.gpu_hal.DeviceCaps)
         return
     }
     if args[0] == "inspect" && args.len() == 2 { inspect(args[1])?; return }
+    if args[0] == "bench" { bench(args)?; return }
+    if args[0] == "project" && args.len() >= 3 { project(args[1], args[2..args.len()])?; return }
     if args[0] != "generate" || args.len()%2 == 0 { fail .Usage }
     let g = bloody.nodes_core.Generation {}
     let out = "out.png"
@@ -84,8 +96,9 @@ pub fn main() -> u8 {
             e => {
                 code = 1
                 let msg = match e {
-                    .Usage => "Usage: bloody info | inspect FILE.safetensors | generate [--model tiny-sd15|tiny-sdxl] [--prompt TEXT] [--negative TEXT] [--steps N] [--seed N] [--sampler euler|dpmpp_2m] [--scheduler normal|karras] [--width N --height N] [--checkpoint FILE (inspect only)] [--out FILE.png]"
-                    .Checkpoint => "Cannot open or parse safetensors checkpoint"
+                    .Usage => "Usage: bloody info | bench [--sizes 256,512,...] | inspect FILE | project FILE [gelu@]TENSOR ... | generate [--model tiny-sd15|tiny-sdxl] [--prompt TEXT] [--negative TEXT] [--steps N] [--seed N] [--sampler euler|dpmpp_2m] [--scheduler normal|karras] [--width N --height N] [--checkpoint FILE (inspect only)] [--out FILE.png]"
+                    .Cuda => "CUDA execution failed. Check device 0 and target/p{0,1}_kernels_sm86.ptx"
+                    .Checkpoint => "Cannot open or parse GGUF or safetensors checkpoint"
                     .Architecture => "Unsupported checkpoint architecture or invalid tensor shapes"
                     .Workflow => "Cannot construct workflow metadata"
                     .Render => "Generation failed. Check sampler, scheduler and dimensions"

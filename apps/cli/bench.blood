@@ -1,0 +1,213 @@
+namespace bloody.cli
+
+// Deterministic packed blocks, including inline half scales for GGUF.
+priv fn packed_values(fmt: bloody.weights.QuantFormat, n: u64, k: u64, seed: u64) -> Vec<u8> fails { CliError } {
+    let d = bloody.weights.quant_desc(fmt,k) ?? fail .Usage
+    let count = n*k/d.block_size
+    let data: Vec<u8> = Vec.with_capacity(count*d.block_bytes)
+    for i in 0..count {
+        for j in 0..d.block_bytes {
+            let code = ((i*37+j*13+seed*71+i/17)%256).to_u8()
+            if fmt == .Fp8E4M3Fn { code = code & 159 }
+            if fmt == .Q8_0 || fmt == .Q4_K {
+                if j == 0 { code = 0 }
+                if j == 1 { code = if fmt == .Q8_0 { 12 } else { 4 } }
+                if fmt == .Q4_K && j == 2 { code = 0 }
+                if fmt == .Q4_K && j == 3 { code = 16 }
+            }
+            data.push(code)
+        }
+    }
+    data
+}
+
+priv fn max_error(actual: [u8], expected: [f32]) -> f32 fails { CliError } {
+    let error: f32 = 0.0
+    for i in 0..(actual.len()/4) {
+        let diff = std.f32.abs(read_float(actual,i)-expected[i%expected.len()])
+        if !std.f32.is_finite(diff) { fail .Cuda }
+        if diff > error { error = diff }
+    }
+    error
+}
+
+priv fn report(label: str, n: u64, elapsed: u64, ops: u64, weights: u64, error: f32)
+    needs { std.sys.Stdio } fails { CliError } {
+    let ns = elapsed.to_f64()/10.0
+    let rate = ops.to_f64()/ns
+    let ratio = weights.to_f64()/(n*n*4).to_f64()
+    let memory = if weights == 0 { "" } else { " weight_bytes=$weights xFP32=$ratio xFP16=${ratio*2.0}" }
+    std.sys.Stdio.write_out("$label size=$n ms=${ns/1000000.0} GFLOP/s=$rate$memory max_abs_err=$error\n") ?? fail .Output
+}
+
+// Four distinct input rows repeat. Evaluate all unique dot products on CPU,
+// then check every downloaded element against its corresponding row.
+priv fn bench_mm(m: bloody.gpu_cuda.CudaModule, s: bloody.gpu_cuda.CudaStream, n: u64,
+    fmt: bloody.weights.QuantFormat, dense: bool)
+    needs { std.sys.Clock, std.sys.Stdio, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let input: Vec<f32> = Vec.with_capacity(n*n)
+    for i in 0..(n*n) { input.push((((i%(4*n))%19).to_f32()-9.0)*0.0625) }
+    let data: Vec<u8> = []
+    let scales: Vec<f32> = []
+    let expected: Vec<f32> = []
+    if dense {
+        let values: Vec<f32> = Vec.with_capacity(n*n)
+        for i in 0..(n*n) { values.push(((i%29).to_f32()-14.0)*0.0625) }
+        for r in 0..4 {
+            for j in 0..n {
+                let sum: f32 = 0.0
+                for k in 0..n { sum += input[r*n+k]*values[k*n+j] }
+                expected.push(sum)
+            }
+        }
+        data = float_bytes(values)
+    } else {
+        data = packed_values(fmt,n,n,1)?
+        if fmt == .Nf4 {
+            for i in 0..(n*n/64) { scales.push((1.0+(i%3).to_f32())*0.0625) }
+        }
+        expected = bloody.weights.quant_gemm(fmt,data,scales,n,n,input[0..4*n]) ?? fail .Architecture
+    }
+    let x = bloody.gpu_cuda.CudaBuffer.alloc(n*n*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move x)
+    let w = bloody.gpu_cuda.CudaBuffer.alloc(data.len()) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move w)
+    let out = bloody.gpu_cuda.CudaBuffer.alloc(n*n*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move out)
+    let scale = bloody.gpu_cuda.CudaBuffer.alloc(std.num.max(4u64,scales.len()*4)) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move scale)
+    x.upload(float_bytes(input),s) ?? fail .Cuda
+    w.upload(data,s) ?? fail .Cuda
+    if !scales.is_empty() { scale.upload(float_bytes(scales),s) ?? fail .Cuda }
+    let l = Layer { fmt, n, k:n, size:data.len() }
+    let start: u64 = 0
+    for i in 0..12 {
+        if i == 2 {
+            s.sync() ?? fail .Cuda
+            start = std.sys.Clock.now()
+        }
+        if dense {
+            m.matmul_tiled_f32(s,x,w,w,out,n,n,n,bloody.gpu_cuda.GemmOptions { use_bias:false, transpose_b:false }) ?? fail .Cuda
+        } else {
+            fused(m,s,x,w,scale,out,n,l)?
+        }
+    }
+    s.sync() ?? fail .Cuda
+    let elapsed = std.sys.Clock.now()-start
+    let bytes: Vec<u8> = Vec.filled(n*n*4,0)
+    out.download(mut bytes,s) ?? fail .Cuda
+    let label = if dense { "FP32" } else { "$fmt" }
+    report(label,n,elapsed,2*n*n*n,w.bytes()+scales.len()*4,max_error(bytes,expected)?)?
+}
+
+// Two equally frequent token types. Scores are constant within each type,
+// so the exact softmax reduces to a two-term weighted mean.
+priv fn bench_flash(m: bloody.gpu_cuda.CudaModule, s: bloody.gpu_cuda.CudaStream, n: u64)
+    needs { std.sys.Clock, std.sys.Stdio, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let count = 16*n*64
+    let values: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { values.push(if i%128 < 64 { 0.25 } else { -0.125 }) }
+    let expected: Vec<f32> = []
+    for i in 0..128 {
+        let odds = std.f32.exp(values[i]*3.0)
+        expected.push((0.25*odds-0.125)/(odds+1.0))
+    }
+    let qkv = bloody.gpu_cuda.CudaBuffer.alloc(count*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move qkv)
+    let out = bloody.gpu_cuda.CudaBuffer.alloc(count*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move out)
+    qkv.upload(float_bytes(values),s) ?? fail .Cuda
+    let cfg = bloody.gpu_cuda.FlashConfig { batch:1, heads:16, kv_heads:16, queries:n, keys:n, depth:64 }
+    let start: u64 = 0
+    for i in 0..12 {
+        if i == 2 {
+            s.sync() ?? fail .Cuda
+            start = std.sys.Clock.now()
+        }
+        m.flash_attn2_f32(s,qkv,qkv,qkv,qkv,false,out,cfg) ?? fail .Cuda
+    }
+    s.sync() ?? fail .Cuda
+    let elapsed = std.sys.Clock.now()-start
+    let bytes: Vec<u8> = Vec.filled(count*4,0)
+    out.download(mut bytes,s) ?? fail .Cuda
+    report("FlashAttention2",n,elapsed,4*16*n*n*64,0,max_error(bytes,expected)?)?
+}
+// Allocate from last to first and execute on return. All twelve linear
+// buffers are live at the innermost call and freed by their owning frames.
+priv fn resident(ctx: bloody.gpu_cuda.CudaContext, src: Source, layers: [Layer], m: bloody.gpu_cuda.CudaModule,
+    s: bloody.gpu_cuda.CudaStream, a: bloody.gpu_cuda.CudaBuffer, b: bloody.gpu_cuda.CudaBuffer, i: u64)
+    -> (u64,u64) needs { bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let l = layers[i]
+    let w = bloody.gpu_cuda.CudaBuffer.alloc(l.size) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move w)
+    upload_layer(src,l,w,s)?
+    let peak: (u64,u64) = (0,0)
+    if i == 0 {
+        let mem = ctx.mem_info() ?? fail .Cuda
+        peak = (0,mem.0)
+    } else {
+        peak = resident(ctx,src,layers,m,s,a,b,i-1)?
+    }
+    if i%2 == 0 { fused(m,s,a,w,w,b,1,l)? }
+    else { fused(m,s,b,w,w,a,1,l)? }
+    s.sync() ?? fail .Cuda
+    (peak.0+w.bytes(),peak.1)
+}
+
+priv fn bench_stack(ctx: bloody.gpu_cuda.CudaContext, m: bloody.gpu_cuda.CudaModule, s: bloody.gpu_cuda.CudaStream, n: u64)
+    needs { std.sys.Fs, std.sys.Stdio, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let layers: Vec<Layer> = []
+    let data = packed_values(.Fp8E4M3Fn,12*n,n,3)?
+    let src = Source.Synthetic(move data)
+    defer close_source(move src)
+    for i in 0..12 { layers.push(Layer { fmt:.Fp8E4M3Fn, n, k:n, size:n*n, start:i*n*n }) }
+    let x: Vec<f32> = Vec.filled(n,0.125)
+    let before = ctx.mem_info() ?? fail .Cuda
+    let low = streamed(ctx,src,layers,x)?
+    let a = bloody.gpu_cuda.CudaBuffer.alloc(n*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move a)
+    let b = bloody.gpu_cuda.CudaBuffer.alloc(n*4) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaBuffer.free(move b)
+    a.upload(float_bytes(x),s) ?? fail .Cuda
+    let high = resident(ctx,src,layers,m,s,a,b,11)?
+    let output: Vec<u8> = Vec.filled(n*4,0)
+    a.download(mut output,s) ?? fail .Cuda
+    if output != low.output { fail .Cuda }
+    std.sys.Stdio.write_out("DiT FP8 blocks=12 size=$n LOW_VRAM peak_weight_bytes=${low.peak_weights} HIGH_VRAM peak_weight_bytes=${high.0} device_free_bytes(before,low,high)=${before.0},${low.free_bytes},${high.1}\n") ?? fail .Output
+}
+
+priv fn bench(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, bloody.gpu_cuda.CudaSys } fails { CliError } {
+    let custom = args.len() > 1
+    let sizes: Vec<u64> = [256,512,1024,2048]
+    if custom {
+        if args.len() < 3 || args[1] != "--sizes" { fail .Usage }
+        sizes = []
+        for i in 2..args.len() {
+            for token in args[i].split(",") {
+                let n = std.num.parse_i64(token) ?? fail .Usage
+                if n < 256 || n > 4096 || n%256 != 0 { fail .Usage }
+                sizes.push(n.to_u64())
+            }
+        }
+        if sizes.is_empty() { fail .Usage }
+    }
+    let ctx = bloody.gpu_cuda.CudaContext.open(0) ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaContext.close(move ctx)
+    let s = bloody.gpu_cuda.CudaStream.open() ?? fail .Cuda
+    defer bloody.gpu_cuda.CudaStream.close(move s)
+    let p0 = module_for(0)?
+    defer bloody.gpu_cuda.CudaModule.unload(move p0)
+    let p1 = module_for(1)?
+    defer bloody.gpu_cuda.CudaModule.unload(move p1)
+    let formats: Vec<bloody.weights.QuantFormat> = [.Fp8E4M3Fn,.Nf4,.Q8_0,.Q4_K]
+    let largest: u64 = 0
+    for n in sizes {
+        largest = std.num.max(n,largest)
+        if custom || n >= 512 { bench_mm(p0,s,n,.Fp8E4M3Fn,true)? }
+        if custom || n <= 1024 { bench_flash(p1,s,n)? }
+        if custom || n >= 1024 {
+            for fmt in formats { bench_mm(p1,s,n,fmt,false)? }
+        }
+    }
+    bench_stack(ctx,p1,s,largest)?
+}
