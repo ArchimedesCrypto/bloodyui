@@ -1,18 +1,5 @@
 namespace bloody.desktop
 
-priv fn remote_smoke() -> bool {
-    let script: Vec<Option<bloody.client.Response>> = [
-        .Some(bloody.client.Response { status: 200, body: "{}" }),
-        .Some(bloody.client.Response { status: 200, body: r#"{"prompt_id":"01234567-89ab-4def-8012-3456789abcde","number":1,"node_errors":{}}"# })
-    ]
-    provide { bloody.client.MockTransport(script), bloody.client.RemoteSession("desktop") } {
-        let hello = bloody.client.RemoteControl.connect() ?? return false
-        let id = "01234567-89ab-4def-8012-3456789abcde"
-        let accepted = bloody.client.submit_json(r#"{"1":{"class_type":"Test","inputs":{}}}"#, id) ?? return false
-        hello.generation == 1 && accepted == id && bloody.client.RemoteControl.prompt_state(id) == .Some(.Accepted)
-    }
-}
-
 priv fn remote(prompt: str, interrupt: str) -> bloody.ui_native.BackendReply
     needs { bloody.client.BackendSession, bloody.client.RemoteControl } fails { bloody.client.SessionError } {
     let _ = bloody.client.RemoteControl.connect()?
@@ -43,9 +30,14 @@ priv layer Files: bloody.ui_native.DocumentFiles needs { std.sys.Fs } {
     }
 }
 
-priv layer Adapter: bloody.ui_native.DesktopBackend needs { bloody.client.BackendSession, bloody.client.RemoteControl } {
+priv layer Adapter(move state: std.sync.Mutex<EmbeddedRuntime>): bloody.ui_native.DesktopBackend
+    needs { bloody.client.BackendSession, bloody.client.RemoteControl, std.sys.Fs, bloody.core.Hardware } {
+    fn advance() -> bloody.ui_native.BackendReply {
+        state.with { mut local => local.advance() }
+    }
+
     fn dispatch(network: bool, prompt: str, interrupt: str) -> bloody.ui_native.BackendReply {
-        if !network { return bloody.ui_native.BackendReply { message: "Embedded runtime unavailable" } }
+        if !network { return state.with { mut local => local.dispatch(prompt, interrupt) } }
         match try remote(prompt, interrupt) {
             .Ok(reply) => reply
             .Err(.Ambiguous(id)) => bloody.ui_native.BackendReply { message: "Unconfirmed job $id - check history before retrying" }
@@ -55,19 +47,32 @@ priv layer Adapter: bloody.ui_native.DesktopBackend needs { bloody.client.Backen
 }
 
 pub fn main() -> u8 {
-    let app = bloody.ui_native.desktop() ?? return 1
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bloody.preview_bridge.Native, bloody.gpu_cuda.CudaSys, bloody.gpu_cuda.CudaHardware } {
+        let local = EmbeddedRuntime { engine: bloody.runtime.EngineRuntime.new([]) ?? return 1 }
+        let app = bloody.ui_native.desktop(local.inventory()) ?? return 1
+        app.memory = memory()
         if std.os.args().contains("--headless-smoke") {
+            local.engine.store.roots.output = "target/desktop-smoke"
+            if !embedded_smoke(mut local, mut app) { return 7 }
+            let display = app.probe(false)
+            let gpu = app.probe(true)
+            std.sys.Stdio.write_out("tiny-sd15 ${app.outputs[0]}, ${app.preview.serial} preview leases, ${app.memory}\nD3D12/CUDA offscreen $gpu, display probe $display, active ${app.preview.diagnostic()}\n") ?? return 6
+            if gpu != "SharedGpuTexture" && bloody.preview_bridge.Native.windows() == 1 { return 8 }
             if !bloody.ui_native.preview_smoke() { return 3 }
-            if !remote_smoke() { return 4 }
+            let path = loopback(bloody.runtime.sample_prompt(), "target/desktop-smoke/remote")
+            if path.is_empty() { return 4 }
+            let png = std.sys.Fs.read(app.outputs[0]) ?? return 4
+            let remote_png = std.sys.Fs.read(path) ?? return 4
+            if png != remote_png { return 4 }
             if !bloody.ui_native.headless(mut app) { return 5 }
-            std.sys.Stdio.write_out("FakeShell 3 frames, remote submit and embedded preview passed\n") catch { std.sys.IoError { .. } => return 6 }
+            std.sys.Stdio.write_out("FakeShell 3 frames, loopback submit and reconnect passed, ${png.len()} identical PNG bytes\n") catch { std.sys.IoError { .. } => return 6 }
             return 0
         }
+        let state = std.sync.Mutex.new(move local)
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide {
+            ui.WindowHost, http.LiteralLookup, http.ClientFetch(config),
+            bloody.client.LiveTransport("http://127.0.0.1:8188"), bloody.client.RemoteSession("desktop"), Adapter(move state), Files
+        } { bloody.ui_native.run_desktop(move app) }
     }
-    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide {
-        std.sys.Host, ui.WindowHost, http.LiteralLookup, http.ClientFetch(config),
-        bloody.client.LiveTransport("http://127.0.0.1:8188"), bloody.client.RemoteSession("desktop"), Adapter, Files
-    } { bloody.ui_native.run_desktop(move app) }
 }

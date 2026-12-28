@@ -43,7 +43,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     },
     "bloody_server_app": {"bloody_server", "bloody_gpu_cuda", "bloody_gpu_vulkan", "bloody_gpu_metal", "bloody_core"},
     "bloody_desktop": {
-        "bloody_ui_native", "bloody_runtime", "bloody_client",
+        "bloody_ui_native", "bloody_runtime", "bloody_client", "bloody_preview_bridge",
         "bloody_gpu_cuda", "bloody_gpu_vulkan", "bloody_gpu_metal", "bloody_core",
     },
     "bloody_plugin_worker": {"bloody_plugin_abi", "bloody_plugin_host", "bloody_core"},

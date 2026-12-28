@@ -2,4 +2,9 @@ Package {
     name: "bloody_preview_bridge"
     version: "0.1.0"
     caps: []
+    ffi: Ffi {
+        symbols: ["bloody_preview_open", "bloody_preview_write", "bloody_preview_close", "bloody_preview_handle", "bloody_preview_verify", "bloody_preview_windows"]
+        common: Link { c_sources: ["interop.c"] }
+        windows: Link { libs: ["cuda", "dxgi", "d3d12", "dxguid"] }
+    }
 }

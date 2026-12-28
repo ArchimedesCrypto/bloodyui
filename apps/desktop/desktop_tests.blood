@@ -1,0 +1,44 @@
+namespace bloody.desktop
+
+test "desktop embedded and live loopback SD15 produce identical PNG bytes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bloody.core.Hardware.Cpu } {
+        let dir = std.r#test.TempDir.with_prefix("desktop-parity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let local = EmbeddedRuntime { engine: bloody.runtime.EngineRuntime.new([])? }
+        local.engine.store.roots.output = std.path.join(dir.path().replace("\\", "/"), "embedded")
+        let models = dir.path().replace("\\", "/")
+        std.sys.Fs.write_atomic(std.path.join(models, "inventory.safetensors"), "")?
+        local.engine.store.catalog.merge_yaml(models, "desktop:\n  checkpoints: .\n")?
+        let app = bloody.ui_native.desktop(local.inventory())?
+        assert app.models.contains("inventory.safetensors")
+        assert app.schemas.lookup("CheckpointLoaderSimple") is .Some(schema) &&
+            schema.inputs[0].widget is .Some(meta) && meta.options.contains("inventory.safetensors")
+        let prompt = bloody.runtime.sample_prompt()
+        let job = local.dispatch(prompt, "")
+        assert job.running
+        for i in 0..128 {
+            let _ = app.consume(local.advance())
+            if !app.running { break }
+        }
+        assert !app.running && app.preview.serial >= 2 && app.execution.preview.is_some()
+        assert app.outputs.len() == 1 && bloody.ui_native.headless(mut app)
+        let output = std.path.join(dir.path().replace("\\", "/"), "remote")
+        let path = loopback(prompt, output)
+        assert !path.is_empty()
+        assert std.sys.Fs.read(app.outputs[0])? == std.sys.Fs.read(path)?
+    }
+}
+
+test "desktop embedded interrupt takes effect between scheduler turns" {
+    provide { std.sys.Host, bloody.core.Hardware.Cpu } {
+        let local = EmbeddedRuntime { engine: bloody.runtime.EngineRuntime.new([])? }
+        let job = local.dispatch(bloody.runtime.sample_prompt(), "")
+        assert job.running && local.advance().running
+        let _ = local.dispatch("", job.job)
+        for i in 0..128 {
+            if !local.advance().running { break }
+        }
+        assert local.engine.remaining() == 0 && local.engine.store.saved.is_empty()
+        assert local.engine.jobs(job.job, "", 0, 1).jobs[0].status != .Completed
+    }
+}

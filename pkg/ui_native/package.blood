@@ -4,9 +4,10 @@ Package {
     caps: []
     test_caps: [.Stdio]
     deps: [
+        Dep { name: "image", source: .Blood, caps: [] }
         Dep { name: "bloody_schema", source: .Path { path: "../schema" }, caps: [] }
         Dep { name: "bloody_workflow", source: .Path { path: "../workflow" }, caps: [] }
-        Dep { name: "bloody_preview_bridge", source: .Path { path: "../preview_bridge" }, caps: [] }
+        Dep { name: "bloody_preview_bridge", source: .Path { path: "../preview_bridge" }, caps: [], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }
