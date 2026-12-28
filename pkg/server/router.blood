@@ -3,6 +3,7 @@ namespace bloody.server
 pub struct Config {
     pub addr: u32 = http.LOOPBACK
     pub port: u16 = 8188
+    pub plugins: Vec<str> = []
     pub frontend: str = "web"
     pub extra: str = ""
     pub cache: Vec<str> = []
@@ -52,6 +53,7 @@ fn uuid() -> str needs { std.sys.Random } {
 }
 
 struct Request {
+    pub validator: str = ""
     pub api: bool = false
     pub method: str
     pub path: str
@@ -63,6 +65,7 @@ struct Request {
 
 struct Reply {
     pub status: u16 = 200
+    pub etag: str = ""
     pub mime: str = "application/json"
     pub data: Vec<u8> = []
 }

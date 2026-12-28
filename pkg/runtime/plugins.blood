@@ -1,0 +1,51 @@
+namespace bloody.runtime
+
+fn with_plugins(core: bloody.schema.NodeRegistrySnapshot, plugins: Vec<bloody.plugin_host.ByteNode>)
+    -> bloody.schema.NodeRegistrySnapshot fails { bloody.graph.Error } {
+    let extra: Vec<bloody.schema.NodeSchema> = []
+    for plugin in plugins {
+        let widget = bloody.schema.WidgetMeta { min: .Some(std.json.Value.from_u64(0)), max: .Some(std.json.Value.from_u64(255)) }
+        extra.push(bloody.schema.NodeSchema { id: plugin.id.clone(), display_name: plugin.id.clone(), category: "plugins",
+            python_module: "bloody.plugin_host", flags: bloody.schema.NodeFlags { output_node: true },
+            inputs: [bloody.schema.InputSpec { name: plugin.input.clone(), socket_type: .Int, widget: .Some(widget) }],
+            outputs: [bloody.schema.OutputSpec { name: plugin.output.clone(), socket_type: .Int }] })
+    }
+    core.extended(extra) ?? fail bloody.graph.Error { code: "duplicate_plugin_node" }
+}
+
+/// Install only between jobs. Existing plans and cached results must never
+/// refer to a different implementation of the same class.
+pub fn EngineRuntime.load_plugins(mut r: EngineRuntime, roots: Vec<str>) needs { std.sys.Fs } fails { bloody.graph.Error } {
+    if r.remaining() != 0 { fail bloody.graph.Error { code: "busy" } }
+    let plugins = bloody.plugin_host.byte_nodes(roots) ?? fail bloody.graph.Error { code: "plugin_load" }
+    let core = bloody.schema.core_catalog(bloody.schema.Tier0Files {}) ?? fail bloody.graph.Error { code: "catalog" }
+    let _ = with_plugins(core, plugins)?
+    r.free()
+    r.plugins = move plugins
+}
+
+service PluginCalls {
+    fn invoke_byte(plugin: bloody.plugin_host.ByteNode, value: u8) -> u8 fails { bloody.graph.Error }
+}
+
+layer WasmCalls: PluginCalls needs { std.sys.Clock } {
+    fn invoke_byte(plugin: bloody.plugin_host.ByteNode, value: u8) -> u8 fails { bloody.graph.Error } {
+        plugin.invoke(value) ?? fail bloody.graph.Error { code: "plugin_execution" }
+    }
+}
+
+layer NoPluginClock: PluginCalls {
+    fn invoke_byte(_plugin: bloody.plugin_host.ByteNode, _value: u8) -> u8 fails { bloody.graph.Error } {
+        fail bloody.graph.Error { code: "plugin_clock_required" }
+    }
+}
+
+fn run_plugin(plugin: bloody.plugin_host.ByteNode, call: bloody.executor.Invocation)
+    -> bloody.executor.NodeExecOutcome needs { PluginCalls } fails { bloody.graph.Error } {
+    let .Int(value) = call.inputs[0][0] else { fail bloody.graph.Error { code: "plugin_input" } }
+    if value < 0 || value > 255 { fail bloody.graph.Error { code: "plugin_input" } }
+    let out = PluginCalls.invoke_byte(plugin, value.to_u8())?
+    let ui = std.json.object()
+    ui.push(plugin.output, std.json.Value.from_u64(out.to_u64()))
+    .Outputs { values: [[.Int(out.to_i64())]], ui: std.json.ObjectBuilder.finish(move ui) }
+}

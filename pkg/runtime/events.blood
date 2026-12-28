@@ -39,6 +39,15 @@ fn message(event: bloody.executor.Event, id: str, now: u64, kind: str) -> bloody
 }
 
 pub fn EngineRuntime.tick(mut r: EngineRuntime, now: u64) -> Turn needs { std.sys.Fs } {
+    provide { NoPluginClock } { advance(mut r, now) }
+}
+
+/// The Wasm host needs a monotonic clock for per-invocation deadlines.
+pub fn EngineRuntime.tick_with_plugins(mut r: EngineRuntime, now: u64) -> Turn needs { std.sys.Fs, std.sys.Clock } {
+    provide { WasmCalls } { advance(mut r, now) }
+}
+
+fn advance(mut r: EngineRuntime, now: u64) -> Turn needs { std.sys.Fs, PluginCalls } {
     let turn = Turn {}
     if r.active is .None {
         let .Some(next) = r.queue.dispatch() else { return turn }
@@ -56,7 +65,7 @@ pub fn EngineRuntime.tick(mut r: EngineRuntime, now: u64) -> Turn needs { std.sy
     turn.prompt = id.clone()
     if r.tuples[row].extra_data.get_view("client_id") is .Some(.Str(sid)) { turn.client = sid.clone() }
     let mutex = std.sync.Mutex.new(std.mem.replace(mut r.store, bloody.nodes_core.NodeValueStore.new()))
-    let running = run_step(mutex, mut r.queue, row, mut plan, mut r.cache)
+    let running = run_step(mutex, r.plugins, mut r.queue, row, mut plan, mut r.cache)
     r.store = std.sync.Mutex.into_inner(move mutex)
     for event in plan.events {
         if event.kind == "executing" { r.current = event.id.clone() }
@@ -113,7 +122,7 @@ pub fn EngineRuntime.tick(mut r: EngineRuntime, now: u64) -> Turn needs { std.sy
     turn
 }
 
-fn run_step(mutex: std.sync.Mutex<bloody.nodes_core.NodeValueStore>, mut queue: bloody.executor.PromptQueue,
-    row: u64, mut plan: bloody.executor.Scheduler, mut cache: bloody.executor.Cache) -> bool needs { std.sys.Fs } {
-    provide { CoreRunner(mutex) } { queue.tick(row, mut plan, mut cache) }
+fn run_step(mutex: std.sync.Mutex<bloody.nodes_core.NodeValueStore>, plugins: Vec<bloody.plugin_host.ByteNode>, mut queue: bloody.executor.PromptQueue,
+    row: u64, mut plan: bloody.executor.Scheduler, mut cache: bloody.executor.Cache) -> bool needs { std.sys.Fs, PluginCalls } {
+    provide { CoreRunner(mutex, plugins) } { queue.tick(row, mut plan, mut cache) }
 }

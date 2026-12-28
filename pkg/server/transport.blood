@@ -4,6 +4,7 @@ struct Peer {
     pub rx: std.bytes.Bytes
     pub tx: std.bytes.Bytes
     pub sent: u64 = 0
+    pub origin: str = ""
     pub sid: str = ""
     pub generation: u64 = 0
     pub flags: bloody.protocol.ClientFeatureFlags = bloody.protocol.ClientFeatureFlags {}
@@ -100,7 +101,7 @@ fn request(raw: [u8], wire: http.WireRequest) -> Request fails { Problem } {
     }
     let path = decode(http.path(raw,h).replace("+","%2B"))?
     let req = Request { method: http.method_name(h.method), path: path.strip_prefix("/api") ?? path.clone(),
-        api: path.starts_with("/api/"), content_type: header(raw,h,"content-type") }
+        api: path == "/api" || path.starts_with("/api/"), validator: header(raw,h,"if-none-match"), content_type: header(raw,h,"content-type") }
     if !req.api { req.path = path.clone() }
     let user = header(raw,h,"comfy-user")
     if !user.is_empty() { req.user = user_name(user)? }
@@ -148,10 +149,21 @@ fn upgrade(mut peer: Peer, mut hub: Hub, s: Server, req: Request, wire: http.Wir
 fn reply(mut peer: Peer, response: Reply) {
     let status = response.status
     let reason = match status {
-        200 => "OK", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict",
+        200 => "OK", 204 => "No Content", 304 => "Not Modified", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict",
         413 => "Payload Too Large", _ => "Error"
     }
-    peer.tx.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${response.mime}\r\nContent-Length: ${response.data.len()}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n")
+    peer.tx.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${response.mime}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n")
+    if status != 204 && status != 304 { peer.tx.push_str("Content-Length: ${response.data.len()}\r\n") }
+    if !peer.origin.is_empty() {
+        peer.tx.push_str("Access-Control-Allow-Origin: ${peer.origin}\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Expose-Headers: ETag\r\n")
+        if status == 204 {
+            peer.tx.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Comfy-User, If-None-Match, Authorization\r\n")
+        }
+    }
+    if !response.etag.is_empty() {
+        peer.tx.push_str("ETag: ${response.etag}\r\nCache-Control: no-cache\r\n")
+    } else { peer.tx.push_str("Cache-Control: no-store\r\n") }
+    peer.tx.push_str("\r\n")
     peer.tx.push_bytes(response.data)
     peer.closing = true
 }
@@ -165,6 +177,8 @@ fn handle(mut peer: Peer, mut hub: Hub, mut s: Server, mut db: bloody.storage.pe
         .Refused { status, at: _ } => reply(mut peer,Reply { status })
         .Whole { req: wire } => {
             let req = request(peer.rx.view_of(),wire)?
+            peer.origin = header(peer.rx.view_of(),wire.head,"origin")
+            if req.method == "OPTIONS" { reply(mut peer,Reply { status: 204 }); return }
             if req.path == "/ws" { upgrade(mut peer,mut hub,s,req,wire)?; return }
             let response = route(mut s,mut db,req)?
             reply(mut peer,response)

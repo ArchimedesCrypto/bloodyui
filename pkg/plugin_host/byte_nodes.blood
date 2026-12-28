@@ -1,0 +1,55 @@
+namespace bloody.plugin_host
+
+// The v1 example ABI carries one unsigned byte in each direction. Reject
+// other schemas at discovery so the graph never advertises unsupported ports.
+@derive(std.Json)
+priv struct ByteSchema {
+    pub id: str
+    pub inputs: Map<str,str>
+    pub outputs: Map<str,str>
+}
+
+pub struct ByteNode {
+    pub id: str
+    pub input: str
+    pub output: str
+    priv module: Module
+}
+
+priv fn byte_port(ports: Map<str,str>) -> str fails { HostError } {
+    if ports.len() != 1 { fail .InvalidArg }
+    for key in ports.keys_view() {
+        if !key.is_empty() && ports.get_cloned(key) == .Some("u8") { return key.clone() }
+    }
+    fail .InvalidArg
+}
+
+/// An immutable, import-free Wasm installation for the single-threaded engine.
+/// Native libraries require separate explicit approval via AtomicRegistry.
+pub fn byte_nodes(roots: Vec<str>) -> Vec<ByteNode> needs { std.sys.Fs } fails { HostError } {
+    let nodes: Vec<ByteNode> = []
+    let versions = bloody.plugin_abi.Compatibility { sdk: "1", host_abi: "1", schema: "1" }
+    let ceiling = bloody.plugin_abi.WasmQuota { max_memory_bytes: 16777216, max_fuel: 100000,
+        timeout_ms: 1000, max_output_bytes: 1, max_concurrent_calls: 1 }
+    for root in scan(roots)? {
+        let source = read_file(root, "bloody-node.toml", 1048576)?
+        let m = bloody.plugin_abi.parse_manifest(std.text.from_utf8_slice(source) ?? fail .InvalidArg) ?? fail .InvalidArg
+        bloody.plugin_abi.check_compatibility(versions, m) ?? fail .AbiMismatch
+        if m.runtime.kind != .Wasm { fail .DeniedCapability }
+        let module = decode(read_file(root, m.runtime.entry, 16777216)?, ceiling.for_manifest(m.limits), bloody.plugin_abi.Capabilities {})?
+        for node in m.nodes {
+            let data = read_file(root, node.schema, 1048576)?
+            let schema = std.json.decode<ByteSchema>(std.text.from_utf8_slice(data) ?? fail .InvalidArg) ?? fail .InvalidArg
+            if schema.id != node.id { fail .InvalidArg }
+            nodes.push(ByteNode { id: node.id.clone(), input: byte_port(schema.inputs)?, output: byte_port(schema.outputs)?, module: module.clone() })
+        }
+    }
+    nodes
+}
+
+pub fn ByteNode.invoke(node: ByteNode, value: u8) -> u8 needs { std.sys.Clock } fails { HostError } {
+    let broker = Broker { owner: bloody.plugin_abi.HandleOwner { plugin: 1, invocation: 1 }, handles: bloody.plugin_abi.HandleTable.new() }
+    let reply = node.module.execute(mut broker, [value], 1)?
+    if reply.status != 0 || reply.bytes.len() != 1 { fail .Trap }
+    reply.bytes[0]
+}

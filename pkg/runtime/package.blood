@@ -1,8 +1,10 @@
 Package {
     name: "bloody_runtime"
     version: "0.1.0"
-    caps: [.Fs, .Clock, .Db, .Stdio]
+    caps: [.Fs, .Clock, .Db, .Stdio, .Process]
+    test_caps: [.Fs, .Clock, .Db, .Stdio, .Env]
     deps: [
+        Dep { name: "bloody_plugin_host", source: .Path { path: "../plugin_host" }, caps: [.Fs, .Clock, .Stdio, .Process], allow_ffi: true }
         Dep { name: "bloody_executor", source: .Path { path: "../executor" }, caps: [] }
         Dep { name: "bloody_nodes_core", source: .Path { path: "../nodes_core" }, caps: [.Fs, .Clock, .Db, .Stdio] }
         Dep { name: "bloody_storage", source: .Path { path: "../storage" }, caps: [.Fs, .Clock, .Db, .Stdio] }
