@@ -1,0 +1,32 @@
+namespace bloody.client
+
+priv fn on_text(mut c: Connection, generation: u64, json: str) -> SessionEvent fails { SessionError } {
+    if generation == 0 || generation != c.generation { fail .StaleConnection }
+    let event = bloody.protocol.decode_ws(json) catch {
+        std.json.Bad { .. } => return extension(mut c, json)?
+    }
+    c.observe(event)
+    .Json(move event, json.clone())
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(rename: "type")
+    kind: str
+    data: std.json.Value
+}
+
+priv fn extension(mut c: Connection, json: str) -> SessionEvent fails { SessionError } {
+    let envelope = decode<Envelope>(json)?
+    match envelope.kind {
+        "feature_flags" => {
+            c.negotiated = decode<bloody.protocol.ClientFeatureFlags>(envelope.data.encode())?
+            return .PeerFlags(c.negotiated, json.clone())
+        }
+        "status" | "execution_start" | "execution_cached" | "executing" | "progress" |
+        "progress_state" | "executed" | "execution_success" | "execution_error" |
+        "execution_interrupted" | "logs" => fail .InvalidResponse
+        _ => {}
+    }
+    .Extension(json.clone())
+}
