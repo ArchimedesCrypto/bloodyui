@@ -1,0 +1,86 @@
+namespace bloody.workflow
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidJson, UnsupportedVersion, InvalidNode, InvalidLink, DuplicateId }
+
+/// Keep the ordered JSON tree (including exact numeric lexemes) authoritative.
+/// Compilation builds disposable indexes and never rewrites the editor document.
+pub struct Document {
+    pub root: std.json.Value
+}
+
+pub fn Document.encode(doc: Document) -> str { doc.root.encode() }
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn string_field(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn pair(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(a.clone())
+    items.push(b.clone())
+    .List(move items)
+}
+
+priv fn identifier(v: std.json.Value) -> str fails { Error } {
+    if v.as_str() is .Some(s) && !s.is_empty() { return s.clone() }
+    if v.as_i64().is_some() { return v.encode() }
+    fail .InvalidNode
+}
+
+priv struct Edge {
+    pub origin: str
+    pub slot: u64
+    pub target: str
+    pub input: u64
+}
+
+priv struct Graph {
+    pub nodes: Map<str, std.json.Value> = Map.new()
+    pub links: Map<str, Edge> = Map.new()
+}
+
+priv fn link_part(v: std.json.Value, modern: bool, key: str, index: u64) -> std.json.Value {
+    if modern { field(v, key) } else { v.at(index) ?? .Null }
+}
+
+priv fn graph(root: std.json.Value) -> Graph fails { Error } {
+    let version = field(root, "version").as_f64() ?? 0.0
+    if version != 0.4 && version != 1.0 { fail .UnsupportedVersion }
+    let modern = version == 1.0
+    let g = Graph {}
+    let nodes = field(root, "nodes")
+    let .List(items) = nodes else { fail .InvalidNode }
+    for i in 0..items.len() {
+        let n = items.get(i)
+        let id = identifier(field(n, "id"))?
+        if g.nodes.contains(id) { fail .DuplicateId }
+        if string_field(n, "type").is_empty() { fail .InvalidNode }
+        g.nodes.insert(move id, n.clone())
+    }
+    let links = field(root, "links")
+    if links is .Null { return g }
+    let .List(rows) = links else { fail .InvalidLink }
+    for i in 0..rows.len() {
+        let row = rows.get(i)
+        if !modern && row.len() < 6 { fail .InvalidLink }
+        let id = identifier(link_part(row, modern, "id", 0)) ?? fail .InvalidLink
+        if g.links.contains(id) { fail .DuplicateId }
+        let edge = Edge {
+            origin: identifier(link_part(row, modern, "origin_id", 1)) ?? fail .InvalidLink,
+            slot: link_part(row, modern, "origin_slot", 2).as_u64() ?? fail .InvalidLink,
+            target: identifier(link_part(row, modern, "target_id", 3)) ?? fail .InvalidLink,
+            input: link_part(row, modern, "target_slot", 4).as_u64() ?? fail .InvalidLink
+        }
+        g.links.insert(move id, move edge)
+    }
+    g
+}
+
+pub fn parse_workflow(raw: str) -> Document fails { Error } {
+    let root = std.json.decode<std.json.Value>(raw) ?? fail .InvalidJson
+    let _ = graph(root)?
+    Document { root: move root }
+}

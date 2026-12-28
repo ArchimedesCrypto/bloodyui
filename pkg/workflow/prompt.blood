@@ -1,0 +1,189 @@
+namespace bloody.workflow
+
+/// Preserve API-only fields and ordering separately from synthesized editor state.
+pub struct ApiPrompt { pub root: std.json.Value }
+
+pub fn ApiPrompt.encode(p: ApiPrompt) -> str { p.root.encode() }
+
+pub fn parse_prompt(raw: str) -> ApiPrompt fails { Error } {
+    let root = std.json.decode<std.json.Value>(raw) ?? fail .InvalidJson
+    let .Object { keys, values } = root else { fail .InvalidNode }
+    let seen: Set<str> = []
+    for i in 0..keys.len() {
+        let node = values.get(i)
+        if !seen.insert(keys.get(i).clone()) { fail .DuplicateId }
+        if keys.get(i).is_empty() || string_field(node, "class_type").is_empty() { fail .InvalidNode }
+        let .Object { .. } = field(node, "inputs") else { fail .InvalidNode }
+    }
+    ApiPrompt { root: move root }
+}
+
+priv struct Connection {
+    pub id: u64
+    pub source: str
+    pub slot: u64
+    pub target: str
+    pub name: str
+    pub kind: str
+}
+
+priv fn connections(p: ApiPrompt, ids: Vec<str>, schemas: bloody.schema.NodeRegistrySnapshot)
+    -> Vec<Connection> fails { Error } {
+    let edges: Vec<Connection> = []
+    for id in ids {
+        let node = field(p.root, id)
+        let schema = schemas.lookup(string_field(node, "class_type"))
+        let .Object { keys, values } = field(node, "inputs") else { fail .InvalidNode }
+        for i in 0..keys.len() {
+            let value = values.get(i)
+            if value.len() != 2 { continue }
+            let .Some(source) = (value.at(0) ?? .Null).as_str() else { continue }
+            let .Some(slot) = (value.at(1) ?? .Null).as_u64() else { continue }
+            if !ids.contains(source) { continue }
+            let kind = "*"
+            if schema is .Some(s) {
+                for spec in s.inputs {
+                    if spec.name == keys.get(i) { kind = spec.socket_type.wire_name() }
+                }
+            }
+            edges.push(Connection { id: edges.len() + 1, source: source.clone(), slot,
+                target: id.clone(), name: keys.get(i).clone(), kind: move kind })
+        }
+    }
+    edges
+}
+
+priv fn input_ports(id: str, edges: Vec<Connection>, mut links: buf<std.json.Value>)
+    -> std.json.Value {
+    let ports = std.buf.new<std.json.Value>()
+    for e in edges {
+        if e.target != id { continue }
+        let port = std.json.object()
+        port.push("name", .Str(e.name.clone()))
+        port.push("type", .Str(e.kind.clone()))
+        port.push("link", number(e.id))
+        let row = std.buf.new<std.json.Value>()
+        row.push(number(e.id))
+        row.push(.Str(e.source.clone()))
+        row.push(number(e.slot))
+        row.push(.Str(id.clone()))
+        row.push(number(ports.len()))
+        row.push(.Str(e.kind.clone()))
+        links.push(.List(move row))
+        ports.push(std.json.ObjectBuilder.finish(move port))
+    }
+    .List(move ports)
+}
+
+priv fn output_ports(id: str, edges: Vec<Connection>, schema: Option<bloody.schema.NodeSchema>)
+    -> std.json.Value fails { Error } {
+    let count: u64 = 0
+    if schema is .Some(n) { count = n.outputs.len() }
+    for e in edges {
+        if e.source == id {
+            // Do not expand an untrusted sparse index into an unbounded array.
+            if e.slot >= 4096 { fail .InvalidLink }
+            count = std.num.max(count, e.slot + 1)
+        }
+    }
+    let ports = std.buf.new<std.json.Value>()
+    for i in 0..count {
+        let links = std.buf.new<std.json.Value>()
+        let kind = "*"
+        for e in edges {
+            if e.source == id && e.slot == i {
+                links.push(number(e.id))
+                kind = e.kind.clone()
+            }
+        }
+        let name = ""
+        if schema is .Some(n) && i < n.outputs.len() {
+            kind = n.outputs[i].socket_type.wire_name()
+            name = n.outputs[i].name.clone()
+        }
+        let port = std.json.object()
+        port.push("name", .Str(if name.is_empty() { kind.clone() } else { name.clone() }))
+        port.push("type", .Str(move kind))
+        port.push("slot_index", number(i))
+        port.push("links", .List(move links))
+        ports.push(std.json.ObjectBuilder.finish(move port))
+    }
+    .List(move ports)
+}
+
+priv fn editor_widgets(id: str, node: std.json.Value, edges: Vec<Connection>) -> std.json.Value {
+    let named = std.json.object()
+    if field(node, "inputs") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let connected = false
+            for e in edges {
+                if e.target == id && e.name == keys.get(i) { connected = true }
+            }
+            if !connected { named.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    let literals = std.json.ObjectBuilder.finish(move named)
+    let layout = tier0_layout(string_field(node, "class_type"))
+    let items = std.buf.new<std.json.Value>()
+    let used: u64 = 0
+    for name in layout {
+        if name.is_empty() { items.push(.Str("fixed")) }
+        else {
+            let value = literals.get(name) ?? return literals
+            items.push(move value)
+            used += 1
+        }
+    }
+    if used == literals.len() { .List(move items) } else { literals }
+}
+
+/// Stable by node ID, independent of API object member order.
+pub fn import_prompt(p: ApiPrompt, schemas: bloody.schema.NodeRegistrySnapshot)
+    -> Document fails { Error } {
+    let .Object { keys, .. } = p.root else { fail .InvalidNode }
+    let ids: Vec<str> = []
+    let last: u64 = 0
+    for i in 0..keys.len() {
+        ids.push(keys.get(i).clone())
+        last = std.num.max(last, std.num.parse_u64(keys.get(i)) ?? 0)
+    }
+    ids.sort()
+    let edges = connections(p, ids, schemas)?
+    let nodes = std.buf.new<std.json.Value>()
+    let links = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let src = field(p.root, id)
+        let kind = string_field(src, "class_type")
+        let n = std.json.object()
+        n.push("id", .Str(id.clone()))
+        n.push("type", .Str(kind.clone()))
+        n.push("pos", pair(number(40 + i % 4 * 400), number(40 + i / 4 * 400)))
+        n.push("size", pair(number(340), number(320)))
+        n.push("order", number(i))
+        n.push("mode", number(0))
+        n.push("flags", std.json.ObjectBuilder.finish(std.json.object()))
+        n.push("properties", std.json.ObjectBuilder.finish(std.json.object()))
+        n.push("inputs", input_ports(id, edges, mut links))
+        n.push("outputs", output_ports(id, edges, schemas.lookup(kind))?)
+        n.push("widgets_values", editor_widgets(id, src, edges))
+        let extra = std.json.object()
+        if src is .Object { keys: fields, values } {
+            for j in 0..fields.len() {
+                let key = fields.get(j)
+                if key != "class_type" && key != "inputs" { extra.push(key, values.get(j).clone()) }
+            }
+        }
+        n.push("api_fields", std.json.ObjectBuilder.finish(move extra))
+        nodes.push(std.json.ObjectBuilder.finish(move n))
+    }
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_f64(0.4))
+    root.push("editor_layout_synthesized", .Bool(true))
+    root.push("last_node_id", number(last))
+    root.push("last_link_id", number(edges.len()))
+    root.push("nodes", .List(move nodes))
+    root.push("links", .List(move links))
+    root.push("groups", .List(std.buf.new<std.json.Value>()))
+    Document { root: std.json.ObjectBuilder.finish(move root) }
+}

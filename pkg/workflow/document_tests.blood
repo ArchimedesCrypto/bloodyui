@@ -1,0 +1,45 @@
+namespace bloody.workflow
+
+test "workflow 1.0 unknown node, group, subgraph and link extensions survive diagnostics" {
+    let raw = r#"{"version":1.0,"state":{"lastNodeId":10},"vendor":{"future":false},
+        "nodes":[{"id":"abc","type":"PythonExtension","pos":[1,2],"size":[3,4],
+            "widgets_values":[18446744073709551615,{"custom":[1e-7]}],"vendor_flag":true},
+            {"id":10,"type":"PreviewImage","inputs":[{"name":"images","link":5}]}],
+        "groups":[{"title":"one","color":"red","custom":{"a":null}}],
+        "definitions":{"subgraphs":[{"widgets":[{"promoted":true}]}]},"reroutes":[{"id":4}],
+        "links":[{"id":5,"origin_id":"abc","origin_slot":1,"target_id":10,"target_slot":0,
+            "type":"IMAGE","extension":"hello"}]}"#
+    let doc = parse_workflow(raw)?
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+    let result = compile_workflow(doc, schemas, migrations_v1())?
+    assert result.diagnostics.len() == 1
+    assert result.diagnostics[0].code == "missing_node_type"
+    assert result.diagnostics[0].reason == "unsupported_python_node"
+    assert result.diagnostics[0].node_id == "abc"
+    assert result.prompt.get("10")?.get("inputs")?.get("images")?.encode() == r#"["abc",1]"#
+    assert parse_workflow(doc.encode())?.root == std.json.decode<std.json.Value>(raw)?
+}
+
+test "workflow rejects unsupported versions, duplicate ids and malformed links" {
+    let version = try parse_workflow(r#"{"version":2,"nodes":[]}"#)
+    assert version is .Err(.UnsupportedVersion)
+    let ids = try parse_workflow(r#"{"version":1,"nodes":[{"id":1,"type":"x"},{"id":"1","type":"y"}]}"#)
+    assert ids is .Err(.DuplicateId)
+    let link = try parse_workflow(r#"{"version":0.4,"nodes":[],"links":[[1,2]]}"#)
+    assert link is .Err(.InvalidLink)
+}
+
+test "workflow API codec preserves opaque attributes and deterministic grid" {
+    let raw = r#"{"b":{"class_type":"PreviewImage","inputs":{},"_meta":{"title":"Hi"}},
+        "a":{"class_type":"SaveImage","inputs":{"filename_prefix":"demo"},"custom":1.00}}"#
+    let prompt = parse_prompt(raw)?
+    assert parse_prompt(prompt.encode())?.root == std.json.decode<std.json.Value>(raw)?
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+    let doc = import_prompt(prompt, schemas)?
+    let first = doc.root.get("nodes")?.at(0)?
+    assert first.get("id")? == .Str("a")
+    assert first.get("pos")?.encode() == "[40,40]"
+    let result = compile_workflow(doc, schemas, migrations_v1())?
+    assert result.prompt.get("b")?.get("_meta")?.get("title")? == .Str("Hi")
+    assert result.prompt.get("a")?.get("custom")?.encode() == "1.00"
+}

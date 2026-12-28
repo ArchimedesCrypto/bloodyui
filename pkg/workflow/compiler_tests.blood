@@ -1,0 +1,112 @@
+namespace bloody.workflow
+
+priv fn check_prompt(actual: std.json.Value, expected: std.json.Value) fails { NotFound } {
+    assert actual.len() == expected.len()
+    if expected is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let node = actual.get(keys.get(i))?
+            let reference = values.get(i)
+            assert node.get("class_type")? == reference.get("class_type")?
+            let args = node.get("inputs")?
+            let inputs = reference.get("inputs")?
+            assert args.len() == inputs.len()
+            if inputs is .Object { keys: names, values: literals } {
+                for j in 0..names.len() { assert args.get(names.get(j))? == literals.get(j) }
+            }
+        }
+    }
+}
+
+test "workflow SD15 editor round trip and API parity" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/parity/workflows/sd15_txt2img_workflow.json")?
+        let api = std.sys.Fs.read_text("tests/parity/workflows/sd15_txt2img_api.json")?
+        let doc = parse_workflow(raw)?
+        assert parse_workflow(doc.encode())?.root == std.json.decode<std.json.Value>(raw)?
+        let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+        let result = compile_workflow(doc, schemas, migrations_v1())?
+        assert result.diagnostics.is_empty()
+        let png = inject_png(tiny_png(), PngMetadata { workflow: .Some(doc.encode()), prompt: .Some(api.clone()) }, .ZText)?
+        let embedded = extract_png(png, raw.len() + api.len())?
+        assert parse_workflow(embedded.workflow ?? "")?.root == doc.root
+        let prompt = parse_prompt(embedded.prompt ?? "")?
+        check_prompt(result.prompt, prompt.root)?
+        let synthesized = import_prompt(prompt, schemas)?
+        assert synthesized.root.get("editor_layout_synthesized")? == .Bool(true)
+        let reopened = parse_workflow(synthesized.encode())?
+        let compiled = compile_workflow(reopened, schemas, migrations_v1())?
+        check_prompt(compiled.prompt, prompt.root)?
+    }
+}
+
+test "workflow resolves primitive through reroute and typed bypass, drops muted links" {
+    let doc = parse_workflow(r#"{"version":0.4,"nodes":[
+        {"id":1,"type":"PrimitiveNode","widgets_values":[42,"randomize"]},
+        {"id":2,"type":"Reroute","inputs":[{"link":1}]},
+        {"id":3,"type":"Disabled","mode":4,"inputs":[{"type":"MODEL","link":5},{"type":"INT","link":2}],
+            "outputs":[{"type":"INT"}]},
+        {"id":4,"type":"KSampler","inputs":[{"name":"seed","link":3},{"name":"model","link":4}],
+            "widgets_values":[100,"decrement",20,8,"euler","normal",1]},
+        {"id":5,"type":"MutedCustom","mode":2}],
+        "links":[[1,1,0,2,0,"INT"],[2,2,0,3,1,"INT"],[3,3,0,4,0,"INT"],[4,5,0,4,1,"MODEL"],[5,5,0,3,0,"MODEL"]]}"#)?
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+    let result = compile_workflow(doc, schemas, migrations_v1())?
+    assert result.diagnostics.is_empty()
+    assert result.prompt.len() == 1
+    let args = result.prompt.get("4")?.get("inputs")?
+    assert args.get("seed")? == number(42)
+    assert args.get("steps")? == number(20)
+    assert args.len() == 6
+}
+
+test "workflow replacement rewrites widgets, named inputs, defaults and output references" {
+    let doc = parse_workflow(r#"{"version":0.4,"nodes":[
+        {"id":1,"type":"OldLoader","widgets_values":["model","ignored"]},
+        {"id":2,"type":"OldSampler","inputs":[{"name":"base","link":1}],
+            "widgets_values":{"iterations":13,"control_after_generate":"increment"}}],
+        "links":[[1,1,2,2,0,"MODEL"]]}"#)?
+    let registry = MigrationRegistry { entries: [
+        NodeMigration { source_class: "OldLoader", destination_class: "CheckpointLoaderSimple",
+            widget_layout: ["model_file",""], input_renames: [InputRename { old_id: "model_file", new_id: "ckpt_name" }],
+            output_slots: [OutputRemap { old_idx: 2, new_idx: 0 }] },
+        NodeMigration { source_class: "OldSampler", destination_class: "KSampler",
+            input_renames: [InputRename { old_id: "base", new_id: "model" },
+                InputRename { old_id: "iterations", new_id: "steps" }],
+            defaults: [InputDefault { name: "steps", value: number(20) }, InputDefault { name: "cfg", value: number(7) }] }
+    ] }
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+    let result = compile_workflow(doc, schemas, registry)?
+    let args = result.prompt.get("2")?.get("inputs")?
+    assert args.get("model")?.encode() == r#"["1",0]"#
+    assert args.get("steps")? == number(13)
+    assert args.get("cfg")? == number(7)
+    assert result.prompt.get("1")?.get("inputs")?.get("ckpt_name")? == .Str("model")
+    let wire = node_replacements(registry).get("OldLoader")?.at(0)?
+    assert wire.get("output_mapping")?.at(0)?.get("new_idx")? == number(0)
+    let missing = compile_workflow(doc, bloody.schema.snapshot([])?, registry)?
+    assert missing.diagnostics[0].suggested_replacement == .Some("CheckpointLoaderSimple")
+}
+
+test "workflow rejects a reroute cycle without recursion" {
+    let doc = parse_workflow(r#"{"version":0.4,"nodes":[
+        {"id":1,"type":"Reroute","inputs":[{"link":1}]},
+        {"id":2,"type":"SaveImage","inputs":[{"name":"images","link":2}]}],
+        "links":[[1,1,0,1,0,"IMAGE"],[2,1,0,2,0,"IMAGE"]]}"#)?
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+    let result = try compile_workflow(doc, schemas, migrations_v1())
+    assert result is .Err(.InvalidLink)
+}
+
+test "workflow seed controls may be omitted without shifting steps" {
+    let doc = parse_workflow(r#"{"version":1,"nodes":[
+        {"id":1,"type":"KSampler","widgets_values":[123,25,8,"euler","normal",1]},
+        {"id":2,"type":"KSamplerAdvanced","widgets_values":["enable",123,"randomize",25,8,"euler","normal",0,25,"disable"]},
+        {"id":3,"type":"KSampler","widgets_values":[123,"increment",25,8,"euler","normal",1]}]}"#)?
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {})?
+    let result = compile_workflow(doc, schemas, migrations_v1())?
+    for i in 1..4 {
+        let args = result.prompt.get("$i")?.get("inputs")?
+        assert args.get("steps")? == number(25)
+        assert args.get("sampler_name")? == .Str("euler")
+    }
+}
