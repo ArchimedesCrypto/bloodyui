@@ -1,0 +1,57 @@
+namespace bloody.gpu_metal
+
+test "Metal native probe, allocation and submission lifecycle" {
+    provide { MetalSys } {
+        let backend = MetalBackend.open(0) catch {
+            bloody.gpu_hal.ComputeError.Unsupported => return
+            e => fail e
+        }
+        defer MetalBackend.close(move backend)
+        let caps = backend.capabilities()
+        assert caps.backend == .Metal && backend.device_count() > 0
+        assert caps.total_vram_bytes > 0 && caps.warp_or_subgroup_size > 0
+        assert caps.max_shared_mem_bytes > 0
+        let lease = backend.allocate(bloody.gpu_hal.AllocDesc { bytes: 4096 })?
+        assert lease.bytes() == 4096
+        backend.release(move lease)
+        let ticket = backend.submit_noop(1)?
+        backend.wait(ticket)?
+        assert backend.poll(ticket)?
+        assert (try backend.submit_noop(3)) is .Err(.InvalidBinding)
+        let stale = ticket
+        stale.device_gen = 0
+        assert (try backend.poll(stale)) is .Err(.DeviceLost)
+    }
+}
+
+test "Apple unified memory catalog gates matrix kernels" {
+    let base = device_caps(0, 8192, 32768, 32, 1)
+    let apple7 = device_caps(0, 8192, 32768, 32, 3)
+    let specs = kernel_catalog()
+    assert base.backend == .Metal && base.supports_fp16 && !base.supports_tensor_cores
+    assert specs.len() == 6 && specs[1].supported(base)
+    assert !specs[5].supported(base) && specs[5].supported(apple7)
+    if !(std.os.target() is .MacOs) {
+        provide { MetalSys } {
+            let handle: u64 = 0
+            let bytes: u64 = 0
+            let shared: u32 = 0
+            let width: u32 = 0
+            let flags: u32 = 0
+            let family: u32 = 0
+            let count: u32 = 0
+            assert MetalSys.open(0, mut handle, mut bytes, mut shared, mut width, mut flags, mut family, mut count) == -9
+        }
+    }
+}
+
+test "simulated shared buffer uses the portable HAL lease and ticket contract" {
+    provide { bloody.gpu_hal.GpuCompute.Sim } {
+        let caps = device_caps(0, 8192, 32768, 32, 3)
+        let lease = bloody.gpu_hal.GpuCompute.allocate(bloody.gpu_hal.AllocDesc { bytes: caps.total_vram_bytes })?
+        defer bloody.gpu_hal.GpuCompute.release(move lease)
+        let ticket = bloody.gpu_hal.GpuCompute.submit_noop(2)?
+        bloody.gpu_hal.GpuCompute.wait(ticket)?
+        assert bloody.gpu_hal.GpuCompute.poll(ticket)? && lease.bytes() == 8192
+    }
+}

@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=256, local_size_y=1) in;
+layout(push_constant) uniform Params { uint rows, cols, depth; float scale; } p;
+layout(std430, binding=0) readonly buffer Buf0 { float a[]; };
+layout(std430, binding=1) writeonly buffer Buf1 { float dst[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.cols) dst[i] = a[i] / (1.0f + exp(-a[i]));
+}

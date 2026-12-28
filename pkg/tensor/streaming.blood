@@ -1,0 +1,106 @@
+namespace bloody.tensor.engine
+
+@derive(Copy, Eq)
+pub enum SplitAxis { Channel, Contraction }
+
+/// A unit is a whole channel or contraction slice, including its metadata.
+@derive(Copy)
+pub struct StreamBlock {
+    pub units: u64
+    pub unit_bytes: u64
+    pub axis: SplitAxis = .Channel
+}
+
+@derive(Copy, Eq)
+pub enum StreamOp { Upload, Compute, WaitFence, ReleaseSlot }
+
+/// Upload signals a transfer ticket and Compute depends on that ticket.
+pub struct BlockStreamPlan {
+    pub slot_bytes: u64
+    pub mode: VramMode
+    pub events: Vec<StreamEvent>
+}
+
+@derive(Copy)
+pub struct StreamEvent {
+    pub op: StreamOp
+    pub block: u64
+    pub first: u64
+    pub units: u64
+    pub bytes: u64
+    pub accumulate: bool
+    pub slot: u64
+    pub ticket: u64
+}
+
+fn retire_slot(mut events: Vec<StreamEvent>, tile: StreamEvent) {
+    let event = tile
+    event.op = .WaitFence
+    events.push(event)
+    event.op = .ReleaseSlot
+    events.push(event)
+}
+
+/// Pass weight_budget(.LowVram, ...) directly. NoVram uses two temporary
+/// transfer slots and keeps no allocation between invocations.
+pub fn BlockStreamPlan.new(mode: VramMode, weight_bytes: u64, transient_bytes: u64, blocks: [StreamBlock]) -> BlockStreamPlan fails { Error } {
+    if mode != .LowVram && mode != .NoVram { fail .InvalidValue }
+    let slot_bytes = if mode == .LowVram { weight_bytes } else { transient_bytes / 2 }
+    let events: Vec<StreamEvent> = []
+    let previous: Option<StreamEvent> = .None
+    let ticket: u64 = 0
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        if block.units == 0 || block.unit_bytes == 0 { fail .InvalidShape }
+        let capacity = slot_bytes / block.unit_bytes
+        if capacity == 0 { fail .OutOfMemory }
+        let first: u64 = 0
+        while first < block.units {
+            let units = std.num.min(capacity, block.units - first)
+            let tile = StreamEvent {
+                op: .Upload, block: i, first, units, bytes: units * block.unit_bytes
+                accumulate: first != 0 && block.axis == .Contraction
+                slot: ticket % 2, ticket: ticket + 1
+            }
+            events.push(tile)
+            tile.op = .Compute
+            events.push(tile)
+            if previous is .Some(old) { retire_slot(mut events, old) }
+            previous = .Some(tile)
+            ticket += 1
+            first += units
+        }
+    }
+    if previous is .Some(last) { retire_slot(mut events, last) }
+    BlockStreamPlan { slot_bytes, mode, events }
+}
+
+@derive(Copy, Eq)
+pub enum Recovery { FlushCaches, ShrinkWorkspace, SplitCfg, StreamBlocks, ShrinkVae, CpuFallback }
+
+/// T owns the committed latent, solver history and RNG snapshot together.
+/// Retry on a copy so failed attempts never advance the checkpoint.
+pub struct OomRecoveryLadder<T> {
+    priv committed: T
+    priv steps: Vec<Recovery>
+    priv rung: u64 = 0
+}
+
+pub fn OomRecoveryLadder.new<T>(move committed: T, allow_cpu: bool) -> OomRecoveryLadder<T> {
+    let steps: Vec<Recovery> = [.FlushCaches, .ShrinkWorkspace, .SplitCfg, .StreamBlocks, .ShrinkVae]
+    if allow_cpu { steps.push(.CpuFallback) }
+    OomRecoveryLadder { committed, steps }
+}
+
+pub fn OomRecoveryLadder.restore<T: std.Clone>(ladder: OomRecoveryLadder<T>) -> T { ladder.committed.clone() }
+
+pub fn OomRecoveryLadder.commit<T>(mut ladder: OomRecoveryLadder<T>, move state: T) {
+    ladder.committed = state
+    ladder.rung = 0
+}
+
+pub fn OomRecoveryLadder.next<T>(mut ladder: OomRecoveryLadder<T>) -> Recovery fails { Error } {
+    if ladder.rung >= ladder.steps.len() { fail .OutOfMemory }
+    ladder.rung += 1
+    ladder.steps[ladder.rung - 1]
+}

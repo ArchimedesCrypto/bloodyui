@@ -1,0 +1,15 @@
+namespace bloody.gpu_hal
+
+/// Grid dimensions are rounded up by the number of outputs per group.
+/// Layer norm produces one complete row per invocation.
+pub struct PortableKernelSpec {
+    pub entry: str
+    pub tile_x: u32
+    pub tile_y: u32 = 1
+    pub shared_bytes: u32 = 0
+    pub requires_matrix_f16: bool = false
+}
+
+pub fn PortableKernelSpec.supported(k: PortableKernelSpec, caps: DeviceCaps) -> bool {
+    k.shared_bytes <= caps.max_shared_mem_bytes && (!k.requires_matrix_f16 || (caps.supports_fp16 && caps.supports_tensor_cores && caps.warp_or_subgroup_size == 32))
+}

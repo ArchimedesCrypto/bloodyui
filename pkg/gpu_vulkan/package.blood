@@ -1,0 +1,22 @@
+Package {
+    name: "bloody_gpu_vulkan"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bloody_gpu_hal", source: .Path { path: "../gpu_hal" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bloody_vk_open",
+            "bloody_vk_close",
+            "bloody_vk_alloc",
+            "bloody_vk_release",
+            "bloody_vk_submit",
+            "bloody_vk_status",
+            "bloody_vk_generation"
+        ]
+        common: Link { c_sources: ["vulkan_bridge.c"] }
+        linux: Link { libs: ["dl"] }
+    }
+}

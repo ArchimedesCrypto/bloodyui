@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=16, local_size_y=16) in;
+layout(push_constant) uniform Params { uint rows, cols, depth; float scale; } p;
+layout(std430, binding=0) readonly buffer Buf0 { float a[]; };
+layout(std430, binding=1) readonly buffer Buf1 { float b[]; };
+layout(std430, binding=2) writeonly buffer Buf2 { float dst[]; };
+shared float A[16][16], B[16][16];
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy, local = gl_LocalInvocationID.xy;
+    uint x = local.x, y = local.y;
+    float sum = 0.0f;
+    for (uint t = 0; t < p.depth; t += 16) {
+        A[y][x] = pos.y < p.rows && t+x < p.depth ? a[pos.y*p.depth+t+x] : 0.0f;
+        B[y][x] = t+y < p.depth && pos.x < p.cols ? b[(t+y)*p.cols+pos.x] : 0.0f;
+        barrier();
+        for (uint k = 0; k < 16; ++k) sum += A[y][k] * B[k][x];
+        barrier();
+    }
+    if (pos.x < p.cols && pos.y < p.rows) dst[pos.y*p.cols+pos.x] = sum;
+}

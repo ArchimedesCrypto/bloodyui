@@ -1,0 +1,11 @@
+namespace bloody.gpu_vulkan
+
+pub fn kernel_catalog() -> Vec<bloody.gpu_hal.PortableKernelSpec> {
+    [
+        bloody.gpu_hal.PortableKernelSpec { entry: "vector_add.comp", tile_x: 256 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "matmul_tiled.comp", tile_x: 16, tile_y: 16, shared_bytes: 2048 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "layernorm.comp", tile_x: 64 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "silu.comp", tile_x: 256 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "sdpa_tiled.comp", tile_x: 64 }
+    ]
+}

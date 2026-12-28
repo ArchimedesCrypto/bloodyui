@@ -3,7 +3,7 @@ namespace bloody.samplers
 /// ComfyUI's legacy "ddim" sampler runs Euler. DdimUniform is a
 /// separate schedule choice and is never implicitly selected here.
 @derive(Copy, Eq)
-pub enum SamplerKind { Euler, EulerAncestral, Heun, Dpmpp2m, Ddim }
+pub enum SamplerKind { Euler, EulerAncestral, Heun, Dpmpp2m, Ddim, Dpmpp2mSde, DpmppSdeGpu }
 
 pub struct SampleOptions {
     pub add_noise: bool = true
@@ -33,6 +33,16 @@ fn ancestral(mut session: SamplingSession, x: bloody.tensor.engine.HostTensor, d
     let drift = euler(x, denoised, down)?
     let noise = session.prepare_noise(x, [])?
     combine(drift, 1.0, noise, up)?
+}
+
+fn sde_update(session: SamplingSession, x: bloody.tensor.engine.HostTensor, clean: bloody.tensor.engine.HostTensor, sigma: f32, next: f32, maximum: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let start = std.f64.round(sigma.to_f64() / maximum.to_f64() * 4294967296.0).to_u64()
+    let end = std.f64.round(next.to_f64() / maximum.to_f64() * 4294967296.0).to_u64()
+    let data = session.brownian.interval(start, end, x.len())?
+    let noise = bloody.tensor.engine.HostTensor.new(x.descriptor().shape.clone(), move data)?
+    let ratio = next / sigma
+    let drift = euler(x, clean, ratio * ratio)?
+    combine(drift, 1.0, noise, next * std.f32.sqrt(1.0 - ratio * ratio))?
 }
 
 /// Denoiser callback (unscaled latent, sigma) -> predicted clean latent.
@@ -87,6 +97,23 @@ pub fn SamplingSession.sample(
                     let slope = combine(predictor, 1.0 / next, corrected, -1.0 / next)?
                     let midpoint = combine(x, 0.5, predictor, 0.5)?
                     x = combine(midpoint, 1.0, slope, (next - sigma) * 0.5)?
+                }
+                .DpmppSdeGpu => {
+                    let middle = sigma * std.f32.sqrt(ratio)
+                    let predictor = sde_update(session, x, clean, sigma, middle, schedule[0])?
+                    let estimate = denoiser(predictor, middle)
+                    x = sde_update(session, x, estimate, sigma, next, schedule[0])?
+                }
+                .Dpmpp2mSde => {
+                    let h = -std.f32.ln(ratio)
+                    let estimate = clean.clone()
+                    if previous is .Some(old) {
+                        let adjustment = 0.5 * h / last_h
+                        estimate = combine(clean, 1.0 + adjustment, old, -adjustment)?
+                    }
+                    x = sde_update(session, x, estimate, sigma, next, schedule[0])?
+                    last_h = h
+                    previous = .Some(clean)
                 }
                 .Dpmpp2m => {
                     let h = -std.f32.ln(ratio)

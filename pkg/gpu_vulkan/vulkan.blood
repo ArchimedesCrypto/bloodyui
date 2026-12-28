@@ -1,0 +1,103 @@
+namespace bloody.gpu_vulkan
+
+pub shareable extern service VulkanSys {
+    fn open(index: u32, mut handle: u64, mut bytes: u64, mut shared: u32, mut width: u32, mut flags: u32, mut family: u32, mut count: u32) -> i32 = "bloody_vk_open";
+    fn generation() -> u32 = "bloody_vk_generation";
+    fn close(handle: u64) = "bloody_vk_close";
+    fn alloc(handle: u64, bytes: u64, mut id: u64) -> i32 = "bloody_vk_alloc";
+    fn release(handle: u64, id: u64) = "bloody_vk_release";
+    fn submit(handle: u64, value: u64) -> i32 = "bloody_vk_submit";
+    fn status(handle: u64, value: u64, block: u32) -> i32 = "bloody_vk_status";
+}
+
+pub linear struct VulkanBackend {
+    priv handle: u64
+    priv generation: u32
+    priv caps: bloody.gpu_hal.DeviceCaps
+    priv family: u32
+    priv count: u32
+    priv submitted: u64
+}
+
+fn check(code: i32) fails { bloody.gpu_hal.ComputeError } {
+    if code == 0 { return }
+    if code == -9 { fail .Unsupported }
+    if code == -1 || code == -2 { fail .OutOfMemory }
+    if code == -4 { fail .DeviceLost }
+    fail .KernelFailure
+}
+
+pub fn device_caps(index: u32, bytes: u64, shared: u32, width: u32, flags: u32) -> bloody.gpu_hal.DeviceCaps {
+    bloody.gpu_hal.DeviceCaps {
+        backend: .Vulkan
+        device_index: index
+        total_vram_bytes: bytes
+        max_shared_mem_bytes: shared
+        warp_or_subgroup_size: width
+        supports_fp16: (flags & 1) != 0
+        supports_bf16: false
+        supports_fp8: false
+        supports_tensor_cores: (flags & 2) != 0
+    }
+}
+
+pub fn VulkanBackend.open(index: u32) -> VulkanBackend needs { VulkanSys } fails { bloody.gpu_hal.ComputeError } {
+    let handle: u64 = 0
+    let bytes: u64 = 0
+    let shared: u32 = 0
+    let width: u32 = 0
+    let flags: u32 = 0
+    let family: u32 = 0
+    let count: u32 = 0
+    check(VulkanSys.open(index, mut handle, mut bytes, mut shared, mut width, mut flags, mut family, mut count))?
+    let caps = device_caps(index, bytes, shared, width, flags)
+    VulkanBackend { handle, generation: VulkanSys.generation(), caps, family, count, submitted: 0 }
+}
+
+pub fn VulkanBackend.capabilities(b: VulkanBackend) -> bloody.gpu_hal.DeviceCaps { b.caps }
+pub fn VulkanBackend.device_count(b: VulkanBackend) -> u32 { b.count }
+pub fn VulkanBackend.queue_family(b: VulkanBackend) -> u32 { b.family }
+
+pub fn VulkanBackend.allocate(mut b: VulkanBackend, desc: bloody.gpu_hal.AllocDesc) -> bloody.gpu_hal.BufferLease needs { VulkanSys } fails { bloody.gpu_hal.ComputeError } {
+    if desc.bytes == 0 || desc.alignment == 0 || (desc.alignment & (desc.alignment - 1)) != 0 { fail .InvalidShape }
+    let id: u64 = 0
+    check(VulkanSys.alloc(b.handle, desc.bytes, mut id))?
+    bloody.gpu_hal.new_buffer_lease(id, b.generation, desc.bytes, desc.pool)
+}
+
+pub fn VulkanBackend.release(mut b: VulkanBackend, move buf: bloody.gpu_hal.BufferLease) needs { VulkanSys } {
+    let (id, generation, _) = bloody.gpu_hal.consume_buffer_lease(move buf)
+    if generation == b.generation { VulkanSys.release(b.handle, id) }
+}
+
+/// The three logical queues share one serial hardware timeline.
+pub fn VulkanBackend.submit_noop(mut b: VulkanBackend, queue_id: u16) -> bloody.gpu_hal.Submission needs { VulkanSys } fails { bloody.gpu_hal.ComputeError } {
+    if queue_id > 2 { fail .InvalidBinding }
+    let fence_value = (b.submitted + 1) * 4 + queue_id.to_u64()
+    check(VulkanSys.submit(b.handle, fence_value))?
+    b.submitted += 1
+    bloody.gpu_hal.Submission { device_gen: b.generation, queue_id, fence_value }
+}
+
+fn validate(b: VulkanBackend, ticket: bloody.gpu_hal.Submission) fails { bloody.gpu_hal.ComputeError } {
+    if ticket.device_gen != b.generation { fail .DeviceLost }
+    if ticket.queue_id > 2 || ticket.fence_value < 4 || ticket.fence_value / 4 > b.submitted || ticket.fence_value % 4 != ticket.queue_id.to_u64() { fail .InvalidBinding }
+}
+
+pub fn VulkanBackend.poll(b: VulkanBackend, ticket: bloody.gpu_hal.Submission) -> bool needs { VulkanSys } fails { bloody.gpu_hal.ComputeError } {
+    validate(b, ticket)?
+    let result = VulkanSys.status(b.handle, ticket.fence_value, 0)
+    if result == 1 { return false }
+    check(result)?
+    true
+}
+
+pub fn VulkanBackend.wait(b: VulkanBackend, ticket: bloody.gpu_hal.Submission) needs { VulkanSys } fails { bloody.gpu_hal.ComputeError } {
+    validate(b, ticket)?
+    check(VulkanSys.status(b.handle, ticket.fence_value, 1))?
+}
+
+pub fn VulkanBackend.close(move b: VulkanBackend) needs { VulkanSys } {
+    let VulkanBackend { handle, .. } = b
+    VulkanSys.close(handle)
+}

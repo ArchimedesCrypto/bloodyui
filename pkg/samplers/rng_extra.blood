@@ -1,0 +1,112 @@
+namespace bloody.samplers
+
+/// Philox4x32-10. CUDA assigns subsequences to threads and advances
+/// the low counter in groups of four 32-bit draws.
+pub fn philox(seed: u64, subsequence: u64, group: u64) -> (u64, u64, u64, u64) {
+    let mask: u64 = 0xffffffff
+    let a = group & mask
+    let b = group >> 32
+    let c = subsequence & mask
+    let d = subsequence >> 32
+    let k0 = seed & mask
+    let k1 = seed >> 32
+    for _ in 0..10 {
+        let left = a * 0xd2511f53
+        let right = c * 0xcd9e8d57
+        a = (right >> 32) ^ b ^ k0
+        b = right & mask
+        c = (left >> 32) ^ d ^ k1
+        d = left & mask
+        k0 = (k0 + 0x9e3779b9) & mask
+        k1 = (k1 + 0xbb67ae85) & mask
+    }
+    (a, b, c, d)
+}
+
+fn normal_pair(x: u64, y: u64) -> (f32, f32) {
+    let radius = std.f32.sqrt(-2.0 * std.f32.ln((x.to_f32() + 0.5) / 4294967296.0))
+    let angle = (y.to_f32() + 0.5) * (std.f32.TAU / 4294967296.0)
+    (radius * std.f32.sin(angle), radius * std.f32.cos(angle))
+}
+
+@derive(Copy)
+pub struct ComfyCudaRng {
+    priv seed: u64
+    priv group: u64 = 0
+    pub max_blocks: u64 = 656
+}
+
+pub fn ComfyCudaRng.new(seed: u64) -> ComfyCudaRng { ComfyCudaRng { seed } }
+
+/// ATen grid-stride normal4 layout. Default grid cap is 82 SMs x 8 blocks.
+pub fn ComfyCudaRng.randn_f32(mut rng: ComfyCudaRng, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    if count == 0 { return out }
+    let stride = 256 * std.num.min((count - 1) / 256 + 1, std.num.max(1u64, rng.max_blocks))
+    let base: u64 = 0
+    while base < count {
+        for thread in 0..std.num.min(stride, count - base) {
+            let (a, b, c, d) = philox(rng.seed, thread, rng.group)
+            let (x, y) = normal_pair(a, b)
+            let (z, w) = normal_pair(c, d)
+            let i = base + thread
+            out[i] = x
+            if i + stride < count { out[i + stride] = y }
+            if i + 2 * stride < count { out[i + 2 * stride] = z }
+            if i + 3 * stride < count { out[i + 3 * stride] = w }
+        }
+        rng.group += 1
+        base += 4 * stride
+    }
+    out
+}
+
+@derive(Copy)
+pub struct ComfyBrownianRng {
+    priv seed: u64
+}
+
+pub fn ComfyBrownianRng.new(seed: u64) -> ComfyBrownianRng { ComfyBrownianRng { seed } }
+
+fn innovation(seed: u64, lane: u64, node: u64) -> f64 {
+    let (a, b, _, _) = philox(seed, lane, node)
+    let (value, _) = normal_pair(a, b)
+    value.to_f64()
+}
+
+/// Unit interval in 2^32 ticks. Heap indices key independent bridge
+/// innovations so subdivisions are consistent in either query order.
+fn brownian_at(seed: u64, lane: u64, tick: u64) -> f64 {
+    let lo: u64 = 0
+    let hi: u64 = 4294967296
+    let left: f64 = 0.0
+    let right = innovation(seed, lane, 0)
+    let node: u64 = 1
+    while tick != lo && tick != hi {
+        let mid = (lo + hi) / 2
+        let scale = 0.5 * std.f64.sqrt((hi - lo).to_f64() / 4294967296.0)
+        let value = (left + right) * 0.5 + scale * innovation(seed, lane, node)
+        if tick <= mid {
+            hi = mid
+            right = value
+            node *= 2
+        } else {
+            lo = mid
+            left = value
+            node = node * 2 + 1
+        }
+    }
+    if tick == lo { left } else { right }
+}
+
+/// Standardized signed increment, suitable for an SDE noise sampler.
+pub fn ComfyBrownianRng.interval(rng: ComfyBrownianRng, start: u64, end: u64, count: u64) -> Vec<f32> fails { bloody.tensor.engine.Error } {
+    if start == end || start > 4294967296 || end > 4294967296 { fail .InvalidValue }
+    let dt = std.f64.abs(end.to_f64() - start.to_f64()) / 4294967296.0
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for lane in 0..count {
+        let delta = brownian_at(rng.seed, lane, end) - brownian_at(rng.seed, lane, start)
+        out.push((delta / std.f64.sqrt(dt)).to_f32())
+    }
+    out
+}

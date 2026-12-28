@@ -31,3 +31,15 @@ initial scaling. With no maximum, initial noise is scaled by the starting
 sigma. For a continuation set `return_with_leftover_noise` on the first
 window and `disable_noise` on the second. Ancestral steps still draw noise.
 A new solver invocation starts with empty multistep history.
+
+`ComfyCuda` uses Philox4x32-10 with a 256-thread grid and four normal
+outputs per thread. The default 656-block cap matches the RTX 3090.
+For a different grid cap, set `ComfyCudaRng.max_blocks` before drawing.
+Normal transform rounding can vary across host and GPU math libraries.
+
+`ComfyBrownian` uses CPU initial noise and a separate Philox-keyed dyadic
+bridge for SDE intervals. `Dpmpp2mSde` and `DpmppSdeGpu` use the original
+schedule maximum to map sigma to integer ticks in [0, 2^32]. Subinterval
+queries reuse the same path regardless of order. Coincident ticks are
+invalid. This tests bridge consistency, without claiming bitwise parity
+with a specific torchsde entropy implementation.

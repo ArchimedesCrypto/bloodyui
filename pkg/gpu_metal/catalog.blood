@@ -1,0 +1,12 @@
+namespace bloody.gpu_metal
+
+pub fn kernel_catalog() -> Vec<bloody.gpu_hal.PortableKernelSpec> {
+    [
+        bloody.gpu_hal.PortableKernelSpec { entry: "vector_add_f32", tile_x: 256 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "matmul_tiled_f32", tile_x: 16, tile_y: 16, shared_bytes: 2048 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "layernorm_f32", tile_x: 64 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "silu_f32", tile_x: 256 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "sdpa_tiled_f32", tile_x: 64 }
+        bloody.gpu_hal.PortableKernelSpec { entry: "matmul_simdgroup_f16", tile_x: 8, tile_y: 8, requires_matrix_f16: true }
+    ]
+}

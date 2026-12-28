@@ -57,6 +57,7 @@ test "solver-specific updates before the terminal projection" {
             .Heun => 5.0
             .EulerAncestral => 5.0 + std.f32.sqrt(3.0) * 0.33669037
             .Dpmpp2m => 3.5
+            .Dpmpp2mSde | .DpmppSdeGpu => fail bloody.tensor.engine.Error.InvalidValue
         }
         near(result.latent.at(0)?, expected)
     }

@@ -1,0 +1,21 @@
+Package {
+    name: "bloody_gpu_metal"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "bloody_gpu_hal", source: .Path { path: "../gpu_hal" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bloody_metal_open",
+            "bloody_metal_close",
+            "bloody_metal_alloc",
+            "bloody_metal_release",
+            "bloody_metal_submit",
+            "bloody_metal_status",
+            "bloody_metal_generation"
+        ]
+        common: Link { c_sources: ["metal_bridge.c"] }
+    }
+}

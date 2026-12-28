@@ -5,6 +5,8 @@ Workspace {
         "pkg/core"
         "pkg/gpu_hal"
         "pkg/gpu_cuda"
+        "pkg/gpu_vulkan"
+        "pkg/gpu_metal"
         "pkg/tensor"
         "pkg/weights"
         "pkg/models"

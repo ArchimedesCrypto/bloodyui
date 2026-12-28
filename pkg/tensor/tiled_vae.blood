@@ -1,0 +1,77 @@
+namespace bloody.tensor.engine
+
+@derive(Copy, Eq)
+pub enum Feather { Linear, Cosine }
+
+@derive(Copy)
+pub struct TileConfig {
+    pub height: u64
+    pub width: u64
+    pub overlap: u64
+    /// Additional input context discarded before blending.
+    pub halo: u64 = 0
+    pub feather: Feather = .Cosine
+}
+
+fn feather_weight(i: u64, size: u64, overlap: u64, kind: Feather) -> f32 {
+    let edge = std.num.min(i + 1, size - i)
+    if edge > overlap { return 1.0 }
+    let t = edge.to_f32() / (overlap + 1).to_f32()
+    if kind == .Linear { t } else { 0.5 - 0.5 * std.f32.cos(std.f32.PI * t) }
+}
+
+/// NCHW, unit spatial scale. Clip context at image edges so the callback
+/// sees real image boundaries and can apply its usual padding there.
+pub fn tiled_process_2d(x: HostTensor, config: TileConfig, transform: HostTensor -> Result<HostTensor, Error>) -> HostTensor fails { Error } {
+    let shape = x.descriptor().shape
+    let overlap = config.overlap
+    if shape.len() != 4 || x.len() == 0 || config.height <= overlap || config.width <= overlap { fail .InvalidShape }
+    let h = shape[2]
+    let w = shape[3]
+    let planes = shape[0] * shape[1]
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    let weights: Vec<f32> = Vec.filled(h * w, 0.0)
+    let y: u64 = 0
+    while y < h {
+        let rows = std.num.min(config.height, h - y)
+        let top = std.num.min(y, config.halo)
+        let th = top + rows + std.num.min(h - y - rows, config.halo)
+        let col: u64 = 0
+        while col < w {
+            let cols = std.num.min(config.width, w - col)
+            let left = std.num.min(col, config.halo)
+            let tw = left + cols + std.num.min(w - col - cols, config.halo)
+            let data: Vec<f32> = Vec.with_capacity(planes * th * tw)
+            for p in 0..planes {
+                for r in 0..th {
+                    let start = (p * h + y - top + r) * w + col - left
+                    for c in 0..tw { data.push(x.at(start + c)?) }
+                }
+            }
+            let tile = HostTensor.new([shape[0], shape[1], th, tw], move data)?
+            let result = match transform(tile) {
+                .Ok(value) => value
+                .Err(e) => fail e
+            }
+            if result.descriptor().shape != tile.descriptor().shape { fail .InvalidShape }
+            for r in 0..rows {
+                let wy = feather_weight(r, rows, overlap, config.feather)
+                for c in 0..cols {
+                    let weight = wy * feather_weight(c, cols, overlap, config.feather)
+                    let pixel = (y + r) * w + col + c
+                    weights[pixel] += weight
+                    for p in 0..planes {
+                        let index = p * h * w + pixel
+                        out[index] += weight * result.at((p * th + top + r) * tw + left + c)?
+                    }
+                }
+            }
+            if cols == w - col { break }
+            col += cols - overlap
+        }
+        if rows == h - y { break }
+        y += rows - overlap
+    }
+    for i in 0..x.len() { out[i] = out[i] / weights[i % (h * w)] }
+    HostTensor.new(move shape, move out)?
+}

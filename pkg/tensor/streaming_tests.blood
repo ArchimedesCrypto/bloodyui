@@ -1,0 +1,70 @@
+namespace bloody.tensor.engine
+
+test "streaming overlaps upload with compute and drains both rotating slots" {
+    let blocks: Vec<StreamBlock> = [
+        StreamBlock { units: 5, unit_bytes: 4, axis: .Contraction }
+        StreamBlock { units: 3, unit_bytes: 3 }
+    ]
+    let modes: Vec<VramMode> = [.LowVram, .NoVram]
+    for mode in modes {
+        let plan = BlockStreamPlan.new(mode, weight_budget(mode, 16, 0, 0, 0, 0), 16, blocks)?
+        let events = plan.events
+        assert events.len() == 20
+        assert events[0].op == .Upload && events[1].op == .Compute
+        assert events[2].slot == 1 && events[2].accumulate
+        assert events[4].op == .WaitFence && events[5].op == .ReleaseSlot
+        assert events[6].first == 4 && events[6].bytes == 4
+        let live: Vec<u64> = [0, 0]
+        let bytes: u64 = 0
+        for e in events {
+            if e.op == .Upload {
+                assert live[e.slot] == 0 && e.bytes <= plan.slot_bytes
+                live[e.slot] = e.ticket
+                bytes += e.bytes
+            }
+            assert live[e.slot] == e.ticket
+            if e.op == .ReleaseSlot { live[e.slot] = 0 }
+        }
+        assert bytes == 29 && live[0] == 0 && live[1] == 0
+    }
+    assert (try BlockStreamPlan.new(.NoVram, 100, 7, blocks)) is .Err(.OutOfMemory)
+}
+
+test "OOM retries restore the last commit and stop after optional CPU" {
+    let state: Vec<u64> = [1, 2, 3]
+    let ladder = OomRecoveryLadder.new(move state, true)
+    let steps: Vec<Recovery> = [.FlushCaches, .ShrinkWorkspace, .SplitCfg, .StreamBlocks, .ShrinkVae, .CpuFallback]
+    for step in steps {
+        assert ladder.next()? == step
+        let attempt = ladder.restore()
+        assert attempt[0] == 1
+        attempt[0] = 9
+    }
+    assert (try ladder.next()) is .Err(.OutOfMemory)
+    ladder.commit([4, 5, 6])
+    assert ladder.restore()[0] == 4 && ladder.next()? == .FlushCaches
+    let strict = OomRecoveryLadder.new(1u64, false)
+    for i in 0..5 { assert strict.next()? == steps[i] }
+    assert (try strict.next()) is .Err(.OutOfMemory)
+}
+
+test "feathered edge tiles reconstruct identity linear and padded convolution" {
+    let data: Vec<f32> = []
+    for i in 0..252 { data.push((i % 13).to_f32()) }
+    let x = HostTensor.new([2, 2, 7, 9], move data)?
+    let kernel = HostTensor.new([2, 1, 3, 3], Vec.filled(18, 0.125))?
+    let conv = ConvConfig { padding: 1, groups: 2 }
+    let expected = conv2d(x, kernel, [], conv)?
+    let masks: Vec<Feather> = [.Linear, .Cosine]
+    for feather in masks {
+        let config = TileConfig { height: 4, width: 5, overlap: 2, halo: 1, feather }
+        let same = tiled_process_2d(x, config, { tile => .Ok(tile.clone()) })?
+        let doubled = tiled_process_2d(x, config, { tile => .Ok(scale(tile, 2.0)) })?
+        let filtered = tiled_process_2d(x, config, { tile => try conv2d(tile, kernel, [], conv) })?
+        for i in 0..x.len() {
+            assert std.f32.abs(same.at(i)? - x.at(i)?) < 0.00001
+            assert std.f32.abs(doubled.at(i)? - 2.0 * x.at(i)?) < 0.00001
+            assert std.f32.abs(filtered.at(i)? - expected.at(i)?) < 0.00001
+        }
+    }
+}

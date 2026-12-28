@@ -1,7 +1,7 @@
 namespace bloody.samplers
 
 @derive(Copy, Eq)
-pub enum RngProfile { ComfyCpu, BloodPortable }
+pub enum RngProfile { ComfyCpu, BloodPortable, ComfyCuda, ComfyBrownian }
 
 /// torch.Generator accepts a u64 seed but uses MT19937 with 32-bit words.
 pub struct ComfyCpuRng {
@@ -118,16 +118,29 @@ pub fn BloodPortableRng.randn_f32(mut rng: BloodPortableRng, count: u64) -> Vec<
 pub struct SamplingSession {
     priv profile: RngProfile
     priv cpu: ComfyCpuRng
+    priv cuda: ComfyCudaRng
+    priv brownian: ComfyBrownianRng
     priv portable: BloodPortableRng
 }
 
 pub fn SamplingSession.new(profile: RngProfile, seed: u64) -> SamplingSession {
-    SamplingSession { profile, cpu: ComfyCpuRng.new(seed), portable: BloodPortableRng.new(seed) }
+    // Separate the bridge root from the first Philox initial-noise draw.
+    let tree_seed = if profile == .ComfyBrownian { seed } else { seed ^ 0x9e3779b97f4a7c15 }
+    SamplingSession {
+        profile
+        cuda: ComfyCudaRng.new(seed)
+        brownian: ComfyBrownianRng.new(tree_seed)
+        cpu: ComfyCpuRng.new(seed)
+        portable: BloodPortableRng.new(seed)
+    }
 }
 
 fn draw(mut session: SamplingSession, count: u64) -> Vec<f32> {
-    if session.profile == .ComfyCpu { return session.cpu.randn_f32(count) }
-    session.portable.randn_f32(count)
+    match session.profile {
+        .ComfyCpu | .ComfyBrownian => session.cpu.randn_f32(count)
+        .ComfyCuda => session.cuda.randn_f32(count)
+        .BloodPortable => session.portable.randn_f32(count)
+    }
 }
 
 /// Empty indices select one whole-batch draw. Indexed batches advance the

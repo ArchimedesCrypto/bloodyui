@@ -1,0 +1,39 @@
+namespace bloody.gpu_vulkan
+
+test "Vulkan native probe, allocation and submission lifecycle" {
+    provide { VulkanSys } {
+        let backend = VulkanBackend.open(0) catch {
+            bloody.gpu_hal.ComputeError.Unsupported => return
+            e => fail e
+        }
+        defer VulkanBackend.close(move backend)
+        let caps = backend.capabilities()
+        assert caps.backend == .Vulkan && backend.device_count() > 0
+        assert caps.total_vram_bytes > 0 && caps.warp_or_subgroup_size > 0
+        assert caps.max_shared_mem_bytes > 0
+        let lease = backend.allocate(bloody.gpu_hal.AllocDesc { bytes: 4096 })?
+        assert lease.bytes() == 4096
+        backend.release(move lease)
+        let ticket = backend.submit_noop(1)?
+        backend.wait(ticket)?
+        assert backend.poll(ticket)?
+        assert (try backend.submit_noop(3)) is .Err(.InvalidBinding)
+        let stale = ticket
+        stale.device_gen = 0
+        assert (try backend.poll(stale)) is .Err(.DeviceLost)
+    }
+}
+
+test "Vulkan rejects missing devices without retaining a context" {
+    provide { VulkanSys } {
+        let result = try VulkanBackend.open(std.u32.MAX)
+        let rejected = match move result {
+            .Ok(backend) => {
+                VulkanBackend.close(move backend)
+                false
+            }
+            .Err(err) => err == .Unsupported
+        }
+        assert rejected
+    }
+}
