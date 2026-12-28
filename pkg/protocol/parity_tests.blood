@@ -1,0 +1,72 @@
+namespace bloody.protocol
+
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.Value.parse(std.sys.Fs.read_text("tests/parity/protocol/$name.json")?)?
+}
+
+test "all pinned feature keys and websocket JSON envelopes encode byte for byte after compaction" {
+    let features = provide { std.sys.Host } { fixture("features")? }.encode()
+    let flags = std.json.decode<FeatureFlags>(features)?
+    assert flags.max_upload_size == 104857600
+    assert flags.extension.manager.supports_v4
+    assert std.json.encode(flags) == features
+    let reply = WsEvent.FeatureFlags { data: flags }
+    let wire = encode_ws(reply)
+    assert encode_ws(decode_ws(wire)?) == wire
+    let events = provide { std.sys.Host } { fixture("ws_events")? }.get("json")?
+    assert events.len() == 6
+    for i in 0..events.len() {
+        let json = events.at(i)?.encode()
+        let event = decode_ws(json)?
+        assert encode_ws(event) == json
+    }
+    let last = decode_ws(events.at(5)?.encode())?
+    assert last is .Executing { data: Executing { node: .None, .. } }
+    assert (try decode_ws(r#"{"type":"executing","data":{"prompt_id":"p"}}"#)).is_err()
+}
+
+test "all pinned binary frames decode into the expected payload and reencode byte for byte" {
+    let frames = provide { std.sys.Host } { fixture("ws_events")? }.get("binary")?
+    assert frames.len() == 5
+    let png = std.enc.hex_decode_vec(frames.at(1)?.get("hex")?.as_str() ?? "")?
+    for i in 0..frames.len() {
+        let vector = frames.at(i)?
+        let bytes = std.enc.hex_decode_vec(vector.get("hex")?.as_str() ?? "")?
+        let event = decode_binary(bytes, i == 3)?
+        match event {
+            .Preview(format, image) => {
+                assert vector.get("event")?.as_u64() == .Some(1)
+                let name = if format == .Jpeg { "JPEG" } else { "PNG" }
+                assert vector.get("format")? == .Str(move name)
+                assert image == bytes.slice(8, bytes.len())
+            }
+            .Text(prompt, node, text) => {
+                assert vector.get("event")?.as_u64() == .Some(3)
+                assert prompt == vector.get("prompt_id")?.as_str()
+                assert node == "3:é"
+                assert text == "step ✓"
+            }
+            .PreviewWithMetadata(meta, image) => {
+                assert vector.get("event")?.as_u64() == .Some(4)
+                assert std.json.encode(meta) == vector.get("metadata")?.encode()
+                assert image == png.slice(8, png.len())
+            }
+        }
+        assert encode_binary(event)? == bytes
+    }
+}
+
+test "invalid headers, lengths, UTF-8 and metadata fail closed" {
+    let invalid: Vec<str> = [
+        "", "000000", "00000002", "00000005", "00000001000000", "0000000100000001",
+        "000000010000000300", "00000003ffffffff", "0000000300000002ff",
+        "0000000300000001ff", "0000000300000000ff", "00000004ffffffff",
+        "00000004000000017b00", "00000004000000027b7d00", "0000000400000001ff00"
+    ]
+    for hex in invalid {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        assert (try decode_binary(bytes, false)).is_err()
+    }
+    let truncated = std.enc.hex_decode_vec("0000000300000001700000000231")?
+    assert (try decode_binary(truncated, true)).is_err()
+}

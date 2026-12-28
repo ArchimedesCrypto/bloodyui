@@ -1,0 +1,118 @@
+namespace bloody.protocol
+
+@derive(Eq)
+pub struct Route {
+    pub method: str
+    pub path: str
+    pub canonical: str
+}
+
+/// Ordinary endpoints are reachable under both spellings. Internal routes,
+/// jobs, assets, the frontend root and the WebSocket have dedicated mounts.
+pub fn routes() -> Vec<Route> {
+    let table: Vec<Route> = []
+    let get_paths: Vec<str> = [
+        "/prompt",
+        "/queue",
+        "/history",
+        "/history/{prompt_id}",
+        "/object_info",
+        "/object_info/{node_class}",
+        "/node_replacements",
+        "/extensions",
+        "/workflow_templates",
+        "/i18n",
+        "/global_subgraphs",
+        "/global_subgraphs/{id}",
+        "/default_workflow",
+        "/models",
+        "/models/{folder}",
+        "/embeddings",
+        "/experiment/models",
+        "/experiment/models/{folder}",
+        "/experiment/models/preview/{folder}/{path_index}/{filename:.*}",
+        "/view_metadata/{folder_name}",
+        "/view",
+        "/users",
+        "/settings",
+        "/settings/{id}",
+        "/userdata",
+        "/v2/userdata",
+        "/userdata/{file}",
+        "/system_stats",
+        "/features",
+        "/chat/waiting",
+        "/chat/history",
+        "/chat/files",
+        "/api/jobs",
+        "/api/jobs/{job_id}",
+        "/internal/logs",
+        "/internal/logs/raw",
+        "/internal/folder_paths",
+        "/internal/files/{directory_type}",
+        "/api/assets",
+        "/api/assets/tags/refine",
+        "/api/assets/seed/status",
+        "/api/assets/{id}",
+        "/api/assets/{id}/content",
+        "/api/tags",
+        "/api/tasks/{id}",
+        "/ws",
+        "/"
+    ]
+    register(mut table, "GET", get_paths)
+    let post_paths: Vec<str> = [
+        "/prompt",
+        "/queue",
+        "/history",
+        "/interrupt",
+        "/free",
+        "/upload/image",
+        "/upload/mask",
+        "/users",
+        "/settings",
+        "/settings/{id}",
+        "/userdata/{file}",
+        "/userdata/{file}/move/{dest}",
+        "/chat/input",
+        "/chat/files",
+        "/chat/reset",
+        "/api/jobs/{job_id}/cancel",
+        "/api/jobs/cancel",
+        "/api/assets/from-hash",
+        "/api/assets",
+        "/api/assets/{id}/tags",
+        "/api/assets/seed",
+        "/api/assets/seed/cancel",
+        "/api/assets/prune"
+    ]
+    register(mut table, "POST", post_paths)
+    let delete_paths: Vec<str> = [
+        "/userdata/{file}",
+        "/api/assets/{id}",
+        "/api/assets/{id}/tags"
+    ]
+    register(mut table, "DELETE", delete_paths)
+    let head_paths: Vec<str> = [
+        "/api/assets/hash/{hash}"
+    ]
+    register(mut table, "HEAD", head_paths)
+    let put_paths: Vec<str> = [
+        "/api/assets/{id}"
+    ]
+    register(mut table, "PUT", put_paths)
+    let patch_paths: Vec<str> = [
+        "/internal/logs/subscribe"
+    ]
+    register(mut table, "PATCH", patch_paths)
+    table
+}
+
+priv fn register(mut table: Vec<Route>, method: str, paths: Vec<str>) {
+    for path in paths {
+        table.push(Route { method: method.clone(), path: path.clone(), canonical: path.clone() })
+        if path != "/" && path != "/ws" && !path.starts_with("/api/") && !path.starts_with("/internal/") {
+            table.push(Route { method: method.clone(), path: "/api$path", canonical: path.clone() })
+        }
+    }
+}

@@ -1,0 +1,179 @@
+namespace bloody.protocol
+
+@derive(std.Json, Copy)
+pub struct ClientFeatureFlags {
+    pub supports_preview_metadata: bool = false
+    pub supports_progress_text_metadata: bool = false
+}
+
+@derive(std.Json, Copy)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ClientEvent {
+    FeatureFlags { data: ClientFeatureFlags }
+}
+
+/// A single selection per session prevents sending duplicate previews.
+pub fn ClientFeatureFlags.preview(flags: ClientFeatureFlags, meta: PreviewMetadata, move image: Vec<u8>) -> BinaryEvent fails { FrameError } {
+    if flags.supports_preview_metadata { return .PreviewWithMetadata(meta.clone(), move image) }
+    let format: LegacyFormat = match meta.image_type {
+        "image/jpeg" => .Jpeg
+        "image/png" => .Png
+        _ => fail .Unsupported
+    }
+    .Preview(format, move image)
+}
+
+pub fn ClientFeatureFlags.text(flags: ClientFeatureFlags, prompt: str, node: str, text: str) -> BinaryEvent {
+    let id: Option<str> = if flags.supports_progress_text_metadata { .Some(prompt.clone()) } else { .None }
+    .Text(move id, node.clone(), text.clone())
+}
+
+@derive(std.Json)
+pub struct Status {
+    pub status: QueueStatus
+    @std.Json(omit_empty)
+    pub sid: Option<str>
+}
+
+@derive(std.Json)
+pub struct Lifecycle {
+    pub prompt_id: str
+    pub timestamp: u64
+}
+
+@derive(std.Json)
+pub struct ExecutionCached {
+    pub nodes: Vec<str>
+    pub prompt_id: str
+    pub timestamp: u64
+}
+
+@derive(std.Json)
+pub struct Executing {
+    pub node: Option<str>
+    @std.Json(omit_empty)
+    pub display_node: Option<str>
+    pub prompt_id: str
+}
+
+@derive(std.Json)
+pub struct Progress {
+    pub value: std.json.Number
+    pub max: std.json.Number
+    pub prompt_id: str
+    pub node: str
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum NodeState { Pending, Running, Finished, Error }
+
+@derive(std.Json)
+pub struct NodeProgress {
+    pub value: std.json.Number
+    pub max: std.json.Number
+    pub state: NodeState
+    pub node_id: str
+    pub prompt_id: str
+    pub display_node_id: str
+    pub parent_node_id: Option<str>
+    pub real_node_id: str
+}
+
+@derive(std.Json)
+pub struct ProgressState {
+    pub prompt_id: str
+    pub nodes: Map<str, NodeProgress>
+}
+
+@derive(std.Json)
+pub struct Executed {
+    pub node: str
+    pub display_node: str
+    pub output: std.json.Value
+    pub prompt_id: str
+    @std.Json(omit_empty)
+    pub cached: Option<bool>
+}
+
+@derive(std.Json)
+pub struct ExecutionError {
+    pub prompt_id: str
+    pub node_id: Option<str>
+    pub node_type: Option<str>
+    pub executed: Vec<str>
+    pub exception_message: str
+    pub exception_type: str
+    pub traceback: Vec<str>
+    pub current_inputs: std.json.Value
+    pub current_outputs: std.json.Value
+    pub timestamp: u64
+}
+
+@derive(std.Json)
+pub struct ExecutionInterrupted {
+    pub prompt_id: str
+    pub node_id: Option<str>
+    pub node_type: Option<str>
+    pub executed: Vec<str>
+    pub timestamp: u64
+}
+
+@derive(std.Json, Copy)
+pub struct TerminalSize {
+    pub cols: u64
+    pub rows: u64
+}
+
+@derive(std.Json)
+pub struct LogEntry {
+    pub t: str
+    pub m: str
+}
+
+@derive(std.Json)
+pub struct Logs {
+    pub entries: Vec<LogEntry>
+    pub size: Option<TerminalSize>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum WsEvent {
+    Status { data: Status }
+    FeatureFlags { data: FeatureFlags }
+    ExecutionStart { data: Lifecycle }
+    ExecutionCached { data: ExecutionCached }
+    Executing { data: Executing }
+    Progress { data: Progress }
+    ProgressState { data: ProgressState }
+    Executed { data: Executed }
+    ExecutionSuccess { data: Lifecycle }
+    ExecutionError { data: ExecutionError }
+    ExecutionInterrupted { data: ExecutionInterrupted }
+    Logs { data: Logs }
+}
+
+pub fn encode_ws(event: WsEvent) -> str {
+    if event is .ProgressState { data } {
+        let active: Map<str, NodeProgress> = Map.new()
+        data.nodes.for_each { id, node =>
+            if node.state != .Pending { active.insert(id.clone(), node.clone()) }
+        }
+        return std.json.encode(WsEvent.ProgressState {
+            data: ProgressState { prompt_id: data.prompt_id.clone(), nodes: move active }
+        })
+    }
+    std.json.encode(event)
+}
+
+pub fn decode_ws(json: str) -> WsEvent fails { std.json.Bad } {
+    let event = std.json.decode<WsEvent>(json)?
+    // A missing key must never be interpreted as the explicit completion sentinel.
+    if event is .Executing { data } {
+        if data.node.is_none() {
+            let _ = std.json.Cursor.new(json).field("data")?.field("node")?
+        }
+    }
+    event
+}
