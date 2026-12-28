@@ -1,0 +1,258 @@
+namespace bloody.verify_models
+
+/// One admitted job, a pure dependency, optional lazy branch, expandable body
+/// and an effectful sink. Crash/recovery, reload and disconnect may each occur
+/// once. Fences and late completions may outlive the terminal job.
+@derive(Copy, Eq, Hash, Show)
+struct Schedule {
+    pub submitted: bool = false
+    pub queued: bool = false
+    pub active: bool = false
+    pub dep: bool = false
+    pub requested: bool = false
+    pub lazy_done: bool = false
+    pub started: bool = false
+    pub inflight: bool = false
+    pub publications: u32 = 0
+    pub cancelled: bool = false
+    pub terminal: bool = false
+    pub history: bool = false
+    pub fenced: bool = false
+    pub freed: bool = false
+    pub expanded: bool = false
+    pub back_edge: bool = false
+    pub generation: u32 = 0
+    pub pinned: u32 = 0
+    pub executing: u32 = 0
+    pub effects: u32 = 0
+    pub disconnected: bool = false
+    pub restarted: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Action {
+    Submit, Activate, CacheHit, Resolve, RequestLazy, RunLazy, Start, Complete,
+    Expand, Cycle, Block, Cancel, GpuFence, Evict, Disconnect, ReloadPlugin, Restart, Retry, Idle
+}
+
+@derive(Copy)
+struct SchedulerModel { pub mutation: u32 = 0 }
+
+impl verify.Named<Action> for SchedulerModel {
+    fn action_name(_m: SchedulerModel, a: Action) -> str {
+        match a {
+            .Submit => "submit"
+            .Activate => "activate"
+            .CacheHit => "cache_hit"
+            .Resolve => "resolve"
+            .RequestLazy => "request_lazy"
+            .RunLazy => "run_lazy"
+            .Start => "start"
+            .Complete => "complete"
+            .Expand => "expand"
+            .Cycle => "cycle"
+            .Block => "block"
+            .Cancel => "cancel"
+            .GpuFence => "gpu_fence"
+            .Evict => "evict"
+            .Disconnect => "disconnect"
+            .ReloadPlugin => "reload_plugin"
+            .Restart => "restart"
+            .Retry => "retry"
+            .Idle => "idle"
+        }
+    }
+}
+
+fn terminal(s: Schedule) -> Schedule {
+    Schedule { terminal: true, history: true, active: false, queued: false, ..s }
+}
+
+/// At each nonterminal state there is a scheduler-owned progress action.
+/// Each such transition strictly advances submit -> activate -> resolve ->
+/// [lazy] -> start -> complete. Environmental actions are bounded and cannot
+/// undo progress. This gives a decreasing rank under fair scheduling.
+fn progress(m: SchedulerModel, s: Schedule) -> Option<Action> {
+    if s.terminal { return .None }
+    if !s.submitted { return .Some(.Submit) }
+    if s.queued { return .Some(.Activate) }
+    if !s.dep { return .Some(.Resolve) }
+    if s.requested && !s.lazy_done { return .Some(.RunLazy) }
+    if !s.started { return .Some(.Start) }
+    if s.inflight && m.mutation != 6 { return .Some(.Complete) }
+    .None
+}
+
+impl verify.Model<Schedule, Action> for SchedulerModel {
+    fn init(_m: SchedulerModel, mut out: Vec<Schedule>) { out.push(Schedule {}) }
+
+    fn actions(m: SchedulerModel, s: Schedule, mut out: Vec<Action>) {
+        if progress(m, s) is .Some(a) { out.push(a) }
+        if !s.submitted { return }
+        if !s.terminal {
+            out.push(.Cancel)
+            if !s.disconnected { out.push(.Disconnect) }
+            if s.generation == 0 { out.push(.ReloadPlugin) }
+        }
+        if !s.restarted { out.push(.Restart) }
+        if s.active && !s.started {
+            if !s.dep { out.push(.CacheHit) }
+            if s.dep && !s.requested { out.push(.RequestLazy) }
+            if m.mutation == 1 && !s.dep { out.push(.Start) }
+            if m.mutation == 2 && !s.requested && !s.lazy_done { out.push(.RunLazy) }
+            out.push(.Block)
+        }
+        if s.inflight && !s.cancelled && !s.expanded {
+            out.push(.Expand)
+            out.push(.Cycle)
+        }
+        if s.inflight && s.cancelled { out.push(.Complete) }
+        if s.started && !s.fenced { out.push(.GpuFence) }
+        if s.terminal && s.started && !s.freed { out.push(.Evict) }
+        if s.publications == 1 { out.push(.Retry) }
+        out.push(.Idle)
+    }
+
+    fn step(m: SchedulerModel, s: Schedule, a: Action) -> Option<Schedule> {
+        let next = s
+        match a {
+            .Submit => {
+                next.submitted = true
+                next.queued = true
+            }
+            .Activate => {
+                next.active = true
+                next.queued = false
+            }
+            .CacheHit | .Resolve => next.dep = true
+            .RequestLazy => next.requested = true
+            .RunLazy => next.lazy_done = true
+            .Start => {
+                next.started = true
+                next.inflight = true
+                next.pinned = s.generation
+                next.executing = s.generation
+                next.effects += 1
+            }
+            .Complete => {
+                next.inflight = false
+                if !s.cancelled || m.mutation == 4 { next.publications += 1 }
+                next = terminal(next)
+            }
+            .Expand => next.expanded = true
+            .Cycle => {
+                if m.mutation == 7 { next.back_edge = true }
+                else {
+                    next.inflight = false
+                    next = terminal(next)
+                }
+            }
+            .Block => next = terminal(next)
+            .Cancel => {
+                next.cancelled = true
+                next = terminal(next)
+            }
+            .GpuFence => next.fenced = true
+            .Evict => {
+                if s.fenced || m.mutation == 5 { next.freed = true }
+            }
+            .Idle => {}
+            .Disconnect => next.disconnected = true
+            .ReloadPlugin => {
+                next.generation += 1
+                if m.mutation == 8 { next.executing = next.generation }
+            }
+            .Restart => {
+                next.restarted = true
+                if s.active {
+                    next.cancelled = true
+                    next = terminal(next)
+                }
+                if m.mutation == 10 { next.history = false }
+            }
+            .Retry => {
+                if m.mutation == 3 { next.publications += 1 }
+                if m.mutation == 9 { next.effects += 1 }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: SchedulerModel, s: Schedule, mut broken: Vec<verify.FailureId>) {
+        if s.started && (!s.dep || (s.requested && !s.lazy_done)) {
+            broken.push(verify.FailureId.invariant("start", .Custom("dependency")))
+        }
+        if s.lazy_done && !s.requested {
+            broken.push(verify.FailureId.invariant("lazy", .Custom("unrequested")))
+        }
+        if s.publications > 1 {
+            broken.push(verify.FailureId.invariant("publish", .Custom("duplicate")))
+        }
+        if s.cancelled && s.publications > 0 {
+            broken.push(verify.FailureId.invariant("cancel", .Custom("stale")))
+        }
+        if s.freed && !s.fenced {
+            broken.push(verify.FailureId.invariant("evict", .Custom("premature")))
+        }
+        if s.submitted && !s.terminal && progress(m, s) is .None {
+            broken.push(verify.FailureId.invariant("fairness", .Custom("stalled")))
+        }
+        if s.back_edge {
+            broken.push(verify.FailureId.invariant("expand", .Custom("cycle")))
+        }
+        if s.inflight && s.executing != s.pinned {
+            broken.push(verify.FailureId.invariant("reload", .Custom("invalidated")))
+        }
+        if s.effects > 1 {
+            broken.push(verify.FailureId.invariant("retry", .Custom("effect")))
+        }
+        if s.history != s.terminal || s.queued != (s.submitted && !s.active && !s.terminal) ||
+            (s.terminal && s.active) {
+            broken.push(verify.FailureId.invariant("jobs", .Custom("inconsistent")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Predicate { Admitted, Terminal }
+
+impl verify.Temporal<Schedule, Action, Predicate, u32> for SchedulerModel {
+    fn holds(_m: SchedulerModel, p: Predicate, s: Schedule) -> bool {
+        match p {
+            .Admitted => s.submitted
+            .Terminal => s.terminal
+        }
+    }
+
+    fn law(_m: SchedulerModel, a: Action) -> Option<u32> {
+        match a {
+            .Activate | .Resolve | .RunLazy | .Start | .Complete => .Some(0)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: SchedulerModel, law: u32) -> u8 { law.to_u8() }
+
+    fn properties(_m: SchedulerModel, mut props: Vec<verify.Property<Predicate>>,
+        mut fair: Vec<verify.Fairness<u32>>) {
+        props.push(.LeadsTo { trigger: .Admitted, response: .Terminal })
+        fair.push(.Weak { law: 0 })
+    }
+}
+
+test "scheduler exhausts all ten invariants" {
+    let spec = verify.spec<SchedulerModel, Schedule, Action>(SchedulerModel {})
+    let space = spec.explore(.{ name: "scheduler", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 100
+    spec.liveness(space, .{ name: "fair_termination" })
+}
+
+test "scheduler rejects each of ten independent mutations" {
+    let expected: Vec<str> = ["start", "lazy", "publish", "cancel", "evict", "fairness", "expand", "reload", "retry", "jobs"]
+    for i in 1..11 {
+        let spec = verify.spec<SchedulerModel, Schedule, Action>(SchedulerModel { mutation: i.to_u32() })
+        let explored = spec.try_explore(.{ name: "scheduler_mutation", deadlock: true })
+        assert explored.verdict is verify.Proof.Violated { id, .. } && id.op == expected[i - 1]
+    }
+}

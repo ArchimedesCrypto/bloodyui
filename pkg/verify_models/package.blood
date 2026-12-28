@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
+        Dep { name: "bloody_graph", source: .Path { path: "../graph" }, caps: [] }
+        Dep { name: "bloody_executor", source: .Path { path: "../executor" }, caps: [] }
         Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "bloody_gpu_hal", source: .Path { path: "../gpu_hal" }, caps: [] }
     ]

@@ -13,6 +13,7 @@ Workspace {
         "pkg/plugin_abi"
         "pkg/workflow"
         "pkg/graph"
+        "pkg/executor"
         "pkg/storage"
         "pkg/protocol"
         "pkg/client"
