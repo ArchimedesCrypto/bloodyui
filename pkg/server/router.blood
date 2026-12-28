@@ -17,6 +17,8 @@ struct Server {
     pub runtime: bloody.runtime.EngineRuntime
     pub boot: str
     pub logs: Vec<str> = []
+    pub stats_json: str = ""
+    pub stats_at_ms: u64 = 0
 }
 
 fn features(s: Server) -> bloody.protocol.FeatureFlags {
@@ -27,15 +29,22 @@ fn features(s: Server) -> bloody.protocol.FeatureFlags {
         node_replacements: false, assets: false, server_boot_id: s.boot.clone(), deploy_to_cloud: false }
 }
 
-fn stats(s: Server) -> str needs { bloody.core.Hardware } {
+fn stats(mut s: Server) -> str needs { std.sys.Clock, bloody.core.Hardware } {
+    let now = now_ms()
+    if !s.stats_json.is_empty() && now >= s.stats_at_ms && now - s.stats_at_ms < 1000 {
+        return s.stats_json.clone()
+    }
     let gpu = bloody.core.Hardware.probe()
     let devices: Vec<bloody.protocol.DeviceStats> = []
     if gpu.total > 0 {
         devices.push(bloody.protocol.DeviceStats { name: "cuda:0", device_type: "cuda", index: 0,
             vram_total: gpu.total, vram_free: gpu.free, torch_vram_total: gpu.total, torch_vram_free: gpu.free })
     }
-    std.json.encode(bloody.protocol.SystemStats { devices, system: bloody.protocol.SystemInfo { os: "windows",
+    let encoded = std.json.encode(bloody.protocol.SystemStats { devices, system: bloody.protocol.SystemInfo { os: "windows",
         ram_total: 0, ram_free: 0, comfyui_version: "0.50.0", blood_version: "0.0.25", argv: s.config.args.clone() } })
+    s.stats_json = encoded.clone()
+    s.stats_at_ms = now
+    encoded
 }
 
 fn uuid() -> str needs { std.sys.Random } {
@@ -97,7 +106,7 @@ fn route(mut s: Server, mut db: bloody.storage.persistence.StorageDb, req: Reque
     if get {
         match p {
             "/features" => return json(std.json.encode(features(s)))
-            "/system_stats" => return json(stats(s))
+            "/system_stats" => return json(stats(mut s))
             "/prompt" => return json(std.json.encode(s.runtime.status()))
             "/queue" => return json(std.json.encode(s.runtime.queue_state()))
             "/object_info" => return json(s.runtime.info().encode())
@@ -175,7 +184,11 @@ fn route(mut s: Server, mut db: bloody.storage.persistence.StorageDb, req: Reque
         }
         "/free" => {
             let flags = std.json.decode<bloody.protocol.FreeRequest>(body) ?? fail .BadRequest
-            if flags.unload_models || flags.free_memory { s.runtime.free() }
+            if flags.unload_models || flags.free_memory {
+                s.runtime.free()
+                s.stats_at_ms = 0
+                s.stats_json = ""
+            }
         }
         "/history" => {
             let control = std.json.decode<bloody.protocol.QueueControl>(body) ?? fail .BadRequest

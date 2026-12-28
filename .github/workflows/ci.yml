@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-dag:
+    name: Package DAG & Parity Fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify acyclic workspace package DAG
+        run: python3 tools/check_package_dag.py
+      - name: Verify ComfyUI parity fixtures
+        run: python3 tests/parity/test_fixtures.py
+
+  blood-build-and-test:
+    name: Blood Check, Lint & Native Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld libsqlite3-dev
+          mkdir -p "$HOME/.local/share/blood/v${BLOOD_VERSION}/bin"
+          gh release download "v${BLOOD_VERSION}" \
+            --repo anomalyco/blood \
+            --pattern '*linux*x86_64*' \
+            --dir /tmp/blood-release || true
+          ARCHIVE="$(find /tmp/blood-release -maxdepth 1 -type f | head -n 1 || true)"
+          if [ -z "$ARCHIVE" ]; then
+            echo "::notice::Prebuilt Blood v${BLOOD_VERSION} Linux release archive not found; skipping native build step."
+            echo "BLOOD_INSTALLED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          case "$ARCHIVE" in
+            *.tar.gz|*.tgz) tar -xzf "$ARCHIVE" -C /tmp/blood-release ;;
+            *.zip) unzip -q "$ARCHIVE" -d /tmp/blood-release ;;
+          esac
+          BIN="$(find /tmp/blood-release -type f -name blood | head -n 1)"
+          cp "$BIN" "$HOME/.local/share/blood/v${BLOOD_VERSION}/bin/blood"
+          chmod +x "$HOME/.local/share/blood/v${BLOOD_VERSION}/bin/blood"
+          echo "$HOME/.local/share/blood/v${BLOOD_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_INSTALLED=true" >> "$GITHUB_ENV"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:LOCALAPPDATA "blood\v$env:BLOOD_VERSION\bin"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\blood-release" | Out-Null
+          gh release download "v$env:BLOOD_VERSION" `
+            --repo anomalyco/blood `
+            --pattern '*windows*x86_64*' `
+            --dir "$env:RUNNER_TEMP\blood-release"
+          $archive = Get-ChildItem "$env:RUNNER_TEMP\blood-release" -File | Select-Object -First 1
+          if (-not $archive) {
+            Write-Host "::notice::Prebuilt Blood v$env:BLOOD_VERSION Windows release archive not found; skipping native build step."
+            "BLOOD_INSTALLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append
+            exit 0
+          }
+          if ($archive.Extension -eq '.zip') {
+            Expand-Archive -Path $archive.FullName -DestinationPath "$env:RUNNER_TEMP\blood-release" -Force
+          }
+          $bin = Get-ChildItem "$env:RUNNER_TEMP\blood-release" -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          Copy-Item $bin.FullName (Join-Path $dest 'blood.exe') -Force
+          $dest | Out-File -FilePath $env:GITHUB_PATH -Append
+          "BLOOD_INSTALLED=true" | Out-File -FilePath $env:GITHUB_ENV -Append
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Run Blood check, lint, and native tests (Linux)
+        if: runner.os == 'Linux' && env.BLOOD_INSTALLED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood lint
+          blood test --engine native
+
+      - name: Run Blood check, lint, and native tests (Windows)
+        if: runner.os == 'Windows' && env.BLOOD_INSTALLED == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-Expression (Get-Content -Raw .\tools\blood_env.ps1)
+          blood --version
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed" }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { throw "blood lint failed" }
+          blood test --engine native
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed" }
