@@ -4,7 +4,7 @@ fn append_tensor(mut out: Vec<f32>, t: bloody.tensor.engine.HostTensor) fails { 
     for i in 0..t.len() { out.push(t.at(i)?) }
 }
 
-fn encode_text(c: Clip, global: bool, text: str, merges: str) -> bloody.models.ClipOutput fails { bloody.tensor.engine.Error } {
+pub fn encode_text(c: Clip, global: bool, text: str, merges: str) -> bloody.models.ClipOutput fails { bloody.tensor.engine.Error } {
     let cfg = if c.local.tiny {
         bloody.models.ClipConfig { width: 4, heads: 2, layers: 2, projection: if global { 4 } else { 0 }, quick_gelu: !global }
     } else if global { bloody.models.clip_g() } else { bloody.models.clip_l() }
@@ -46,7 +46,7 @@ fn text_region(c: Clip, text: str, merges: str) -> Region fails { bloody.tensor.
     Region { entry: bloody.samplers.CondEntry { embedding: bloody.tensor.engine.HostTensor.new([1, shape[1], shape[2]+d], move data)?, pooled: .Some(g.pooled.clone()) } }
 }
 
-fn conditions(a: Inputs, s: NodeValueStore, name: str) -> Vec<Region> fails { bloody.tensor.engine.Error } {
+pub fn conditions(a: Inputs, s: NodeValueStore, name: str) -> Vec<Region> fails { bloody.tensor.engine.Error } {
     let .Conditioning(v) = a.value(s, name)? else { fail .InvalidValue }
     if v.is_empty() { fail .InvalidValue }
     v.clone()

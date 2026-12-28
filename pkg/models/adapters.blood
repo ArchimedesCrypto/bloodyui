@@ -1,0 +1,72 @@
+namespace bloody.models
+
+/// Kohya module names index an immutable table shared by every branch.
+pub struct AdapterSet {
+    pub targets: Map<str,u64> = []
+    pub patches: Vec<bloody.weights.Adapter> = []
+}
+
+pub fn AdapterSet.add(mut a: AdapterSet, name: str, move patch: bloody.weights.Patch) {
+    let id = a.patches.len()
+    a.targets.insert(move name.clone(), id)
+    a.patches.push(bloody.weights.Adapter { id, patch: move patch })
+}
+
+pub fn Weights.apply_adapter(mut p: Weights, a: AdapterSet, prefix: str, strength: f32, checkpoint: u64)
+    -> u64 fails { bloody.tensor.engine.Error } {
+    let matched: u64 = 0
+    for key in p.tensors.keys() {
+        if !key.ends_with(".weight") { continue }
+        let name = key.replace(".weight", "").replace(".", "_")
+        let .Some(index) = a.targets.get_view("$prefix$name") else { continue }
+        let i = index.to_owned()
+        let .Some(t) = p.tensors.get_view(key) else { fail .InvalidValue }
+        let shape = dims(t)
+        if shape.len() < 2 || shape[0] == 0 { fail .InvalidShape }
+        let base = bloody.weights.ModelInstance.new(bloody.weights.BaseWeight { checkpoint_id: checkpoint,
+            tensor_index: i, rows: shape[0], cols: t.len()/shape[0] })
+        let branch = base.with_patch(bloody.weights.PatchRef { index: i, patch_id: i, strength, hooks: [] })
+        let merged = branch.materialize(flat(t)?, a.patches, 0.0) ?? fail .InvalidValue
+        p.tensors.insert(move key.clone(), bloody.tensor.engine.HostTensor.new(move shape, move merged)?)
+        matched += 1
+    }
+    matched
+}
+
+fn factor(p: Weights, down: str, up: str) -> bloody.weights.LowRank fails { bloody.tensor.engine.Error } {
+    let .Some(d) = p.tensors.get_view(down) else { fail .InvalidValue }
+    let .Some(u) = p.tensors.get_view(up) else { fail .InvalidValue }
+    if dims(d).len() < 2 || dims(u).len() < 2 || dims(d)[0] != dims(u)[1] { fail .InvalidShape }
+    bloody.weights.LowRank { rank: dims(d)[0], a: flat(d)?, b: flat(u)? }
+}
+
+pub fn parse_adapters(p: Weights) -> AdapterSet fails { bloody.tensor.engine.Error } {
+    let a = AdapterSet {}
+    for key in p.tensors.keys() {
+        if key.ends_with(".lora_down.weight") {
+            let n = key.replace(".lora_down.weight", "")
+            let f = factor(p, key, "$n.lora_up.weight")?
+            let alpha = f.rank.to_f32()
+            if p.tensors.get_view("$n.alpha") is .Some(t) { alpha = t.at(0)? }
+            if p.tensors.get_view("$n.dora_scale") is .Some(m) {
+                a.add(n, .DoRA { direction: move f, alpha, magnitude: flat(m)? })
+            } else { a.add(n, .LoRA(move f, alpha)) }
+        } else if key.ends_with(".hada_w1_b") {
+            let n = key.replace(".hada_w1_b", "")
+            let f = factor(p, key, "$n.hada_w1_a")?
+            if p.tensors.get_view("$n.alpha") is .Some(t) {
+                let scale = t.at(0)? / f.rank.to_f32()
+                for v in mut f.b { v *= scale }
+            }
+            a.add(n, .LoHa(move f, factor(p, "$n.hada_w2_b", "$n.hada_w2_a")?))
+        } else if key.ends_with(".lokr_w1") {
+            let n = key.replace(".lokr_w1", "")
+            let .Some(l) = p.tensors.get_view(key) else { fail .InvalidValue }
+            let .Some(r) = p.tensors.get_view("$n.lokr_w2") else { fail .InvalidValue }
+            if dims(l).len() != 2 { fail .InvalidShape }
+            a.add(n, .LoKr { left: flat(l)?, right: flat(r)?, left_rows: dims(l)[0], left_cols: dims(l)[1] })
+        }
+    }
+    if a.patches.is_empty() { fail .InvalidValue }
+    a
+}

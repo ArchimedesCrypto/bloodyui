@@ -1,0 +1,116 @@
+namespace bloody.nodes_extras
+
+fn bhwc(x: bloody.tensor.engine.HostTensor) -> bool {
+    let d = x.descriptor().shape
+    d.len() == 4 && d[1] != 3 && d[3] == 3
+}
+
+fn rgb(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = x.descriptor().shape
+    if d.len() != 4 || x.len() == 0 { fail .InvalidShape }
+    if d[1] == 3 { return x.clone() }
+    if !bhwc(x) { fail .InvalidShape }
+    let data: Vec<f32> = []
+    for b in 0..d[0] {
+        for c in 0..3 {
+            for i in 0..(d[1]*d[2]) { data.push(x.at((b*d[1]*d[2]+i)*3+c)?) }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([d[0],3,d[1],d[2]],move data)?
+}
+
+fn upscale_model(a: bloody.nodes_core.Inputs, mut s: ExtrasStore) -> bloody.graph.RuntimeValue needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let name = a.string("model_name","")?
+    if name is "tiny-rrdb-2x" | "tiny-rrdb-4x" {
+        let cfg = bloody.models.RRDBConfig { width: 4, growth: 2, blocks: 1, scale: if name == "tiny-rrdb-2x" { 2 } else { 4 } }
+        return s.put("UPSCALE_MODEL",.Upscaler(bloody.models.Weights.tiny(),cfg))
+    }
+    let p = load_weights(mut s,"upscale_models",name)?
+    let .Some(first) = p.tensors.get_view("conv_first.weight") else { fail .InvalidValue }
+    let .Some(growth) = p.tensors.get_view("body.0.rdb1.conv1.weight") else { fail .InvalidValue }
+    let .Some(up) = p.tensors.get_view("conv_up1.weight") else { fail .InvalidValue }
+    for t in [first.clone(),growth.clone(),up.clone()] { if t.descriptor().shape.len() != 4 { fail .InvalidShape } }
+    let width = first.descriptor().shape[0]
+    let blocks: u64 = 0
+    while p.tensors.get_view("body.$blocks.rdb1.conv1.weight").is_some() { blocks += 1 }
+    let cfg = bloody.models.RRDBConfig { width, blocks, growth: growth.descriptor().shape[0],
+        scale: if p.tensors.get_view("conv_up2.weight").is_some() { 4 } else { 2 }, shuffle: up.descriptor().shape[0] != width }
+    s.put("UPSCALE_MODEL",.Upscaler(move p,cfg))
+}
+
+fn upscale_image(a: bloody.nodes_core.Inputs, s: ExtrasStore) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let .Upscaler(p,cfg) = s.get(a,"upscale_model","UPSCALE_MODEL")? else { fail .InvalidValue }
+    let .Image(image) = a.value(s.core,"image")? else { fail .InvalidValue }
+    let x = bloody.models.upscale(p,cfg,rgb(image)?)?
+    let d = x.descriptor().shape
+    let data: Vec<f32> = []
+    let n = d[2]*d[3]
+    if bhwc(image) {
+        for b in 0..d[0] {
+            for i in 0..n {
+                for c in 0..3 { data.push(std.f32.clamp(x.at((b*3+c)*n+i)?,0.0,1.0)) }
+            }
+        }
+        return bloody.tensor.engine.HostTensor.new([d[0],d[2],d[3],3],move data)?
+    }
+    for i in 0..x.len() { data.push(std.f32.clamp(x.at(i)?,0.0,1.0)) }
+    bloody.tensor.engine.HostTensor.new(move d,move data)?
+}
+
+fn tiled(encode: bool, a: bloody.nodes_core.Inputs, s: bloody.nodes_core.NodeValueStore) -> bloody.nodes_core.NodeValue fails { bloody.tensor.engine.Error } {
+    let .Vae(v) = a.value(s,"vae")? else { fail .InvalidValue }
+    let cfg = if v.tiny {
+        bloody.models.VaeConfig { widths: [4,4,8,8], groups: 2, blocks: 1, format: bloody.models.latent_format(v.xl) }
+    } else { bloody.models.kl_vae(v.xl) }
+    let size = a.size("tile_size",512)?
+    let overlap = a.size("overlap",64)?
+    if size > 4096 || size <= overlap || size%8 != 0 || overlap%8 != 0 { fail .InvalidShape }
+    if encode {
+        let .Image(pixels) = a.value(s,"pixels")? else { fail .InvalidValue }
+        let tiles = bloody.tensor.engine.TileConfig { height: size, width: size, overlap, halo: overlap }
+        let samples = bloody.tensor.engine.tiled_resample_2d(rgb(pixels)?,tiles,8,1,cfg.format.channels,
+            { x => try bloody.models.vae_encode(v.weights,cfg,x) })?
+        return .Latent(bloody.nodes_core.Latent { samples: move samples })
+    }
+    let .Latent(z) = a.value(s,"samples")? else { fail .InvalidValue }
+    let tiles = bloody.tensor.engine.TileConfig { height: size/8, width: size/8, overlap: overlap/8, halo: overlap/8 }
+    .Image(bloody.tensor.engine.tiled_resample_2d(z.samples,tiles,1,8,3,{ x => try bloody.models.vae_decode(v.weights,cfg,x) })?)
+}
+
+priv fn window(x: bloody.tensor.engine.HostTensor, top: u64, left: u64, h: u64, w: u64, vertical: bool, horizontal: bool)
+    -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = x.descriptor().shape
+    let data: Vec<f32> = []
+    for p in 0..(d[0]*d[1]) {
+        for i in 0..h {
+            let row = p*d[2]+top+if vertical { h-1-i } else { i }
+            for j in 0..w {
+                let col = left+if horizontal { w-1-j } else { j }
+                data.push(x.at(row*d[3]+col)?)
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([d[0],d[1],h,w],move data)?
+}
+
+fn transform(id: str, a: bloody.nodes_core.Inputs, s: bloody.nodes_core.NodeValueStore) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let .Image(x) = a.value(s,if id == "ImageBatch" { "image1" } else { "image" })? else { fail .InvalidValue }
+    let d = x.descriptor().shape
+    if d.len() != 4 || x.len() == 0 { fail .InvalidShape }
+    if id == "ImageCrop" {
+        let top = std.num.min(d[2]-1,a.size("y",0)?)
+        let left = std.num.min(d[3]-1,a.size("x",0)?)
+        return window(x,top,left,std.num.min(d[2]-top,a.size("height",512)?),std.num.min(d[3]-left,a.size("width",512)?),false,false)?
+    }
+    if id == "ImageFlip" {
+        let vertical = a.string("flip_method","x-axis: vertically")? == "x-axis: vertically"
+        return window(x,0,0,d[2],d[3],vertical,!vertical)?
+    }
+    let .Image(y) = a.value(s,"image2")? else { fail .InvalidValue }
+    let e = y.descriptor().shape
+    if e.len() != 4 || d[1] != e[1] { fail .InvalidShape }
+    let data: Vec<f32> = []
+    append(mut data,x)?
+    append(mut data,resize(y,d[2],d[3],true,"bicubic")?)?
+    bloody.tensor.engine.HostTensor.new([d[0]+e[0],d[1],d[2],d[3]],move data)?
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "bloody_nodes_extras"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Db, .Stdio]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bloody_nodes_core", source: .Path { path: "../nodes_core" }, caps: [.Fs, .Clock, .Db, .Stdio] }
+        Dep { name: "bloody_graph", source: .Path { path: "../graph" }, caps: [] }
+        Dep { name: "bloody_schema", source: .Path { path: "../schema" }, caps: [] }
+        Dep { name: "bloody_models", source: .Path { path: "../models" }, caps: [.Fs] }
+        Dep { name: "bloody_samplers", source: .Path { path: "../samplers" }, caps: [] }
+        Dep { name: "bloody_tensor", source: .Path { path: "../tensor" }, caps: [] }
+        Dep { name: "bloody_weights", source: .Path { path: "../weights" }, caps: [.Fs] }
+    ]
+}

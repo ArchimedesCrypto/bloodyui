@@ -128,6 +128,9 @@ pub struct InputSpec {
     pub tooltip: Option<str> = .None
     pub advanced: bool = false
     pub widget: Option<WidgetMeta> = .None
+    /// Nested V1 input groups for dynamic combo and autogrow sockets.
+    pub dynamic_options: Option<std.json.Value> = .None
+    pub dynamic_template: Option<std.json.Value> = .None
 }
 
 pub struct OutputSpec {

@@ -1,0 +1,70 @@
+namespace bloody.nodes_core
+
+@derive(Copy)
+pub struct Keyframe { pub percent: f32, pub strength: f32 }
+
+pub struct Hook {
+    pub adapter: u64
+    pub model: f32
+    pub clip: f32
+    pub frames: Vec<Keyframe> = []
+}
+
+pub fn Hook.scale(h: Hook, percent: f32) -> f32 {
+    if h.frames.is_empty() { return 1.0 }
+    let prev = h.frames[0]
+    if percent <= prev.percent { return prev.strength }
+    for i in 1..h.frames.len() {
+        let next = h.frames[i]
+        if percent <= next.percent {
+            return std.f32.lerp(prev.strength, next.strength, (percent-prev.percent)/(next.percent-prev.percent))
+        }
+        prev = next
+    }
+    prev.strength
+}
+
+/// A branch owns only a reference to the previous slot and adapter table.
+/// Resolve on demand at the consumer, never during a graph fork.
+pub fn NodeValueStore.branch(mut s: NodeValueStore, handle: bloody.graph.RuntimeValue, tag: str, hook: Hook)
+    -> bloody.graph.RuntimeValue fails { bloody.tensor.engine.Error } {
+    let .OpaqueHandle { kind: name, id, gen } = handle else { fail .InvalidValue }
+    let .Some(v) = s.slots.get_view(id) else { fail .InvalidValue }
+    if gen != s.generation || name != tag || kind(v) != tag || hook.adapter >= s.adapters.len() { fail .InvalidValue }
+    s.put(.Branch { tag: tag.clone(), source: handle.clone(), hook: hook.clone() })
+}
+
+// Follow only older slots in this generation. Apply oldest first, with
+// one owned result for the consumer regardless of the number of forks.
+fn NodeValueStore.patched(s: NodeValueStore, id: u64, tag: str) -> NodeValue fails { bloody.tensor.engine.Error } {
+    let chain: Vec<Hook> = []
+    let key = id
+    while s.slots.get_view(key) is .Some(v) {
+        let .Branch { source, hook, .. } = v else { break }
+        let .OpaqueHandle { kind: name, id: parent, gen } = source else { fail .InvalidValue }
+        if parent >= key || name != tag || gen != s.generation || hook.adapter >= s.adapters.len() { fail .InvalidValue }
+        chain.push(hook.clone())
+        key = parent
+    }
+    let original = s.slots.get(key) ?? fail .InvalidValue
+    if kind(original) != tag { fail .InvalidValue }
+    match move original {
+        .Model(m) => {
+            for i in 0..chain.len() {
+                let h = chain[chain.len()-1-i]
+                let _ = m.weights.apply_adapter(s.adapters[h.adapter], "lora_unet_", h.model, key)?
+            }
+            .Model(move m)
+        }
+        .Clip(c) => {
+            let prefix = if c.local.xl { "lora_te1_text_model_" } else { "lora_te_text_model_" }
+            for i in 0..chain.len() {
+                let h = chain[chain.len()-1-i]
+                let _ = c.local.weights.apply_adapter(s.adapters[h.adapter], prefix, h.clip, key)?
+                if c.local.xl { let _ = c.global.apply_adapter(s.adapters[h.adapter], "lora_te2_text_model_", h.clip, key)? }
+            }
+            .Clip(move c)
+        }
+        _ => fail .InvalidValue
+    }
+}

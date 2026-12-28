@@ -1,0 +1,199 @@
+namespace bloody.nodes_extras
+
+pub struct ExtraFiles {
+    pub text_encoders: Vec<str> = []
+    pub controlnet: Vec<str> = []
+    pub upscale_models: Vec<str> = []
+    pub loras: Vec<str> = []
+}
+
+fn port(name: str, tag: str) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: bloody.schema.socket(tag) }
+}
+
+fn opt(move p: bloody.schema.InputSpec) -> bloody.schema.InputSpec {
+    p.section = .Optional
+    move p
+}
+
+fn combo(name: str, options: Vec<str>) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: .Combo,
+        widget: .Some(bloody.schema.WidgetMeta { options: options.clone() }) }
+}
+
+fn integer(name: str, value: u64, min: u64, max: u64, step: u64) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: .Int, widget: .Some(bloody.schema.WidgetMeta {
+        default_value: .Some(std.json.Value.from_u64(value)), min: .Some(std.json.Value.from_u64(min)),
+        max: .Some(std.json.Value.from_u64(max)), step: .Some(std.json.Value.from_u64(step)) }) }
+}
+
+fn number(name: str, value: f64, min: f64, max: f64, step: f64) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: .Float, widget: .Some(bloody.schema.WidgetMeta {
+        default_value: .Some(std.json.Value.from_f64(value)), min: .Some(std.json.Value.from_f64(min)),
+        max: .Some(std.json.Value.from_f64(max)), step: .Some(std.json.Value.from_f64(step)) }) }
+}
+
+fn prompt(name: str) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: .String,
+        widget: .Some(bloody.schema.WidgetMeta { multiline: true, dynamic_prompts: true }) }
+}
+
+fn node(id: str, category: str, move inputs: Vec<bloody.schema.InputSpec>, tags: [str]) -> bloody.schema.NodeSchema {
+    let n = bloody.schema.NodeSchema { id: id.clone(), category: category.clone(), legacy: true, inputs: move inputs }
+    let module = match id {
+        "CLIPTextEncodeSDXL" => "nodes_clip_sdxl"
+        "TripleCLIPLoader" | "CLIPTextEncodeSD3" | "EmptySD3LatentImage" => "nodes_sd3"
+        "CLIPTextEncodeFlux" | "FluxGuidance" => "nodes_flux"
+        "ModelSamplingFlux" => "nodes_model_advanced"
+        "ImageCrop" | "ImageFlip" => "nodes_images"
+        "StartLoop" | "EndLoop" => "nodes_loop"
+        "UpscaleModelLoader" | "ImageUpscaleWithModel" => "nodes_upscale_model"
+        _ => if id.contains("Hook") { "nodes_hooks" } else { "" }
+    }
+    if !module.is_empty() { n.python_module = "comfy_extras.$module" }
+    n.legacy = module is "" | "nodes_hooks" | "nodes_model_advanced"
+    n.flags.experimental = module == "nodes_hooks"
+    n.flags.deprecated = id is "ControlNetApply" | "ImageBatch"
+    for p in mut n.inputs {
+        p.advanced = p.name is "tile_size" | "overlap" | "temporal_size" | "temporal_overlap" |
+            "empty_padding" | "crop_h" | "crop_w" | "device" | "base_shift" | "max_shift"
+    }
+    if id.contains("Loader") || id.starts_with("CreateHook") { n.cache_policy = .External }
+    for tag in tags { n.outputs.push(bloody.schema.OutputSpec { socket_type: bloody.schema.socket(tag) }) }
+    move n
+}
+
+priv fn nested(move inputs: Vec<bloody.schema.InputSpec>) -> std.json.Value {
+    let n = bloody.schema.NodeSchema { id: "nested", inputs: move inputs }
+    bloody.schema.node_info(n).get("input") ?? .Null
+}
+
+priv fn option(key: str, move inputs: Vec<bloody.schema.InputSpec>) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("key",.Str(key.clone()))
+    obj.push("inputs",nested(move inputs))
+    std.json.ObjectBuilder.finish(move obj)
+}
+
+priv fn matched(name: str, template: str) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: .MatchType { template_id: template.clone(), allowed_types: "*" } }
+}
+
+priv fn hidden(name: str, kind: bloody.schema.HiddenInputKind) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), section: .Hidden, socket_type: .Hidden(kind) }
+}
+
+priv fn toggle(name: str) -> bloody.schema.InputSpec {
+    bloody.schema.InputSpec { name: name.clone(), socket_type: .Boolean,
+        widget: .Some(bloody.schema.WidgetMeta { default_value: .Some(.Bool(false)) }) }
+}
+
+pub fn extras_catalog(files: ExtraFiles) -> bloody.schema.NodeRegistrySnapshot fails { bloody.schema.DuplicateNode } {
+    let nodes: Vec<bloody.schema.NodeSchema> = []
+    let clip = port("clip","CLIP")
+    let model = port("model","MODEL")
+    let cond = port("conditioning","CONDITIONING")
+    let image = port("image","IMAGE")
+    let samples = port("samples","LATENT")
+    let first = combo("clip_name1",files.text_encoders)
+    let second = combo("clip_name2",files.text_encoders)
+    let guidance = number("guidance",3.5,0.0,100.0,0.1)
+    let width = integer("width",1024,16,16384,8)
+    let height = integer("height",1024,16,16384,8)
+    nodes.push(node("DualCLIPLoader","model/loaders",[first.clone(),second.clone(),
+        combo("type",["sdxl","sd3","flux"]),opt(combo("device",["default","cpu"]))],["CLIP"]))
+    nodes.push(node("TripleCLIPLoader","model/loaders",[first.clone(),second.clone(),
+        combo("clip_name3",files.text_encoders)],["CLIP"]))
+    nodes.push(node("CLIPTextEncodeSDXL","conditioning",[clip.clone(),integer("width",1024,0,16384,1),
+        integer("height",1024,0,16384,1),integer("crop_w",0,0,16384,1),integer("crop_h",0,0,16384,1),
+        integer("target_width",1024,0,16384,1),integer("target_height",1024,0,16384,1),
+        prompt("text_g"),prompt("text_l")],["CONDITIONING"]))
+    nodes.push(node("EmptySD3LatentImage","model/latent",[integer("width",1024,16,16384,16),
+        integer("height",1024,16,16384,16),integer("batch_size",1,1,4096,1)],["LATENT"]))
+    nodes.push(node("CLIPTextEncodeSD3","conditioning",[clip.clone(),prompt("clip_l"),prompt("clip_g"),
+        prompt("t5xxl"),combo("empty_padding",["none","empty_prompt"])],["CONDITIONING"]))
+    nodes.push(node("CLIPTextEncodeFlux","conditioning",[clip.clone(),prompt("clip_l"),prompt("t5xxl"),guidance.clone()],["CONDITIONING"]))
+    nodes.push(node("FluxGuidance","conditioning",[cond.clone(),guidance.clone()],["CONDITIONING"]))
+    nodes.push(node("ModelSamplingFlux","advanced/model",[model.clone(),number("max_shift",1.15,0.0,100.0,0.01),
+        number("base_shift",0.5,0.0,100.0,0.01),width.clone(),height.clone()],["MODEL"]))
+    let control = port("control_net","CONTROL_NET")
+    let strength = number("strength",1.0,0.0,10.0,0.01)
+    nodes.push(node("ControlNetLoader","model/loaders",[combo("control_net_name",files.controlnet)],["CONTROL_NET"]))
+    nodes.push(node("ControlNetApply","conditioning/controlnet",[cond.clone(),control.clone(),image.clone(),
+        strength.clone(),opt(port("mask","MASK"))],["CONDITIONING"]))
+    let advanced = node("ControlNetApplyAdvanced","conditioning/controlnet",[port("positive","CONDITIONING"),
+        port("negative","CONDITIONING"),control.clone(),image.clone(),strength.clone(),
+        number("start_percent",0.0,0.0,1.0,0.001),number("end_percent",1.0,0.0,1.0,0.001),
+        opt(port("vae","VAE")),opt(port("mask","MASK"))],["CONDITIONING","CONDITIONING"])
+    advanced.outputs[0].name = "positive"
+    advanced.outputs[1].name = "negative"
+    nodes.push(move advanced)
+    nodes.push(node("UpscaleModelLoader","model/loaders",[combo("model_name",files.upscale_models)],["UPSCALE_MODEL"]))
+    nodes.push(node("ImageUpscaleWithModel","image/upscaling",[port("upscale_model","UPSCALE_MODEL"),image.clone()],["IMAGE"]))
+    let lora = combo("lora_name",files.loras)
+    let sm = number("strength_model",1.0,-20.0,20.0,0.01)
+    let sc = number("strength_clip",1.0,-20.0,20.0,0.01)
+    let prev = opt(port("prev_hooks","HOOKS"))
+    nodes.push(node("LoraLoaderAdvanced","model/loaders",[model.clone(),clip.clone(),lora.clone(),sm.clone(),sc.clone()],["MODEL","CLIP"]))
+    nodes.push(node("CreateHookLora","advanced/hooks",[lora.clone(),sm.clone(),sc.clone(),prev.clone()],["HOOKS"]))
+    nodes.push(node("CreateHookLoraModelOnly","advanced/hooks",[lora.clone(),sm.clone(),prev.clone()],["HOOKS"]))
+    nodes.push(node("SetHookKeyframes","advanced/hooks",[port("hooks","HOOKS"),opt(port("hook_kf","HOOK_KEYFRAMES"))],["HOOKS"]))
+    for id in ["CombineHooks","CombineHooks2"] {
+        nodes.push(node(id,"advanced/hooks",[opt(port("hooks_A","HOOKS")),opt(port("hooks_B","HOOKS"))],["HOOKS"]))
+    }
+    nodes.push(node("SetModelHooksOnCond","advanced/hooks/manual",[cond.clone(),port("hooks","HOOKS")],["CONDITIONING"]))
+    for encode in [true,false] {
+        let id = if encode { "VAEEncodeTiled" } else { "VAEDecodeTiled" }
+        let input = if encode { port("pixels","IMAGE") } else { samples.clone() }
+        nodes.push(node(id,"model/latent",[move input,port("vae","VAE"),integer("tile_size",512,64,4096,if encode { 64 } else { 32 }),
+            integer("overlap",64,0,4096,32),integer("temporal_size",64,8,4096,4),integer("temporal_overlap",8,4,4096,4)],
+            [if encode { "LATENT" } else { "IMAGE" }]))
+    }
+    let method = combo("upscale_method",["nearest-exact","bilinear","area","bicubic","bislerp"])
+    nodes.push(node("LatentUpscale","model/latent",[samples.clone(),method.clone(),integer("width",512,0,16384,8),
+        integer("height",512,0,16384,8),combo("crop",["disabled","center"])],["LATENT"]))
+    nodes.push(node("LatentUpscaleBy","model/latent",[samples.clone(),method.clone(),number("scale_by",1.5,0.01,8.0,0.01)],["LATENT"]))
+    nodes.push(node("LatentBlend","experimental",[port("samples1","LATENT"),port("samples2","LATENT"),
+        number("blend_factor",0.5,0.0,1.0,0.01)],["LATENT"]))
+    nodes.push(node("ImageCrop","image/transform",[image.clone(),integer("width",512,1,16384,1),
+        integer("height",512,1,16384,1),integer("x",0,0,16384,1),integer("y",0,0,16384,1)],["IMAGE"]))
+    nodes.push(node("ImageFlip","image/transform",[image.clone(),combo("flip_method",["x-axis: vertically","y-axis: horizontally"])],["IMAGE"]))
+    nodes.push(node("ImageBatch","image/batch",[port("image1","IMAGE"),port("image2","IMAGE")],["IMAGE"]))
+    let options = std.buf.new<std.json.Value>()
+    options.push(option("simple",[integer("num_iterations",4,0,2147483647,1)]))
+    options.push(option("For",[integer("start_iteration_index",0,0,2147483647,1),
+        integer("max_iteration",4,0,std.u64.MAX,1),integer("step",1,1,2147483647,1)]))
+    options.push(option("List",[matched("list","list_item")]))
+    let mode = port("mode","COMFY_DYNAMICCOMBO_V3")
+    mode.dynamic_options = .Some(.List(move options))
+    let parent = opt(port("parent_iteration","INT"))
+    parent.force_input = true
+    let start = node("StartLoop","utilities/looping",[move mode,toggle("cache_iterations"),move parent,
+        opt(matched("initial_iteration_value","carried_value")),hidden("dynprompt",.DynPrompt),
+        hidden("execution_list",.ExecutionList),hidden("unique_id",.UniqueId)],["INT","BOOLEAN","BOOLEAN","*","*"])
+    start.outputs[3].socket_type = .MatchType { template_id: "list_item", allowed_types: "*" }
+    start.outputs[4].socket_type = .MatchType { template_id: "carried_value", allowed_types: "*" }
+    start.flags.is_input_list = true
+    start.flags.enable_expand = true
+    start.cache_policy = .Never
+    let names = ["iteration_index","is_first","is_last","list_item","current_iteration_value"]
+    for i in 0..5 { start.outputs[i].name = names[i].clone() }
+    nodes.push(move start)
+    let template = std.json.object()
+    template.push("input",nested([port("termination","*")]))
+    template.push("prefix",.Str("termination"))
+    template.push("min",std.json.Value.from_u64(0))
+    template.push("max",std.json.Value.from_u64(50))
+    let terminations = opt(port("terminations","COMFY_AUTOGROW_V3"))
+    terminations.dynamic_template = .Some(std.json.ObjectBuilder.finish(move template))
+    let end = node("EndLoop","utilities/looping",[opt(matched("output_value","output_value")),
+        opt(matched("next_iteration_value","carried_value")),toggle("accumulate"),move terminations,
+        hidden("execution_list",.ExecutionList),hidden("unique_id",.UniqueId)],["*"])
+    end.outputs[0].socket_type = .MatchType { template_id: "output_value", allowed_types: "*" }
+    end.flags.is_input_list = true
+    end.cache_policy = .Never
+    end.outputs[0].name = "outputs"
+    end.outputs[0].is_list = true
+    nodes.push(move end)
+    bloody.schema.snapshot(move nodes)?
+}

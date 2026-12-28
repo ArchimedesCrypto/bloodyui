@@ -1,6 +1,6 @@
 namespace bloody.nodes_core
 
-fn model_path(mut s: NodeValueStore, category: str, name: str) -> str needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+pub fn model_path(mut s: NodeValueStore, category: str, name: str) -> str needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
     let paths = s.catalog.list_models(category) ?? fail .InvalidValue
     if !paths.contains(name) { fail .InvalidValue }
     let path = bloody.storage.RelativeAssetPath.new(name) ?? fail .InvalidValue
