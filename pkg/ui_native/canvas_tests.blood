@@ -1,0 +1,37 @@
+namespace bloody.ui_native
+
+priv fn paint_graph(c: Canvas, mut v: ui.View<u64>) {
+    v.col("canvas", ui.Box.fill(), |mut v| { v.tris(c.batch) })
+}
+
+test "desktop retained graph dynamic grid LOD 1000 nodes 2000 links" {
+    let d = WorkflowDocument {}
+    for i in 0..1000 {
+        d.nodes.push(Card { id: i+1, kind: "custom", x: (i%40).to_f32()*320.0, y: (i/40).to_f32()*280.0 })
+        d.links.push(Wire { source: i+1, slot: 0, target: (i+1)%1000+1, input: "x" })
+        d.links.push(Wire { source: i+1, slot: 0, target: (i+40)%1000+1, input: "y" })
+    }
+    let c = synchronize(d, bloody.schema.snapshot([])?, 0)
+    let e = EditorSession { zoom: 0.19 }
+    let scene = ui.Scene.open<u64>(64, 2560.0, 1440.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let samples: Vec<u64> = []
+    for i in 0..102 {
+        // Move each frame so this measures culling and tessellation as well as submission.
+        e.camera.x = -((i%10).to_f32())
+        let start = std.perf.now_ns()
+        c.prepare_frame(d, e, 2560.0, 1440.0)
+        scene.invalidate()
+        let _ = scene.step_with(c, mut shell, ui.OutlineText {}, paint_graph)
+        let elapsed = std.perf.now_ns()-start
+        assert c.nodes == 1000 && c.wires == 2000 && scene.slab.shown.tris.len() == 6000
+        if i >= 2 { samples.push(elapsed) }
+    }
+    samples.sort()
+    let within_target = samples[94] < 2500000
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("dynamic p50_ns=${samples[49]} p95_ns=${samples[94]} within_target=$within_target\n")?
+    }
+    assert shell.presented == 102
+}

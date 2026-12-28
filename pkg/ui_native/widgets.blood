@@ -1,0 +1,101 @@
+namespace bloody.ui_native
+
+@derive(Copy, Eq)
+pub enum Widget { Integer, Decimal, Toggle, Combo, Prompt, Seed, Model, Image, Text, Socket }
+
+@derive(Copy, Eq)
+pub enum SeedPolicy { Fixed, Increment, Decrement, Randomize }
+
+pub fn next_seed(seed: u64, policy: SeedPolicy, random: u64) -> u64 {
+    match policy {
+        .Fixed => seed
+        .Randomize => random
+        .Increment => if seed == 18446744073709551615 { 0 } else { seed+1 }
+        .Decrement => if seed == 0 { 18446744073709551615 } else { seed-1 }
+    }
+}
+
+pub fn widget(spec: bloody.schema.InputSpec) -> Widget {
+    if spec.force_input || spec.section == .Hidden { return .Socket }
+    let meta = spec.widget ?? bloody.schema.WidgetMeta {}
+    if meta.image_upload || (spec.name == "image" && spec.socket_type is .Combo) { return .Image }
+    if meta.control_after_generate { return .Seed }
+    if meta.multiline { return .Prompt }
+    if spec.socket_type is .Combo || !meta.options.is_empty() {
+        if spec.name.ends_with("_name") && spec.name != "sampler_name" { return .Model }
+        return .Combo
+    }
+    match spec.socket_type {
+        .Int => .Integer
+        .Float => .Decimal
+        .String => .Text
+        .Boolean => .Toggle
+        _ => .Socket
+    }
+}
+
+pub fn instantiate(schema: bloody.schema.NodeSchema, id: u64, p: Point) -> Card {
+    let node = Card { id, kind: schema.id.clone(), x: p.x, y: p.y }
+    for spec in schema.inputs {
+        if widget(spec) == .Socket { continue }
+        if spec.widget is .Some(meta) {
+            if meta.default_value is .Some(v) { node.values.insert(spec.name.clone(), v.clone()) }
+            else if !meta.options.is_empty() { node.values.insert(spec.name.clone(), .Str(meta.options[0].clone())) }
+        }
+    }
+    node
+}
+
+pub fn connection(source: bloody.schema.NodeSchema, target: bloody.schema.NodeSchema, slot: u64, input: str) -> bool {
+    if slot >= source.outputs.len() { return false }
+    for spec in target.inputs {
+        if spec.name == input && spec.section != .Hidden {
+            return bloody.schema.compatible(source.outputs[slot].socket_type, spec.socket_type)
+        }
+    }
+    false
+}
+
+/// Preserve extension literals. Links override the local value only in the submission.
+pub fn WorkflowDocument.api(d: WorkflowDocument) -> str fails { bloody.workflow.Error } {
+    let root = std.json.object()
+    for n in d.nodes {
+        if n.mode != 0 { continue }
+        let inputs = n.values.clone()
+        for wire in d.links {
+            if wire.target != n.id { continue }
+            let source = wire.source
+            let slot = wire.slot
+            let depth = 0u64
+            loop {
+                let i = d.index(source) ?? fail .InvalidLink
+                if d.nodes[i].mode == 2 { break }
+                if d.nodes[i].mode != 4 {
+                    let pair = std.buf.new<std.json.Value>()
+                    pair.push(.Str("$source"))
+                    pair.push(std.json.Value.from_u64(slot))
+                    inputs.insert(wire.input.clone(), .List(move pair))
+                    break
+                }
+                depth += 1
+                if depth > d.nodes.len() { fail .InvalidLink }
+                let found = for upstream in d.links {
+                    if upstream.target == source {
+                        source = upstream.source
+                        slot = upstream.slot
+                        break true
+                    }
+                } else { false }
+                if !found { fail .InvalidLink }
+            }
+        }
+        let args = std.json.object()
+        inputs.for_each { key, value => args.push(key, value.clone()) }
+        let row = std.json.object()
+        row.push("class_type", .Str(n.kind.clone()))
+        row.push("inputs", std.json.ObjectBuilder.finish(move args))
+        root.push("${n.id}", std.json.ObjectBuilder.finish(move row))
+    }
+    let value = std.json.ObjectBuilder.finish(move root)
+    bloody.workflow.parse_prompt(value.encode())?.encode()
+}

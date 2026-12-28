@@ -1,0 +1,107 @@
+namespace bloody.ui_native
+
+@derive(Copy)
+pub struct Brush {
+    pub radius: f32 = 8.0
+    pub hardness: f32 = 0.8
+    pub opacity: f32 = 1.0
+    pub erase: bool = false
+}
+
+priv struct Tile { x: u64, y: u64, before: Vec<f32> = [] }
+
+pub struct Mask {
+    pub width: u64
+    pub height: u64
+    pub alpha: Vec<f32> = []
+    priv seen: Set<u64> = []
+    priv stroke: Vec<Tile> = []
+    priv history: Vec<Vec<Tile>> = []
+}
+
+pub fn mask_grid(w: u64, h: u64) -> Mask {
+    let m = Mask { width: w, height: h }
+    for _ in 0..(w*h) { m.alpha.push(0.0) }
+    m
+}
+
+priv fn remember(mut m: Mask, x: u64, y: u64) {
+    let left = x/16*16
+    let top = y/16*16
+    if !m.seen.insert(top*m.width+left) { return }
+    let t = Tile { x: left, y: top }
+    for j in top..std.num.min(top+16, m.height) {
+        for i in left..std.num.min(left+16, m.width) { t.before.push(m.alpha[j*m.width+i]) }
+    }
+    m.stroke.push(move t)
+}
+
+pub fn Mask.commit(mut m: Mask) {
+    if m.stroke.is_empty() { return }
+    m.history.push(std.mem.take(mut m.stroke))
+    m.seen = []
+}
+
+pub fn Mask.undo(mut m: Mask) {
+    m.commit()
+    let tiles = m.history.pop() ?? return
+    for t in tiles {
+        let k = 0u64
+        for y in t.y..std.num.min(t.y+16, m.height) {
+            for x in t.x..std.num.min(t.x+16, m.width) {
+                m.alpha[y*m.width+x] = t.before[k]
+                k += 1
+            }
+        }
+    }
+}
+
+priv fn unit(v: f32) -> f32 { std.num.max(0.0, std.num.min(1.0, v)) }
+
+pub fn Mask.dab(mut m: Mask, p: Point, b: Brush) {
+    if b.radius <= 0.0 { return }
+    let left = std.num.max(0.0, p.x-b.radius).to_u64()
+    let top = std.num.max(0.0, p.y-b.radius).to_u64()
+    let right = std.num.min(m.width.to_f32(), std.num.max(0.0, p.x+b.radius+1.0)).to_u64()
+    let bottom = std.num.min(m.height.to_f32(), std.num.max(0.0, p.y+b.radius+1.0)).to_u64()
+    for y in top..bottom {
+        for x in left..right {
+            let dx = x.to_f32()-p.x
+            let dy = y.to_f32()-p.y
+            let distance = std.f32.sqrt(dx*dx+dy*dy)/b.radius
+            if distance >= 1.0 { continue }
+            remember(mut m, x, y)
+            let a = unit(b.opacity)*unit((1.0-distance)/std.num.max(0.0001, 1.0-unit(b.hardness)))
+            let i = y*m.width+x
+            m.alpha[i] = std.f32.lerp(m.alpha[i], if b.erase { 0.0 } else { 1.0 }, a)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Filter { Clear, Invert, Feather }
+
+pub fn Mask.filter(mut m: Mask, filter: Filter) {
+    m.commit()
+    let src = m.alpha.clone()
+    for y in 0..m.height {
+        for x in 0..m.width {
+            remember(mut m, x, y)
+            let i = y*m.width+x
+            let v = 0.0f32
+            if filter == .Invert { v = 1.0-src[i] }
+            if filter == .Feather {
+                let n = 0.0f32
+                for j in (std.num.max(1u64, y)-1)..std.num.min(y+2, m.height) {
+                    for k in (std.num.max(1u64, x)-1)..std.num.min(x+2, m.width) {
+                        v += src[j*m.width+k]
+                        n += 1.0
+                    }
+                }
+                v /= n
+            }
+            m.alpha[i] = v
+        }
+    }
+    m.commit()
+}

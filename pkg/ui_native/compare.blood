@@ -1,0 +1,27 @@
+namespace bloody.ui_native
+
+@derive(Copy)
+pub struct Compare {
+    pub split: f32 = 0.5
+    pub zoom: f32 = 1.0
+    pub pan: Point = Point { x: 0.0, y: 0.0 }
+    pub reference: Option<u64> = .None
+    pub current: u64 = 0
+}
+
+pub fn Compare.pin(mut c: Compare) { c.reference = .Some(c.current) }
+
+pub fn Compare.frame(c: Compare, ratio: f32) -> u64 {
+    if ratio < c.split { c.reference ?? c.current } else { c.current }
+}
+
+/// Both layers sample the same image coordinate. Zoom keeps the cursor anchored.
+pub fn Compare.sample(c: Compare, cursor: Point) -> Point {
+    Point { x: (cursor.x-c.pan.x)/c.zoom, y: (cursor.y-c.pan.y)/c.zoom }
+}
+
+pub fn Compare.scale(mut c: Compare, cursor: Point, factor: f32) {
+    let p = c.sample(cursor)
+    c.zoom = std.num.max(0.01, std.num.min(64.0, c.zoom*factor))
+    c.pan = Point { x: cursor.x-p.x*c.zoom, y: cursor.y-p.y*c.zoom }
+}

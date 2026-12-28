@@ -1,0 +1,44 @@
+namespace bloody.ui_native
+
+priv fn fold(s: str) -> str {
+    let result = ""
+    for c in s.chars() { std.text.push_char(mut result, std.text.lower_char(std.text.Char(c))) }
+    result
+}
+
+priv fn score(name: str, query: str) -> u64 {
+    if name == query { return 1000000 }
+    let points = if name.starts_with(query) { 10000u64 } else { 1u64 }
+    let j = 0u64
+    let adjacent = false
+    for i in 0..name.len() {
+        if j == query.len() { break }
+        if name.byte(i) == query.byte(j) {
+            points += if adjacent { 12 } else { 1 }
+            adjacent = true
+            j += 1
+        } else { adjacent = false }
+    }
+    if j == query.len() { points } else { 0 }
+}
+
+pub fn palette(names: Vec<str>, query: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let scores: Vec<u64> = []
+    let q = fold(query)
+    for name in names {
+        let rank = score(fold(name), q)
+        if rank == 0 { continue }
+        let i = scores.len()
+        scores.push(rank)
+        result.push(name.clone())
+        while i > 0 && scores[i-1] < rank {
+            scores[i] = scores[i-1]
+            result[i] = result[i-1].clone()
+            i -= 1
+        }
+        scores[i] = rank
+        result[i] = name.clone()
+    }
+    result
+}

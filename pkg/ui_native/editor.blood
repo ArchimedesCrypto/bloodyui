@@ -1,0 +1,229 @@
+namespace bloody.ui_native
+
+@derive(std.Json)
+pub struct Card {
+    pub id: u64
+    pub kind: str
+    pub x: f32
+    pub y: f32
+    pub parent: u64 = 0
+    pub mode: u64 = 0
+    pub collapsed: bool = false
+    pub values: Map<str, std.json.Value> = Map.new()
+}
+
+@derive(std.Json)
+pub struct Wire {
+    pub source: u64
+    pub slot: u64
+    pub target: u64
+    pub input: str
+    pub bends: Vec<Point> = []
+}
+
+@derive(std.Json, Copy)
+pub struct Point { pub x: f32, pub y: f32 }
+
+@derive(std.Json)
+pub struct Group {
+    pub title: str
+    pub members: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct WorkflowDocument {
+    pub nodes: Vec<Card> = []
+    pub links: Vec<Wire> = []
+    pub groups: Vec<Group> = []
+    pub extra: Map<str, std.json.Value> = Map.new()
+}
+
+@derive(Copy, Eq)
+pub enum Tool { Select, Pan, Marquee, Connect, Brush }
+
+pub struct EditorSession {
+    pub tabs: Vec<str> = ["Untitled"]
+    pub active: u64 = 0
+    pub camera: Point = Point { x: 0.0, y: 0.0 }
+    pub zoom: f32 = 1.0
+    pub selection: Vec<u64> = []
+    pub hover: Option<u64> = .None
+    pub tool: Tool = .Select
+    pub inspector: bool = true
+    pub library: bool = true
+    pub drawer: bool = true
+    pub parent: u64 = 0
+}
+
+pub struct Progress { pub status: str, pub fraction: f32 }
+
+pub struct ExecutionSession {
+    priv snapshot: str = ""
+    pub job: str = ""
+    pub progress: Map<u64, Progress> = Map.new()
+    pub preview: Option<bloody.preview_bridge.PreviewLease> = .None
+}
+
+pub fn ExecutionSession.prompt(s: ExecutionSession) -> str { s.snapshot.clone() }
+
+pub fn submitted(prompt: str, job: str) -> ExecutionSession {
+    ExecutionSession { snapshot: prompt.clone(), job: job.clone() }
+}
+
+pub enum Command {
+    AddNode(Card)
+    RemoveNodes(Vec<u64>)
+    MoveNodes(Vec<u64>, f32, f32)
+    ConnectPorts(Wire)
+    DisconnectLink(u64)
+    ChangeWidget(u64, str, std.json.Value)
+    CreateGroup(Group)
+    ToggleBypassMute(u64, u64)
+    Collapse(u64)
+    PasteFragment(WorkflowDocument)
+    Reroute(u64, Point)
+}
+
+pub fn WorkflowDocument.index(d: WorkflowDocument, id: u64) -> Option<u64> {
+    for i in 0..d.nodes.len() { if d.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn contains_id(ids: Vec<u64>, id: u64) -> bool {
+    for n in ids { if n == id { return true } }
+    false
+}
+
+pub fn WorkflowDocument.next_id(d: WorkflowDocument) -> u64 {
+    let next = 1u64
+    for n in d.nodes { if n.id >= next { next = n.id + 1 } }
+    next
+}
+
+priv fn paste(mut d: WorkflowDocument, fragment: WorkflowDocument) {
+    let ids = Map.new<u64, u64>()
+    let base = d.next_id()
+    for i in 0..fragment.nodes.len() { ids.insert(fragment.nodes[i].id, base+i) }
+    for node in fragment.nodes {
+        let n = node.clone()
+        n.id = ids.get(node.id) ?? 0
+        n.parent = ids.get(node.parent) ?? 0
+        n.x += 24.0
+        n.y += 24.0
+        d.nodes.push(move n)
+    }
+    for wire in fragment.links {
+        let w = wire.clone()
+        w.source = ids.get(wire.source) ?? continue
+        w.target = ids.get(wire.target) ?? continue
+        for i in 0..w.bends.len() { w.bends[i].x += 24.0; w.bends[i].y += 24.0 }
+        d.links.push(move w)
+    }
+    for group in fragment.groups {
+        let g = Group { title: group.title.clone(), members: [] }
+        for id in group.members { if ids.get_cloned(id) is .Some(n) { g.members.push(n) } }
+        if !g.members.is_empty() { d.groups.push(move g) }
+    }
+}
+
+priv fn apply_command(mut d: WorkflowDocument, c: Command) -> bool {
+    match c {
+        .AddNode(n) => {
+            if n.id == 0 || d.index(n.id).is_some() { return false }
+            d.nodes.push(n.clone())
+        }
+        .RemoveNodes(ids) => {
+            let removed = ids.clone()
+            let changed = true
+            while changed {
+                changed = false
+                for n in d.nodes {
+                    if n.parent != 0 && contains_id(removed, n.parent) && !contains_id(removed, n.id) {
+                        removed.push(n.id)
+                        changed = true
+                    }
+                }
+            }
+            let i = d.nodes.len()
+            while i > 0 { i -= 1; if contains_id(removed, d.nodes[i].id) { let _ = d.nodes.remove(i) ?? return false } }
+            i = d.links.len()
+            while i > 0 {
+                i -= 1
+                if contains_id(removed, d.links[i].source) || contains_id(removed, d.links[i].target) { let _ = d.links.remove(i) ?? return false }
+            }
+            i = d.groups.len()
+            while i > 0 {
+                i -= 1
+                let j = d.groups[i].members.len()
+                while j > 0 {
+                    j -= 1
+                    if contains_id(removed, d.groups[i].members[j]) { let _ = d.groups[i].members.remove(j) ?? return false }
+                }
+                if d.groups[i].members.is_empty() { let _ = d.groups.remove(i) ?? return false }
+            }
+        }
+        .MoveNodes(ids, dx, dy) => {
+            for i in 0..d.nodes.len() {
+                if contains_id(ids, d.nodes[i].id) { d.nodes[i].x += dx; d.nodes[i].y += dy }
+            }
+        }
+        .ConnectPorts(w) => {
+            if w.source == w.target || d.index(w.source).is_none() || d.index(w.target).is_none() { return false }
+            for link in d.links { if link.target == w.target && link.input == w.input { return false } }
+            d.links.push(w.clone())
+        }
+        .DisconnectLink(i) => { if i >= d.links.len() { return false }; let _ = d.links.remove(i) ?? return false }
+        .ChangeWidget(id, key, value) => {
+            let i = d.index(id) ?? return false
+            d.nodes[i].values.insert(key.clone(), value.clone())
+        }
+        .CreateGroup(g) => d.groups.push(g.clone())
+        .ToggleBypassMute(id, mode) => {
+            let i = d.index(id) ?? return false
+            d.nodes[i].mode = if d.nodes[i].mode == mode { 0 } else { mode }
+        }
+        .Collapse(id) => {
+            let i = d.index(id) ?? return false
+            d.nodes[i].collapsed = !d.nodes[i].collapsed
+        }
+        .PasteFragment(f) => paste(mut d, f)
+        .Reroute(i, p) => { if i >= d.links.len() { return false }; d.links[i].bends.push(p) }
+    }
+    true
+}
+
+/// A transaction retains one before-image including unknown widget data and incident links.
+pub struct History {
+    priv past: Vec<WorkflowDocument> = []
+    priv future: Vec<WorkflowDocument> = []
+    priv gesture: u64 = 0
+}
+
+pub fn History.finish(mut h: History) { h.gesture = 0 }
+
+pub fn History.execute(mut h: History, mut d: WorkflowDocument, c: Command, gesture: u64 = 0) -> bool {
+    let first = gesture == 0 || h.gesture != gesture
+    if first { h.past.push(d.clone()) }
+    if !apply_command(mut d, c) {
+        if first { let _ = h.past.pop() ?? return false }
+        return false
+    }
+    if h.past.len() > 128 { let _ = h.past.remove(0) ?? return false }
+    h.gesture = gesture
+    h.future.clear()
+    true
+}
+
+pub fn History.undo(mut h: History, mut d: WorkflowDocument) {
+    let image = h.past.pop() ?? return
+    h.finish()
+    h.future.push(d.clone())
+    d = move image
+}
+
+pub fn History.redo(mut h: History, mut d: WorkflowDocument) {
+    let image = h.future.pop() ?? return
+    h.finish()
+    h.past.push(d.clone())
+    d = move image
+}

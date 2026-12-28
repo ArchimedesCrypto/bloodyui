@@ -1,0 +1,8 @@
+namespace bloody.client
+
+/// Composition roots can submit an owned API graph without importing the protocol package.
+pub fn submit_json(prompt: str, id: str) -> str needs { BackendSession } fails { SessionError } {
+    let body = "{\"prompt\":$prompt,\"prompt_id\":\"$id\"}"
+    let request = bloody.protocol.decode_prompt(body) catch { _ => fail .InvalidPrompt }
+    BackendSession.submit_prompt(request)?.prompt_id
+}

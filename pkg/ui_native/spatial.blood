@@ -1,0 +1,106 @@
+namespace bloody.ui_native
+
+@derive(Copy, Eq)
+pub enum Layer { Group, Edge, Node, Input, Output }
+
+@derive(Copy)
+pub struct Item {
+    pub layer: Layer
+    pub index: u64
+    pub slot: u64 = 0
+    pub bounds: Bounds
+}
+
+/// Stable item handles. A cell stores handles, never a copy of the geometry.
+/// Very large items use a separate overflow list to bound insertion work.
+pub struct Spatial {
+    pub items: Vec<Item> = []
+    priv cells: Map<str, u64> = Map.new()
+    priv buckets: Vec<Vec<u64>> = []
+    priv overflow: Vec<u64> = []
+}
+
+priv fn cell(x: f32) -> i64 { std.f32.floor(x / 256.0).to_i64() }
+
+priv fn large(b: Bounds) -> bool {
+    cell(b.right)-cell(b.left) > 32 || cell(b.bottom)-cell(b.top) > 32
+}
+
+priv fn unlink(mut bucket: Vec<u64>, id: u64) {
+    for i in 0..bucket.len() { if bucket[i] == id { let _ = bucket.remove(i) ?? return; return } }
+}
+
+priv fn membership(mut s: Spatial, id: u64, add: bool) {
+    let b = s.items[id].bounds
+    if large(b) {
+        if add { s.overflow.push(id) } else { unlink(mut s.overflow, id) }
+        return
+    }
+    let y = cell(b.top)
+    while y <= cell(b.bottom) {
+        let x = cell(b.left)
+        while x <= cell(b.right) {
+            let key = "$x,$y"
+            let i = s.cells.get(key) ?? s.buckets.len()
+            if i == s.buckets.len() { s.cells.insert(move key, i); s.buckets.push([]) }
+            if add { s.buckets[i].push(id) } else { unlink(mut s.buckets[i], id) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn Spatial.insert(mut s: Spatial, item: Item) -> u64 {
+    let id = s.items.len()
+    s.items.push(item)
+    membership(mut s, id, true)
+    id
+}
+
+pub fn Spatial.update(mut s: Spatial, id: u64, b: Bounds) {
+    membership(mut s, id, false)
+    s.items[id].bounds = b
+    membership(mut s, id, true)
+}
+
+pub fn Spatial.query(s: Spatial, area: Bounds, mut hits: Vec<u64>) {
+    hits.clear()
+    if large(area) {
+        for i in 0..s.items.len() { if overlaps(area, s.items[i].bounds) { hits.push(i) } }
+        return
+    }
+    for id in s.overflow { if overlaps(area, s.items[id].bounds) { hits.push(id) } }
+    let y = cell(area.top)
+    while y <= cell(area.bottom) {
+        let x = cell(area.left)
+        while x <= cell(area.right) {
+            if s.cells.get_cloned("$x,$y") is .Some(i) {
+                for id in s.buckets[i] {
+                    let b = s.items[id].bounds
+                    // Only the top-left cell of the intersection emits this item.
+                    if overlaps(b, area) && x == std.num.max(cell(area.left), cell(b.left)) &&
+                        y == std.num.max(cell(area.top), cell(b.top)) { hits.push(id) }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    hits.sort()
+}
+
+pub fn Spatial.hit(s: Spatial, x: f32, y: f32) -> Option<Item> {
+    let hits: Vec<u64> = []
+    s.query(Bounds { left: x, top: y, right: x+0.01, bottom: y+0.01 }, mut hits)
+    let i = hits.pop() ?? return .None
+    .Some(s.items[i])
+}
+
+pub fn marquee(s: Spatial, d: WorkflowDocument, area: Bounds, mut ids: Vec<u64>) {
+    let hits: Vec<u64> = []
+    s.query(area, mut hits)
+    for i in hits {
+        let item = s.items[i]
+        if item.layer == .Node && !contains_id(ids, d.nodes[item.index].id) { ids.push(d.nodes[item.index].id) }
+    }
+}

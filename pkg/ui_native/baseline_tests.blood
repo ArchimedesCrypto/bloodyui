@@ -1,0 +1,129 @@
+namespace bloody.ui_native
+
+@derive(Copy)
+priv struct Leaf {
+    bounds: Bounds
+    first: u64
+    end: u64
+    wire: bool
+}
+
+/// Two-level packed R-tree. The synthetic grid is already sorted into rows.
+pub struct Graph {
+    priv rows: Vec<Leaf> = []
+    priv items: Vec<Bounds> = []
+}
+
+pub fn build_graph() -> Graph {
+    let graph = Graph {}
+    // Keep wires behind cards. Each node connects right and down, wrapping
+    // at the grid boundary. Axis-aligned wires are one pixel wide.
+    for layer in 0..3 {
+        for row in 0..25 {
+            let first = graph.items.len()
+            let y = row.to_f32() * 56.0 + 28.0
+            let top = if layer == 1 && row == 24 { 28.0 } else { y - 18.0 }
+            let bottom = if layer == 1 && row < 24 { y + 56.0 } else { y + 18.0 }
+            for col in 0..40 {
+                let x = col.to_f32() * 64.0 + 32.0
+                let rect = if layer == 0 {
+                    if col == 39 {
+                        Bounds { left: 32.0, top: y, right: x, bottom: y + 1.0 }
+                    } else {
+                        Bounds { left: x, top: y, right: x + 64.0, bottom: y + 1.0 }
+                    }
+                } else if layer == 1 {
+                    Bounds { left: x, top: if row == 24 { 28.0 } else { y }, right: x + 1.0, bottom: if row == 24 { y } else { y + 56.0 } }
+                } else {
+                    Bounds { left: x - 24.0, top: y - 18.0, right: x + 24.0, bottom: y + 18.0 }
+                }
+                graph.items.push(rect)
+            }
+            graph.rows.push(Leaf { bounds: Bounds { left: 0.0, top, right: 2560.0, bottom }, first, end: graph.items.len(), wire: layer < 2 })
+        }
+    }
+    graph
+}
+
+pub struct Mesh {
+    priv batch: Vec<ui.engine.TriInst> = []
+    pub nodes: u64 = 0
+    pub wires: u64 = 0
+}
+
+pub fn prepare(graph: Graph, camera: Bounds, mut mesh: Mesh) {
+    mesh.batch.clear()
+    mesh.nodes = 0
+    mesh.wires = 0
+    for row in graph.rows {
+        if overlaps(row.bounds, camera) {
+            let color = if row.wire {
+                ui.Color { r: 0.3, g: 0.6, b: 0.8, a: 1.0 }
+            } else {
+                ui.Color { r: 0.2, g: 0.2, b: 0.3, a: 1.0 }
+            }
+            for i in row.first..row.end {
+                let b = graph.items[i]
+                if overlaps(b, camera) {
+                    if row.wire { mesh.wires += 1 } else { mesh.nodes += 1 }
+                    let x = b.left - camera.left
+                    let y = b.top - camera.top
+                    let r = b.right - camera.left
+                    let d = b.bottom - camera.top
+                    mesh.batch.push(ui.engine.tri_solid(x, y, r, y, r, d, color, 1.0, ui.engine.NO_CLIP, 0))
+                    mesh.batch.push(ui.engine.tri_solid(x, y, r, d, x, d, color, 1.0, ui.engine.NO_CLIP, 0))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw(mesh: Mesh, mut v: ui.View<u64>) {
+    v.col("graph", ui.Box { w: .Fixed(2560.0), h: .Fixed(1440.0) }, |mut v| {
+        v.tris(mesh.batch)
+    })
+}
+
+test "retained graph submits 1000 nodes and 2000 wires" {
+    let start = std.perf.now_ns()
+    let graph = build_graph()
+    let build_ns = std.perf.now_ns() - start
+    let mesh = Mesh {}
+    let scene = ui.Scene.open<u64>(64, 2560.0, 1440.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let camera = Bounds { left: 0.0, top: 0.0, right: 2560.0, bottom: 1440.0 }
+    let samples: Vec<u64> = []
+    for i in 0..102 {
+        let before = std.perf.now_ns()
+        prepare(graph, camera, mut mesh)
+        scene.invalidate()
+        let _ = scene.step_with(mesh, mut shell, ui.OutlineText {}, draw)
+        let elapsed = std.perf.now_ns() - before
+        assert mesh.nodes == 1000 && mesh.wires == 2000
+        assert mesh.batch.len() == 6000
+        assert scene.slab.shown.tris.len() == 6000
+        if i >= 2 { samples.push(elapsed) }
+    }
+    samples.sort()
+    let within_target = samples[94] <= 2500000
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("build_ns=$build_ns frame_p50_ns=${samples[49]} frame_p95_ns=${samples[94]} within_target=$within_target\n")?
+    }
+    assert samples[94] > 0
+    assert shell.presented == 102
+    prepare(graph, Bounds { left: 4.0, top: 4.0, right: 61.0, bottom: 50.0 }, mut mesh)
+    assert mesh.nodes == 1 && mesh.wires == 4
+    prepare(graph, Bounds { left: 2600.0, top: 0.0, right: 3000.0, bottom: 80.0 }, mut mesh)
+    assert mesh.batch.len() == 0
+}
+
+test "external image IDs use one-based slots, independent of host support" {
+    assert ui.ExternalSlot.new(0) is .None
+    assert ui.ExternalSlot.new(65) is .None
+    let .Some(slot) = ui.ExternalSlot.new(64) else {
+        assert false
+        return
+    }
+    assert ui.ImageId.external(slot).is_external()
+}
