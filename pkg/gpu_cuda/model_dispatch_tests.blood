@@ -1,0 +1,176 @@
+namespace bloody.gpu_cuda
+
+// Frozen FP32 outputs from modern_loading_tests for standalone CUDA runs.
+// BLOODY_BLOCK_FIXTURES selects the freshly decoded weights and CPU results.
+priv fn cpu_block_output(label: str) -> Vec<f32> {
+    match label {
+        "flux" => [
+            0.04386109,0.043512516,0.23906313,0.23166849,0.28109744,0.29971957,0.31853226,0.432738,
+            0.46491373,0.46456516,0.6601158,0.65272117,0.70215005,0.7207722,0.7395849,0.85379064,
+            0.04386109,0.043512516,0.23906313,0.23166849,0.28109744,0.29971957,0.31853226,0.432738,
+            0.46495986,0.4646162,0.6600566,0.6527235,0.7020236,0.7207991,0.73952776,0.8537479,
+            0.8717881,0.92048734,1.1029077,0.059053663,0.117757246,0.1476468,0.16032436,0.24911632,
+            0.3070467,0.3067246,0.50220126,0.494828,0.5441555,0.56291217,0.5816029,0.69585997]
+        "sd3" => [
+            0.039491214,0.034403928,0.24164,0.23131144,0.29740092,0.29380265,0.3338156,0.4385003,
+            0.4605438,0.45545655,0.66269267,0.6523641,0.7184535,0.7148553,0.75486827,0.8595529,
+            0.039491214,0.034403928,0.24164,0.23131144,0.29740092,0.29380265,0.3338156,0.4385003,
+            0.4605438,0.45545655,0.66269267,0.6523641,0.7184535,0.7148553,0.75486827,0.8595529,
+            0.87200856,0.92195815,1.1039364,0.058532376,0.1151302,0.14823109,0.15636694,0.24854606,
+            0.3026491,0.2975618,0.50479794,0.49446937,0.5605588,0.5569606,0.59697354,0.7016581]
+        "t5" => [
+            -0.12272802,-0.20397528,0.2626496,0.10120159,-0.16314924,0.31853446,-0.42247435,0.2257956,
+            0.060432155,0.572959,-0.045043956,0.20135966,0.16737416,-0.18425423,0.09689127,-0.24613784,
+            -0.10074514,-0.1807677,0.27172083,0.14836036,-0.111329526,0.38080764,-0.39617354,0.26078582,
+            0.071883135,0.15864149,-0.059791733,0.32041794,0.102102034,-0.12968226,0.14372173,-0.11338298]
+        "unet" => [
+            0.19447967,-0.41845742,0.76434374,0.89877087,0.5335859,0.48889947,-0.41583544,0.01609198,
+            1.7640967,1.6288834,1.8235711,1.4488018,-0.12980133,0.32016262,0.6744813,1.2508996,
+            1.0615249,0.79188067,0.8430946,0.38944817,0.4717025,0.74299586,-0.58382505,0.07154584,
+            -0.33760232,0.4148031,0.87837356,0.20296118,0.04769714,0.91254747,0.040504694,-0.1936807]
+        _ => []
+    }
+}
+
+priv fn fixture_lane(i: u64) -> f32 { (((i*7 + i/13) % 16).to_f32()-7.0)/32.0 }
+
+priv fn block_data(label: str, key: str, count: u64, start: u64) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("BLOODY_BLOCK_FIXTURES") is .Some(dir) {
+        return std.sys.Fs.read(std.path.join(dir, "$label.$key"))?
+    }
+    if key == "expected" { return f32_to_le_bytes(cpu_block_output(label)) }
+    let data: Vec<f32> = []
+    for i in 0..count {
+        let v = fixture_lane(i+start)
+        if key == "position_bias" {
+            let a = i/4 % 4
+            let b = i % 4
+            let bucket = if b > a { 16+b-a } else { a-b }
+            v = fixture_lane(bucket*2+i/16)
+        } else if (key == "x" && label != "t5") || key == "cond" || key == "context" || key == "time" {
+            let j = if key == "x" && (label == "flux" || label == "sd3") && i >= 16 { i-16 } else { i }
+            v = (j%19).to_f32()/19.0
+        } else if key.ends_with(".weight") && key.contains("norm") && label != "flux" {
+            v += 1.0
+            // The fixture cycles dtypes. These two scales landed on E4M3.
+            if key == "0.layer_norm.weight" || key.ends_with(".k_norm.weight") {
+                let rounded: [f32; 8] = [0.75,1.0,1.25,0.9375,1.125,0.875,1.125,0.8125]
+                v = rounded[i]
+            }
+        }
+        data.push(v)
+    }
+    f32_to_le_bytes(data)
+}
+
+priv fn fixture_pair(mut g: ModelDevice, label: str, name: str, rows: u64, cols: u64, bias: bool, part: u64)
+    needs { CudaSys, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bloody.gpu_hal.ComputeError } {
+    g.bind("$name.weight", block_data(label,"$name.weight",rows*cols,part*rows*cols)?)?
+    if bias { g.bind("$name.bias", block_data(label,"$name.bias",rows,part*rows)?)? }
+}
+
+priv fn bind_block(mut g: ModelDevice, label: str)
+    needs { CudaSys, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bloody.gpu_hal.ComputeError } {
+    let joint = g.kind is .Flux | .Sd3
+    g.bind("x",block_data(label,"x",if joint { 48 } else { 32 },0)?)?
+    if joint {
+        g.bind("cond",block_data(label,"cond",8,0)?)?
+        for side in ["img","txt"] {
+            fixture_pair(mut g,label,"$side.mods",48,8,true,0)?
+            fixture_pair(mut g,label,"$side.q",8,8,true,0)?
+            fixture_pair(mut g,label,"$side.k",8,8,true,1)?
+            fixture_pair(mut g,label,"$side.v",8,8,true,2)?
+            fixture_pair(mut g,label,"$side.q_norm",4,1,false,0)?
+            fixture_pair(mut g,label,"$side.k_norm",4,1,false,0)?
+            fixture_pair(mut g,label,"$side.out",8,8,true,0)?
+            fixture_pair(mut g,label,"$side.ff.0",32,8,true,0)?
+            fixture_pair(mut g,label,"$side.ff.2",8,32,true,0)?
+        }
+    } else if g.kind == .T5 {
+        g.bind("position_bias",block_data(label,"position_bias",32,0)?)?
+        for i in 0..2 {
+            fixture_pair(mut g,label,"$i.layer_norm",8,1,false,0)?
+            fixture_pair(mut g,label,"1.DenseReluDense.wi_$i",32,8,false,0)?
+        }
+        for part in ["q","k","v","o"] { fixture_pair(mut g,label,"0.SelfAttention.$part",8,8,false,0)? }
+        fixture_pair(mut g,label,"1.DenseReluDense.wo",8,32,false,0)?
+    } else {
+        g.bind("context",block_data(label,"context",18,0)?)?
+        g.bind("time",block_data(label,"time",32,0)?)?
+        fixture_pair(mut g,label,"res.time_emb_proj",8,32,true,0)?
+        let root = "spatial.transformer_blocks.0"
+        for i in 1..=2 {
+            fixture_pair(mut g,label,"res.norm$i",8,1,true,0)?
+            fixture_pair(mut g,label,"res.conv$i",8,72,true,0)?
+            for part in ["q","k","v"] {
+                fixture_pair(mut g,label,"$root.attn$i.to_$part",8,if i == 2 && part != "q" { 6 } else { 8 },false,0)?
+            }
+            fixture_pair(mut g,label,"$root.attn$i.to_out.0",8,8,true,0)?
+        }
+        fixture_pair(mut g,label,"spatial.norm",8,1,true,0)?
+        fixture_pair(mut g,label,"spatial.proj_in",8,8,true,0)?
+        fixture_pair(mut g,label,"spatial.proj_out",8,8,true,0)?
+        for i in 1..=3 { fixture_pair(mut g,label,"$root.norm$i",8,1,true,0)? }
+        fixture_pair(mut g,label,"$root.ff.net.0.proj",64,8,true,0)?
+        fixture_pair(mut g,label,"$root.ff.net.2",8,32,true,0)?
+    }
+}
+
+priv fn run_block(g: ModelDevice) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    match g.kind {
+        .Flux => gpu_flux_dual_block(g)?
+        .Sd3 => gpu_sd3_mmdit_block(g)?
+        .T5 => gpu_t5_encoder_block(g)?
+        .Unet => gpu_unet_res_attn_block(g)?
+    }
+}
+
+test "live mapped GPU blocks parity and stable leases" {
+    provide { std.sys.Host, CudaSys } {
+        let ctx = CudaContext.open(0)?
+        defer CudaContext.close(move ctx)
+        let p = std.sys.Fs.read("target/p0_kernels_sm86.ptx")?
+        let a = std.sys.Fs.read("target/p1_kernels_sm86.ptx")?
+        for label in ["flux","sd3","t5","unet"] {
+            let kind: BlockKind = match label { "flux" => .Flux, "sd3" => .Sd3, "t5" => .T5, _ => .Unet }
+            let c = BlockShape { width: 8, heads: 2, cols: 2, height: 2, ff: 32, groups: 2, time_width: 32,
+                text: if kind == .Unet { 3 } else { 2 }, context: 6 }
+            let g = ModelDevice.open(kind,c,p,a)?
+            defer ModelDevice.close(move g)
+            assert (try run_block(g)).is_err()
+            bind_block(mut g,label)?
+            let expected = le_bytes_to_f32(block_data(label,"expected",0,0)?)
+            let bytes: Vec<u8> = Vec.filled(expected.len()*4,0u8)
+            run_block(g)?
+            g.s.sync()?
+            let (before,_) = ctx.mem_info()?
+            let leases = g.buf.len()
+            let start = std.sys.Clock.now()
+            for _ in 0..20 { run_block(g)? }
+            g.s.sync()?
+            let ns = (std.sys.Clock.now()-start)/20
+            let (after,_) = ctx.mem_info()?
+            assert leases == g.buf.len() && after >= before
+            g.download(mut bytes)?
+            let actual = le_bytes_to_f32(bytes)
+            let dot: f64 = 0.0
+            let aa: f64 = 0.0
+            let bb: f64 = 0.0
+            let peak: f32 = 0.0
+            for i in 0..expected.len() {
+                let x = actual[i].to_f64()
+                let y = expected[i].to_f64()
+                assert x-x == 0.0 && y-y == 0.0
+                dot += x*y
+                aa += x*x
+                bb += y*y
+                let diff = abs_f32(actual[i]-expected[i])
+                if diff > peak { peak = diff }
+            }
+            let cosine = dot/std.f64.sqrt(aa*bb)
+            std.sys.Stdio.write_out("$label cosine=$cosine max_abs=$peak latency_ns=$ns free_before=$before free_after=$after\n")?
+            assert cosine >= 0.99999 && peak <= 1e-4
+        }
+    }
+}
