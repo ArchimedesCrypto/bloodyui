@@ -1,0 +1,101 @@
+namespace bloody.ui_native
+
+test "desktop reversible commands coalesce gestures and preserve opaque values" {
+    let h = History {}
+    let d = WorkflowDocument {}
+    assert h.execute(mut d, .AddNode(Card { id: 1, kind: "A", x: 0.0, y: 0.0 }))
+    assert h.execute(mut d, .AddNode(Card { id: 2, kind: "B", x: 50.0, y: 20.0 }))
+    assert h.execute(mut d, .ChangeWidget(1, "extension", .Str("opaque")))
+    assert h.execute(mut d, .ConnectPorts(Wire { source: 1, target: 2, slot: 0, input: "in" }))
+    assert h.execute(mut d, .CreateGroup(Group { title: "pair", members: [1, 2] }))
+    let before = std.json.encode(d)
+    let job = submitted(d.api()?, "a")
+    for _ in 0..32 { assert h.execute(mut d, .MoveNodes([1, 2], 2.0, 1.0), 1) }
+    h.finish()
+    assert d.nodes[1].x == 114.0
+    h.undo(mut d)
+    assert std.json.encode(d) == before
+    h.redo(mut d)
+    assert d.nodes[0].x == 64.0
+    assert h.execute(mut d, .RemoveNodes([1]))
+    assert d.links.is_empty()
+    h.undo(mut d)
+    assert d.api()? == job.prompt()
+    let copy = d.clone()
+    assert h.execute(mut d, .PasteFragment(copy))
+    assert d.links[1].source == 3 && d.links[1].target == 4
+    assert h.execute(mut d, .ToggleBypassMute(1, 2))
+    assert job.prompt() != d.api()?
+    assert h.execute(mut d, .DisconnectLink(0))
+    h.undo(mut d)
+    assert d.links.len() == 2
+}
+
+test "desktop grid deduplicates spanning items and follows updates" {
+    let s = Spatial {}
+    let a = s.insert(Item { layer: .Node, index: 0, bounds: box_at(-22.0, -20.0, 400.0, 500.0) })
+    let hits: Vec<u64> = []
+    s.query(box_at(-100.0, -100.0, 700.0, 700.0), mut hits)
+    assert hits.len() == 1 && s.hit(-1.0, -1.0).is_some()
+    s.update(a, box_at(900.0, 30.0, 10.0, 20.0))
+    assert s.hit(0.0, 0.0).is_none() && s.hit(902.0, 39.0).is_some()
+    assert lod(0.19) == .Silhouette && lod(0.2) == .Title && lod(0.5) == .Summary && lod(1.1) == .Controls
+}
+
+test "desktop palette and schema" {
+    let names = palette(["Other sampler", "SamplerCustom", "Sampler", "VAE"], "sampler")
+    assert names.len() == 3 && names[0] == "Sampler" && names[1] == "SamplerCustom"
+    let schemas = bloody.schema.core_catalog(bloody.schema.Tier0Files {})?
+    let .Some(n) = schemas.lookup("KSampler") else { assert false; return }
+    let .Some(loader) = schemas.lookup("CheckpointLoaderSimple") else { assert false; return }
+    assert widget(n.inputs[1]) == .Seed
+    assert next_seed(0, .Decrement, 1) == 18446744073709551615
+    assert connection(loader, n, 0, "model")
+    assert !connection(n, n, 0, "model")
+}
+
+test "desktop mask tile undo eraser and filters" {
+    let m = mask_grid(33, 27)
+    let p = Point { x: 16.0, y: 16.0 }
+    let i = 16*33+16
+    m.dab(p, Brush {})
+    m.dab(p, Brush {})
+    assert m.stroke.len() == 4
+    m.commit()
+    assert m.alpha[i] == 1.0
+    m.dab(p, Brush { erase: true, opacity: 0.5 })
+    assert m.alpha[i] == 0.5
+    m.undo()
+    m.filter(.Invert)
+    assert m.alpha[i] == 0.0 && m.alpha[0] == 1.0
+    m.undo()
+    m.filter(.Feather)
+    m.filter(.Clear)
+    assert m.alpha[i] == 0.0
+    m.undo()
+    m.undo()
+    m.undo()
+    assert m.alpha[i] == 0.0
+}
+
+priv fn byte_count(text: str) -> u64 { text.len() }
+
+test "desktop prompt nested escaped and incremental weights" {
+    let p = PromptEditor {}
+    p.edit(r#"(a) ((word:1.3)) \(ignore\)"#)
+    assert p.spans.len() == 3 && p.spans[1].depth == 2 && p.spans[1].weight == 1.3
+    assert p.adjust(8, 0.1)
+    assert p.spans[1].weight == 1.4 && p.restart == 3
+    assert p.tokens(byte_count) == p.text.len()
+}
+
+test "desktop compare cursor anchor and preview backpressure" {
+    let c = Compare { current: 9 }
+    c.pin()
+    c.current = 11
+    assert c.frame(0.1) == 9 && c.frame(0.8) == 11
+    let p = Point { x: 54.0, y: 99.0 }
+    c.scale(p, 3.0)
+    assert c.sample(p).x == p.x && c.sample(p).y == p.y
+    assert preview_smoke()
+}

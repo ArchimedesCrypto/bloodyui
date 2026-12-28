@@ -1,0 +1,12 @@
+Package {
+    name: "bloody_desktop"
+    version: "0.1.0"
+    entry: "bloody.desktop.main"
+    caps: [.Env, .Stdio, .Net, .Fs, .Clock, .Scheduler, .Random, .Process]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "bloody_ui_native", source: .Path { path: "../../pkg/ui_native" }, caps: [], allow_ffi: true }
+        Dep { name: "bloody_client", source: .Path { path: "../../pkg/client" }, caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process] }
+        Dep { name: "http", source: .Blood, caps: [.Net, .Fs, .Clock, .Scheduler, .Random, .Process] }
+    ]
+}

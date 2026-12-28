@@ -1,0 +1,62 @@
+namespace bloody.ui_native
+
+priv layer Demo: DesktopBackend {
+    fn dispatch(network: bool, prompt: str, interrupt: str) -> BackendReply {
+        BackendReply { job: "job", message: "Queued" }
+    }
+}
+
+test "desktop FakeShell switches tabs through actual pointer input" {
+    let a = desktop()?
+    assert headless(mut a)
+    provide { Demo } { submit(mut a, false) }
+    let snapshot = a.execution.prompt()
+    update(mut a, .Add("KSampler"))
+    assert a.doc.api()? != snapshot && a.execution.prompt() == snapshot
+    let scene = ui.Scene.open<Action>(4096, 1440.0, 900.0)
+    let shell = ui.FakeShell {}
+    for section in 0..3 {
+        update(mut a, .Section(section))
+        scene.invalidate()
+        let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw_desktop)
+    }
+    assert shell.presented == 3
+}
+
+priv layer MemoryFiles: DocumentFiles {
+    let contents: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn load(path: str) -> Option<str> { .Some(contents.with { mut raw => raw.clone() }) }
+    fn save(path: str, json: str) -> bool {
+        contents.with { mut raw => raw = json.clone() }
+        true
+    }
+}
+
+test "desktop open into new tab preserves widget extension and original history" {
+    let a = desktop()?
+    update(mut a, .Value(1, "unknown", .Str("extra")))
+    provide { MemoryFiles } {
+        file_action(mut a, true)
+        update(mut a, .Delete)
+        file_action(mut a, false)
+    }
+    assert a.editor.active == 1 && a.doc.nodes.len() == 1
+    assert a.doc.nodes[0].values.get_view("unknown") is .Some(.Str("extra"))
+    update(mut a, .Tab(0))
+    assert a.doc.nodes.is_empty()
+    update(mut a, .Undo)
+    assert a.doc.nodes.len() == 1
+}
+
+test "desktop drags over a curve and empty parts of its bounds are distinct" {
+    let d = WorkflowDocument {}
+    d.nodes.push(Card { id: 1, kind: "A", x: 0.0, y: 0.0 })
+    d.nodes.push(Card { id: 2, kind: "B", x: 400.0, y: 200.0 })
+    d.links.push(Wire { source: 1, target: 2, slot: 0, input: "x" })
+    let c = synchronize(d, bloody.schema.snapshot([])?, 0)
+    assert c.pick(Point { x: 292.0, y: 136.0 }, 1.0) is .Some(edge) && edge.layer == .Edge
+    assert c.pick(Point { x: 292.0, y: 60.0 }, 1.0).is_none()
+    let ids: Vec<u64> = []
+    marquee(c.tree, d, box_at(20.0, 40.0, 700.0, 400.0), mut ids)
+    assert ids.len() == 2
+}

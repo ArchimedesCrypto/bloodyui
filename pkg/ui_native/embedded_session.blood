@@ -1,0 +1,52 @@
+namespace bloody.ui_native
+
+pub struct EmbeddedPreviewSession {
+    pub pool: bloody.preview_bridge.PreviewRing
+    priv local: bloody.preview_bridge.PreviewMode
+    pub remote: bool = false
+}
+
+pub fn previews(device: u64, handles: [u64; 3], caps: bloody.preview_bridge.PreviewCaps) -> EmbeddedPreviewSession {
+    EmbeddedPreviewSession { pool: bloody.preview_bridge.PreviewRing.new(device, handles), local: bloody.preview_bridge.choose_mode(caps) }
+}
+
+pub fn EmbeddedPreviewSession.diagnostic(s: EmbeddedPreviewSession) -> str {
+    if s.remote { return "Remote encoded" }
+    match s.local {
+        .SharedGpuTexture => "Shared GPU texture"
+        .GpuConvertShared => "GPU convert + shared"
+        .PooledStaging => "Pooled staging"
+        .RemoteEncoded => "Remote encoded"
+    }
+}
+
+pub fn EmbeddedPreviewSession.retire(mut s: EmbeddedPreviewSession, mut job: ExecutionSession, display: u64) -> bool {
+    if job.preview is .Some(lease) {
+        if !s.pool.release(lease, display) { return false }
+        job.preview = .None
+    }
+    true
+}
+
+pub fn EmbeddedPreviewSession.switch_mode(mut s: EmbeddedPreviewSession, mut job: ExecutionSession, remote: bool, display: u64) -> bool {
+    if !s.retire(mut job, display) { return false }
+    s.remote = remote
+    true
+}
+
+pub fn EmbeddedPreviewSession.present(mut s: EmbeddedPreviewSession, mut job: ExecutionSession, ready: u64) -> bool {
+    if s.remote || job.preview.is_some() { return false }
+    job.preview = s.pool.acquire(ready)
+    job.preview.is_some()
+}
+
+pub fn preview_smoke() -> bool {
+    let s = previews(0, [1, 2, 3], bloody.preview_bridge.PreviewCaps {})
+    let job = ExecutionSession {}
+    for i in 1..5 {
+        let .Some(ticket) = s.pool.reserve(i, 0) else { return false }
+        if !s.pool.publish(ticket, i) { return false }
+    }
+    s.pool.dropped == 1 && s.present(mut job, 4) && s.switch_mode(mut job, true, 1) &&
+        job.preview.is_none() && s.diagnostic() == "Remote encoded"
+}

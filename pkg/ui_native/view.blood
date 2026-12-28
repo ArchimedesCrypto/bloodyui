@@ -1,0 +1,282 @@
+namespace bloody.ui_native
+
+priv fn prompt_lines(mut v: ui.View<Action>, id: u64, key: str, text: str) {
+    let p = PromptEditor {}
+    p.edit(text)
+    let lines = text.split("\n")
+    let offset = 0u64
+    for j in 0..lines.len() {
+        let start = offset
+        let end = start+lines[j].len()
+        v.field("$key-$j", key, lines[j], ui.FieldSpec {}, |move s| {
+            Action.Value(id, key.clone(), .Str("${text[0..start]}$s${text[end..text.len()]}"))
+        })
+        offset = end+1
+    }
+    v.button("$key-add", "Add line", .Value(id, key.clone(), .Str("$text\n")))
+    let accent = v.style(ui.Style { color: .Some(rgb(0.38, 0.84, 0.79)) })
+    for j in 0..p.spans.len() {
+        let span = p.spans[j]
+        v.text("$key-span-$j", text[span.start..span.end], accent)
+        v.row_at("weight", j, ui.Box { gap: 4.0 }, |mut v| {
+            let down = p.clone()
+            let up = p.clone()
+            let _ = down.adjust(span.start+1, -0.1)
+            let _ = up.adjust(span.start+1, 0.1)
+            v.button("minus", "-0.1", .Value(id, key.clone(), .Str(down.text.clone())))
+            v.button("plus", "+0.1", .Value(id, key.clone(), .Str(up.text.clone())))
+        })
+    }
+}
+
+priv fn inspector(a: Desktop, mut v: ui.View<Action>) {
+    let i = active_node(a) ?? return
+    let n = a.doc.nodes[i]
+    let .Some(schema) = a.schemas.lookup(n.kind) else { return }
+    let id = n.id
+    v.label(n.kind)
+    v.row("modes", ui.Box { gap: 4.0 }, |mut v| {
+        v.button("bypass", "Bypass", .Toggle(4))
+        v.button("mute", "Mute", .Toggle(2))
+        v.button("collapse", "Fold", .Collapse)
+    })
+    v.row("edit", ui.Box { gap: 4.0 }, |mut v| {
+        v.button("enter", "Enter", .Enter)
+        v.button("group", "Group", .Group)
+        v.button("delete", "Delete", .Delete)
+    })
+    for spec in schema.inputs {
+        let key = spec.name.clone()
+        let kind = widget(spec)
+        if kind == .Socket { continue }
+        let meta = spec.widget.clone() ?? bloody.schema.WidgetMeta {}
+        let value = n.values.get_cloned(key) ?? .Null
+        let text = (value.as_str() ?? "").clone()
+        v.text("name-$key", key, ui.StyleId.none())
+        if kind == .Integer || kind == .Decimal {
+            let low = (meta.min.clone() ?? .Null).as_f64() ?? 0.0
+            let high = (meta.max.clone() ?? .Null).as_f64() ?? 100.0
+            let step = (meta.step.clone() ?? .Null).as_f64() ?? if kind == .Integer { 1.0 } else { 0.01 }
+            let opts = ui.kit.SliderSpec { min: low.to_f32(), max: high.to_f32(), step: step.to_f32() }
+            v.text("value-$key", value.encode(), ui.StyleId.none())
+            ui.kit.slider(mut v, key, key, (value.as_f64() ?? low).to_f32(), opts, .Dark,
+                |x| { Action.Slider(id, key.clone(), x, kind == .Integer) })
+        } else if kind == .Toggle {
+            v.toggle_on(key, key, value is .Bool(true), |b| { Action.Value(id, key.clone(), .Bool(b)) })
+        } else if kind == .Seed {
+            v.field(key, key, value.encode(), ui.FieldSpec {}, |move s| {
+                Action.Value(id, key.clone(), std.json.Value.from_u64(std.num.parse_u64(s) ?? 0))
+            })
+            let policy = match a.seed { .Fixed => "Fixed", .Increment => "Increment", .Decrement => "Decrement", .Randomize => "Randomize" }
+            v.button("policy", policy, .Policy)
+        } else if !meta.options.is_empty() {
+            let index: Option<u64> = .None
+            for j in 0..meta.options.len() { if meta.options[j] == text { index = .Some(j) } }
+            ui.kit.select(mut v, key, key, meta.options, index, a.dropdown == key, .Dark, Action.Open(key.clone()),
+                |j| { Action.Value(id, key.clone(), .Str(meta.options[j].clone())) })
+        } else if kind == .Prompt {
+            prompt_lines(mut v, id, key, text)
+        } else {
+            v.field(key, key, text, ui.FieldSpec {}, |move s| { Action.Value(id, key.clone(), .Str(move s)) })
+        }
+    }
+}
+
+priv fn comparison(a: Desktop, mut v: ui.View<Action>) {
+    let pixels: Vec<ui.engine.TriInst> = []
+    for i in 0..a.mask.alpha.len() {
+        let x = (i%a.mask.width).to_f32()*2.0
+        let y = (i/a.mask.width).to_f32()*2.0
+        let reference = x < a.compare.split*192.0 && a.compare_mask.len() == a.mask.alpha.len()
+        let t = if reference { a.compare_mask[i] } else { a.mask.alpha[i] }
+        if t > 0.0 { rect(mut pixels, box_at(x, y, 2.0, 2.0), rgb(t, t, t)) }
+    }
+    rect(mut pixels, box_at(a.compare.split*192.0, 0.0, 1.0, 160.0), rgb(0.2, 0.85, 0.75))
+    let bg = v.style(ui.Style { bg: .Some(rgb(0.04, 0.05, 0.06)) })
+    v.col("compare", ui.Box { w: .Fixed(192.0), h: .Fixed(160.0), style: bg }, |mut v| { v.tris(pixels) })
+}
+
+priv fn mask_panel(a: Desktop, mut v: ui.View<Action>) {
+    let pixels: Vec<ui.engine.TriInst> = []
+    for i in 0..a.mask.alpha.len() {
+        let t = a.mask.alpha[i]
+        if t > 0.0 {
+            rect(mut pixels, box_at((i%a.mask.width).to_f32()*2.0, (i/a.mask.width).to_f32()*2.0, 2.0, 2.0), rgb(t, t, t))
+        }
+    }
+    let bg = v.style(ui.Style { bg: .Some(rgb(0.04, 0.05, 0.06)) })
+    v.col("mask", ui.Box { w: .Fixed(192.0), h: .Fixed(160.0), style: bg }, |mut v| { v.tris(pixels) })
+    v.on_drag(|ev| { .Some(Action.Paint(ev)) })
+    v.label("Radius")
+    ui.kit.slider(mut v, "radius", "Radius", a.brush.radius, ui.kit.SliderSpec { min: 1.0, max: 40.0 }, .Dark, |x| { Action.Radius(x) })
+    v.label("Hardness")
+    ui.kit.slider(mut v, "hard", "Hardness", a.brush.hardness, ui.kit.SliderSpec {}, .Dark, |x| { Action.Hardness(x) })
+    v.label("Opacity")
+    ui.kit.slider(mut v, "opacity", "Opacity", a.brush.opacity, ui.kit.SliderSpec {}, .Dark, |x| { Action.Opacity(x) })
+    v.button("erase", if a.brush.erase { "Use brush" } else { "Use eraser" }, .Erase)
+    v.button("undo-mask", "Undo stroke", .UndoMask)
+    v.button("invert", "Invert", .FilterMask(.Invert))
+    v.button("clear", "Clear", .FilterMask(.Clear))
+    v.button("feather", "Feather", .FilterMask(.Feather))
+}
+
+priv fn graph_view(a: Desktop, mut v: ui.View<Action>) {
+    let bg = v.style(ui.Style { bg: .Some(rgb(0.055, 0.07, 0.095)), clip_children: true })
+    let z = a.editor.zoom
+    v.stack("graph", ui.Box { h: .Fill, style: bg }, |mut v| {
+        v.tris(a.canvas.batch)
+        if lod(z) != .Silhouette {
+            for i in a.canvas.hits {
+                let item = a.canvas.tree.items[i]
+                if item.layer != .Node { continue }
+                let n = a.doc.nodes[item.index]
+                let x = (n.x-a.editor.camera.x)*z
+                let y = (n.y-a.editor.camera.y)*z
+                if x < 0.0 || y < 0.0 { continue }
+                let pad = ui.Insets { left: x+5.0, top: y+3.0, right: 0.0, bottom: 0.0 }
+                v.col_at("title", n.id, ui.Box { pad }, |mut v| {
+                    v.label(n.kind)
+                    if z >= 0.5 && !n.collapsed {
+                        v.label("${n.values.len()} settings")
+                        if a.execution.progress.get_view(n.id) is .Some(state) { v.label(state.status) }
+                        if z > 1.0 && contains_id(a.editor.selection, n.id) {
+                            v.button("fold", "Fold", .Collapse)
+                        }
+                    }
+                })
+            }
+        }
+    })
+    v.on_drag(|ev| { .Some(Action.Drag(ev)) })
+}
+
+priv fn draw_desktop(a: Desktop, mut v: ui.View<Action>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(10.0) })
+    let panel = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.all(10.0) })
+    v.col("root", ui.Box { h: .Fill, style: root, gap: 8.0 }, |mut v| {
+        v.row("top", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.label("bloodyUI")
+            for i in 0..a.editor.tabs.len() { v.button("tab$i", a.editor.tabs[i], .Tab(i)) }
+            v.button("new", "+", .Tab(a.editor.tabs.len()))
+            v.button("undo", "Undo", .Undo)
+            v.button("redo", "Redo", .Redo)
+            v.button("library", "Library", .Library)
+            v.button("inspector", "Inspector", .Inspector)
+            v.button("drawer", "History", .Drawer)
+            v.spacer("gap", .Fill, .Hug)
+            v.button("mode", if a.preview.remote { "Remote" } else { "Embedded" }, .Remote)
+            v.button("queue", "Queue", .Queue)
+            v.button("interrupt", "Interrupt", .Interrupt)
+        })
+        v.row("main", ui.Box { h: .Fill, gap: 8.0 }, |mut v| {
+            if a.editor.library {
+                v.col("library", ui.Box { w: .Fixed(212.0), h: .Fill, style: panel, gap: 8.0 }, |mut v| {
+                    v.field("path", "Document path", a.path, ui.FieldSpec {}, |move s| { Action.Path(move s) })
+                    v.row("files", ui.Box { gap: 4.0 }, |mut v| {
+                        v.button("open", "Open", .File(false))
+                        v.button("save", "Save", .File(true))
+                    })
+                    v.row("categories", ui.Box { gap: 2.0 }, |mut v| {
+                        v.button("nodes", "All", .Category(""))
+                        v.button("models", "Models", .Category("model"))
+                        v.button("assets", "Assets", .Category("image"))
+                    })
+                    v.field("search", "Search nodes", a.search, ui.FieldSpec {}, |move q| { Action.Search(move q) })
+                    v.scroll("nodes", ui.Box { h: .Fill, gap: 4.0 }, |mut v| {
+                        for name in palette(a.names, a.search) {
+                            if !a.category.is_empty() {
+                                let .Some(schema) = a.schemas.lookup(name) else { continue }
+                                if !schema.category.starts_with(a.category) && !fold(name).contains(a.category) { continue }
+                            }
+                            v.button(name, name, .Add(name.clone()))
+                        }
+                    })
+                    v.col("map", ui.Box { h: .Fixed(74.0) }, |mut v| { v.tris(a.canvas.mini) })
+                })
+            }
+            v.col("center", ui.Box { h: .Fill, gap: 6.0 }, |mut v| {
+                v.row("tools", ui.Box { gap: 5.0 }, |mut v| {
+                    v.button("select", "Select", .SelectTool(.Select))
+                    v.button("multi", if a.multi { "Multi on" } else { "Multi" }, .Multi)
+                    v.button("pan", "Pan", .SelectTool(.Pan))
+                    v.button("marquee", "Marquee", .SelectTool(.Marquee))
+                    v.button("in", "+", .Zoom(1.25))
+                    v.button("out", "-", .Zoom(0.8))
+                    if a.editor.parent != 0 { v.button("leave", "Parent", .Leave) }
+                })
+                graph_view(a, mut v)
+            })
+            if a.editor.inspector {
+                v.col("side", ui.Box { w: .Fixed(270.0), h: .Fill, style: panel, gap: 8.0 }, |mut v| {
+                    v.row("sections", ui.Box { gap: 4.0 }, |mut v| {
+                        v.button("node", "Node", .Section(0))
+                        v.button("mask", "Mask", .Section(1))
+                        v.button("ab", "A/B", .Section(2))
+                    })
+                    v.scroll("inspector", ui.Box { h: .Fill, gap: 6.0 }, |mut v| {
+                        if a.section == 0 { inspector(a, mut v) }
+                        else if a.section == 1 { mask_panel(a, mut v) }
+                        else {
+                            v.label("Preview / Compare")
+                            comparison(a, mut v)
+                            v.button("pin", "Pin mask reference", .PinMask)
+                            ui.kit.slider(mut v, "split", "Split", a.compare.split, ui.kit.SliderSpec {}, .Dark, |x| { Action.Split(x) })
+                            v.label(a.preview.diagnostic())
+                        }
+                    })
+                })
+            }
+        })
+        if a.editor.drawer {
+            v.scroll("history", ui.Box { h: .Fixed(78.0), style: panel }, |mut v| {
+                v.label("Queue / History / Logs")
+                for i in 0..a.log.len() { v.text("log$i", a.log[i], ui.StyleId.none()) }
+            })
+        }
+        v.label("${a.message}    |    ${a.preview.diagnostic()}    |    ${a.memory}    |    ${a.canvas.nodes} nodes")
+    })
+}
+
+pub fn run_desktop(move app: Desktop) -> u8 needs { ui.WindowHost, DesktopBackend, DocumentFiles } {
+    let window = ui.Window.open(1440.0, 900.0, "bloodyUI", .Dark, .Standard {})
+    if !window.is_open() { return 2 }
+    defer window.close()
+    let scene = ui.Scene.new<Action>(1440.0, 900.0)
+    let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    loop {
+        let _ = scene.step_host_with(app, mut window, draw_desktop)
+        let input = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
+        if !window.poll_inputs_with(8, mut input, mut scene, mut app, ui.OutlineText {}, draw_desktop, on_action) { break }
+        if app.file_request is .Some(save) {
+            app.file_request = .None
+            file_action(mut app, save)
+            scene.invalidate()
+        }
+        if app.pending is .Some(stop) {
+            app.pending = .None
+            submit(mut app, stop)
+            scene.invalidate()
+        }
+    }
+    0
+}
+
+pub fn headless(mut app: Desktop) -> bool {
+    let scene = ui.Scene.open<Action>(4096, 1440.0, 900.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_desktop)
+    if scene.slab.shown.tris.is_empty() { return false }
+    let id = ui.Id.root().child("root").child("top").child("new")
+    let .Some(r) = scene.rect_of(id) else { return false }
+    scene.input_with(mut app, .Down { x: r.x+3.0, y: r.y+3.0 }, draw_desktop, on_action)
+    scene.input_with(mut app, .Up { x: r.x+3.0, y: r.y+3.0 }, draw_desktop, on_action)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_desktop)
+    if app.editor.active != 1 || !app.doc.nodes.is_empty() { return false }
+    update(mut app, .Tab(0))
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_desktop)
+    shell.presented == 3 && app.doc.nodes.len() == 1
+}

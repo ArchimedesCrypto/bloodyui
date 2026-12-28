@@ -1,0 +1,67 @@
+namespace bloody.ui_native
+
+@derive(Copy)
+pub struct WeightSpan {
+    pub start: u64
+    pub end: u64
+    pub depth: u64
+    pub colon: u64
+    pub weight: f64
+}
+
+pub struct PromptEditor {
+    pub text: str = ""
+    pub spans: Vec<WeightSpan> = []
+    priv restart: u64 = 0
+}
+
+/// Spans are in closing order, so a cursor inside nested groups selects the innermost.
+/// Reparse from the last balanced boundary preceding the edited byte range.
+pub fn PromptEditor.edit(mut p: PromptEditor, value: str) {
+    let limit = std.num.min(value.len(), p.text.len())
+    let i = 0u64
+    while i < limit && value.byte(i) == p.text.byte(i) { i += 1 }
+    let offset = 0u64
+    let count = 0u64
+    for j in 0..p.spans.len() {
+        let span = p.spans[j]
+        if span.end <= i && span.depth == 1 { offset = span.end; count = j+1 }
+    }
+    while p.spans.len() > count { let _ = p.spans.pop() ?? break }
+    p.restart = offset
+    p.text = value.clone()
+    let stack: Vec<u64> = []
+    i = offset
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 92 { i += 2; continue }
+        if b == 40 { stack.push(i) }
+        if b == 41 && !stack.is_empty() {
+            let start = stack.pop() ?? 0
+            let colon = i
+            let weight = 1.1
+            let k = i
+            while k > start+1 && value.byte(k-1) != 58 { k -= 1 }
+            if k > start+1 && (try std.num.parse_f64(value[k..i])) is .Ok(w) && std.f64.is_finite(w) {
+                weight = w
+                colon = k-1
+            }
+            p.spans.push(WeightSpan { start, end: i+1, depth: stack.len()+1, colon, weight })
+        }
+        i += 1
+    }
+}
+
+pub fn PromptEditor.adjust(mut p: PromptEditor, cursor: u64, delta: f64) -> bool {
+    for span in p.spans {
+        if cursor > span.start && cursor < span.end {
+            let weight = std.f64.round((span.weight+delta)*100.0)/100.0
+            let value = "${p.text[0..span.colon]}:$weight${p.text[span.end-1..p.text.len()]}"
+            p.edit(value)
+            return true
+        }
+    }
+    false
+}
+
+pub fn PromptEditor.tokens(p: PromptEditor, count: fn(str) -> u64) -> u64 { count(p.text) }

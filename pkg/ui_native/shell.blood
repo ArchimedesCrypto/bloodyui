@@ -1,0 +1,304 @@
+namespace bloody.ui_native
+
+pub struct BackendReply {
+    pub job: str = ""
+    pub message: str
+    pub memory: str = ""
+}
+
+pub service DocumentFiles {
+    fn save(path: str, json: str) -> bool
+    fn load(path: str) -> Option<str>
+}
+
+pub service DesktopBackend {
+    fn dispatch(network: bool, prompt: str, interrupt: str) -> BackendReply
+}
+
+pub struct Desktop {
+    pub doc: WorkflowDocument = WorkflowDocument {}
+    pub editor: EditorSession = EditorSession {}
+    pub execution: ExecutionSession = ExecutionSession {}
+    pub history: History = History {}
+    pub canvas: Canvas = Canvas {}
+    pub schemas: bloody.schema.NodeRegistrySnapshot
+    pub preview: EmbeddedPreviewSession
+    priv path: str = "workflow.bloody.json"
+    priv file_request: Option<bool> = .None
+    priv pending: Option<bool> = .None
+    pub compare: Compare = Compare {}
+    pub mask: Mask = mask_grid(96, 80)
+    pub brush: Brush = Brush {}
+    priv names: Vec<str> = []
+    priv compare_mask: Vec<f32> = []
+    priv category: str = ""
+    priv dropdown: str = ""
+    priv search: str = ""
+    priv message: str = "Ready"
+    priv memory: str = "VRAM unavailable"
+    priv log: Vec<str> = []
+    priv tabs: Vec<WorkflowDocument> = []
+    priv histories: Vec<History> = []
+    priv last: Point = Point { x: 0.0, y: 0.0 }
+    priv source: Option<Item> = .None
+    priv width: f32 = 960.0
+    priv height: f32 = 760.0
+    priv multi: bool = false
+    priv section: u64 = 0
+    priv slider_key: str = ""
+    priv seed: SeedPolicy = .Fixed
+}
+
+priv enum Action {
+    Category(str), File(bool), Path(str), PinMask, Open(str), Add(str), Search(str), SelectTool(Tool), Drag(ui.DragEvent), Zoom(f32), Multi,
+    Undo, Redo, Delete, Group, Toggle(u64), Collapse, Enter, Leave, Queue, Interrupt, Remote,
+    Value(u64, str, std.json.Value), Slider(u64, str, f32, bool), Policy,
+    Tab(u64), Section(u64), Split(f32), Paint(ui.DragEvent), FilterMask(Filter), Erase, UndoMask,
+    Radius(f32), Hardness(f32), Opacity(f32), Library, Inspector, Drawer
+}
+
+priv fn highlight_ports(mut a: Desktop) {
+    let .Some(item) = a.source else { return }
+    if item.layer != .Output { return }
+    let .Some(src) = a.schemas.lookup(a.doc.nodes[item.index].kind) else { return }
+    for i in a.canvas.hits {
+        let port_item = a.canvas.tree.items[i]
+        if port_item.layer != .Input || port_item.index == item.index { continue }
+        let .Some(target) = a.schemas.lookup(a.doc.nodes[port_item.index].kind) else { continue }
+        let input = target.inputs[port_item.slot].name
+        let b = port_item.bounds
+        let z = a.editor.zoom
+        let p = screen(Point { x: b.left, y: b.top }, a.editor.camera, z)
+        let color = if connection(src, target, item.slot, input) { rgb(0.4, 1.0, 0.48) } else { rgb(0.27, 0.28, 0.3) }
+        rect(mut a.canvas.batch, box_at(p.x, p.y, 10.0*z, 10.0*z), color)
+    }
+}
+
+priv fn rebuild(mut app: Desktop) {
+    app.canvas = synchronize(app.doc, app.schemas, app.editor.parent)
+    app.canvas.prepare_frame(app.doc, app.editor, app.width, app.height)
+    if app.editor.zoom >= 0.2 { highlight_ports(mut app) }
+}
+
+pub fn desktop() -> Desktop fails { bloody.schema.DuplicateNode } {
+    let schemas = bloody.schema.core_catalog(bloody.schema.Tier0Files {})?
+    let app = Desktop { schemas: move schemas, preview: previews(0, [1, 2, 3], bloody.preview_bridge.PreviewCaps {}) }
+    if bloody.schema.object_info(app.schemas) is .Object { keys, .. } {
+        for i in 0..keys.len() { app.names.push(keys.get(i).clone()) }
+    }
+    app.names.sort()
+    if app.schemas.lookup("CLIPTextEncode") is .Some(n) {
+        app.doc.nodes.push(instantiate(n, 1, Point { x: 50.0, y: 80.0 }))
+        app.editor.selection.push(1)
+    }
+    rebuild(mut app)
+    app
+}
+
+priv fn active_node(a: Desktop) -> Option<u64> {
+    if a.editor.selection.is_empty() { return .None }
+    a.doc.index(a.editor.selection[0])
+}
+
+priv fn drag(mut a: Desktop, ev: ui.DragEvent) {
+    let z = a.editor.zoom
+    a.width = ev.rect.w
+    a.height = ev.rect.h
+    let x = ev.x-ev.rect.x
+    let y = ev.y-ev.rect.y
+    let p = Point { x: x/z+a.editor.camera.x, y: y/z+a.editor.camera.y }
+    let hit = a.canvas.pick(p, z)
+    if ev.kind == .Start {
+        a.history.finish()
+        a.source = hit
+        if a.editor.tool == .Select {
+            if !a.multi { a.editor.selection.clear() }
+            if hit is .Some(item) && item.layer == .Node {
+                let id = a.doc.nodes[item.index].id
+                if !contains_id(a.editor.selection, id) { a.editor.selection.push(id) }
+            }
+        }
+    } else if ev.kind != .Cancel {
+        let dx = (x-a.last.x)/z
+        let dy = (y-a.last.y)/z
+        if a.editor.tool == .Pan {
+            a.editor.camera.x -= dx
+            a.editor.camera.y -= dy
+        } else if a.editor.tool == .Marquee {
+            let start = Point { x: (ev.start_x-ev.rect.x)/z+a.editor.camera.x, y: (ev.start_y-ev.rect.y)/z+a.editor.camera.y }
+            if !a.multi { a.editor.selection.clear() }
+            marquee(a.canvas.tree, a.doc, enclosing(box_at(start.x, start.y, 0.1, 0.1), box_at(p.x, p.y, 0.1, 0.1)), mut a.editor.selection)
+        } else if a.source is .Some(item) {
+            if item.layer == .Node && (dx != 0.0 || dy != 0.0) {
+                let _ = a.history.execute(mut a.doc, .MoveNodes(a.editor.selection.clone(), dx, dy), 1)
+            }
+            if ev.kind == .End && item.layer == .Edge {
+                let _ = a.history.execute(mut a.doc, .Reroute(item.index, p))
+            }
+            if ev.kind == .End && item.layer == .Output && hit is .Some(to) && to.layer == .Input {
+                let src = a.doc.nodes[item.index]
+                let dst = a.doc.nodes[to.index]
+                if a.schemas.lookup(src.kind) is .Some(s) && a.schemas.lookup(dst.kind) is .Some(t) {
+                    let key = t.inputs[to.slot].name
+                    if connection(s, t, item.slot, key) {
+                        let w = Wire { source: src.id, target: dst.id, slot: item.slot, input: key.clone() }
+                        let _ = a.history.execute(mut a.doc, .ConnectPorts(move w))
+                    } else { a.message = "Incompatible ports" }
+                }
+            }
+        }
+    }
+    a.last = Point { x, y }
+    if ev.kind == .End || ev.kind == .Cancel { a.history.finish(); a.source = .None }
+}
+
+priv fn switch_tab(mut a: Desktop, index: u64) {
+    if index == a.editor.tabs.len() {
+        a.editor.tabs.push("Untitled ${index+1}")
+        a.tabs.push(WorkflowDocument {})
+        a.histories.push(History {})
+    }
+    if a.tabs.len() < a.editor.tabs.len() { a.tabs.push(WorkflowDocument {}); a.histories.push(History {}) }
+    a.tabs[a.editor.active] = a.doc.clone()
+    a.histories[a.editor.active] = a.history.clone()
+    a.doc = a.tabs[index].clone()
+    a.history = a.histories[index].clone()
+    a.editor.active = index
+    a.editor.parent = 0
+    a.editor.selection.clear()
+}
+
+priv fn file_action(mut a: Desktop, save: bool) needs { DocumentFiles } {
+    if !a.path.ends_with(".bloody.json") { a.message = "Choose a .bloody.json file"; return }
+    if save {
+        a.message = if DocumentFiles.save(a.path, std.json.encode(a.doc)) { "Saved" } else { "Save failed" }
+        return
+    }
+    let .Some(raw) = DocumentFiles.load(a.path) else { a.message = "Open failed"; return }
+    let .Ok(doc) = try std.json.decode<WorkflowDocument>(raw) else { a.message = "Invalid document"; return }
+    let ids: Set<u64> = []
+    for n in doc.nodes {
+        if n.id == 0 || n.id == 18446744073709551615 || !ids.insert(n.id) { a.message = "Invalid node ID"; return }
+    }
+    for link in doc.links {
+        if !ids.contains(link.source) || !ids.contains(link.target) { a.message = "Dangling link"; return }
+    }
+    switch_tab(mut a, a.editor.tabs.len())
+    a.editor.tabs[a.editor.active] = a.path.clone()
+    a.doc = move doc
+    rebuild(mut a)
+    a.message = "Opened"
+}
+
+priv fn submit(mut a: Desktop, stop: bool) needs { DesktopBackend } {
+    let prompt = a.doc.api() ?? ""
+    if !stop && prompt.is_empty() { a.message = "Invalid workflow"; return }
+    let id = if stop { a.execution.job.clone() } else { "" }
+    if stop && id.is_empty() { a.message = "No active job"; return }
+    let reply = DesktopBackend.dispatch(a.preview.remote, prompt, id)
+    a.message = reply.message.clone()
+    if !reply.memory.is_empty() { a.memory = reply.memory.clone() }
+    a.log.push(a.message.clone())
+    if !reply.job.is_empty() && !stop && a.execution.preview.is_none() {
+        a.execution = submitted(prompt, reply.job)
+        for n in a.doc.nodes {
+            a.execution.progress.insert(n.id, Progress { status: "Queued", fraction: 0.0 })
+        }
+        if a.seed != .Fixed {
+            for i in 0..a.doc.nodes.len() {
+                let .Some(schema) = a.schemas.lookup(a.doc.nodes[i].kind) else { continue }
+                for spec in schema.inputs {
+                    if widget(spec) != .Seed { continue }
+                    let value = a.doc.nodes[i].values.get_cloned(spec.name) ?? .Null
+                    let seed = next_seed(value.as_u64() ?? 0, a.seed, std.perf.now_ns())
+                    let cmd = Command.ChangeWidget(a.doc.nodes[i].id, spec.name.clone(), std.json.Value.from_u64(seed))
+                    let _ = a.history.execute(mut a.doc, cmd, 3)
+                }
+            }
+            a.history.finish()
+        }
+    }
+}
+
+priv fn update(mut a: Desktop, msg: Action) {
+    let id = if a.editor.selection.is_empty() { 0u64 } else { a.editor.selection[0] }
+    if !(msg is .Slider(_, _, _, _)) { a.slider_key = "" }
+    match msg {
+        .Add(kind) => {
+            let .Some(schema) = a.schemas.lookup(kind) else { return }
+            let next = a.doc.next_id()
+            let n = instantiate(schema, next, Point { x: a.editor.camera.x+40.0+210.0*((next-1)%3).to_f32(),
+                y: a.editor.camera.y+80.0+190.0*((next-1)/3%3).to_f32() })
+            n.parent = a.editor.parent
+            let _ = a.history.execute(mut a.doc, .AddNode(move n))
+            a.editor.selection = [next]
+        }
+        .Tab(i) => switch_tab(mut a, i)
+        .Path(path) => a.path = path.clone()
+        .File(save) => a.file_request = .Some(save)
+        .Open(key) => a.dropdown = if a.dropdown == key { "" } else { key.clone() }
+        .Search(q) => a.search = q.clone()
+        .Category(q) => a.category = q.clone()
+        .SelectTool(t) => a.editor.tool = t
+        .Multi => a.multi = !a.multi
+        .Drag(ev) => drag(mut a, ev)
+        .Zoom(f) => a.editor.zoom = std.num.max(0.05, std.num.min(4.0, a.editor.zoom*f))
+        .Undo => a.history.undo(mut a.doc)
+        .Redo => a.history.redo(mut a.doc)
+        .Delete => {
+            let _ = a.history.execute(mut a.doc, .RemoveNodes(std.mem.take(mut a.editor.selection)))
+        }
+        .Group => { let _ = a.history.execute(mut a.doc, .CreateGroup(Group { title: "Group", members: a.editor.selection.clone() })) }
+        .Toggle(mode) => { let _ = a.history.execute(mut a.doc, .ToggleBypassMute(id, mode)) }
+        .Collapse => { let _ = a.history.execute(mut a.doc, .Collapse(id)) }
+        .Enter => { if id != 0 { a.editor.parent = id; a.editor.selection.clear() } }
+        .Leave => {
+            if a.doc.index(a.editor.parent) is .Some(i) { a.editor.parent = a.doc.nodes[i].parent }
+            a.editor.selection.clear()
+        }
+        .Remote => {
+            if a.preview.switch_mode(mut a.execution, !a.preview.remote, 0) { a.execution = ExecutionSession {} }
+        }
+        .Queue => a.pending = .Some(false)
+        .Interrupt => a.pending = .Some(true)
+        .Value(i, key, v) => { a.dropdown = ""; let _ = a.history.execute(mut a.doc, .ChangeWidget(i, key.clone(), v.clone())) }
+        .Slider(i, key, v, integer) => {
+            let control = "$i-$key"
+            if a.slider_key != control { a.history.finish(); a.slider_key = move control }
+            let value = if integer { std.json.Value.from_i64(std.f32.round(v).to_i64()) } else { std.json.Value.from_f64(v.to_f64()) }
+            let _ = a.history.execute(mut a.doc, .ChangeWidget(i, key.clone(), value), 2)
+        }
+        .Policy => a.seed = match a.seed { .Fixed => .Increment, .Increment => .Decrement, .Decrement => .Randomize, .Randomize => .Fixed }
+        .Section(i) => a.section = i
+        .PinMask => {
+            a.compare_mask = a.mask.alpha.clone()
+            a.compare.pin()
+        }
+        .Split(v) => a.compare.split = v
+        .Radius(v) => a.brush.radius = v
+        .Hardness(v) => a.brush.hardness = v
+        .Opacity(v) => a.brush.opacity = v
+        .Erase => a.brush.erase = !a.brush.erase
+        .UndoMask => a.mask.undo()
+        .FilterMask(f) => a.mask.filter(f)
+        .Paint(ev) => {
+            a.mask.dab(Point { x: (ev.x-ev.rect.x)/2.0, y: (ev.y-ev.rect.y)/2.0 }, a.brush)
+            if ev.kind == .End || ev.kind == .Cancel { a.mask.commit() }
+        }
+        .Library => a.editor.library = !a.editor.library
+        .Inspector => a.editor.inspector = !a.editor.inspector
+        .Drawer => a.editor.drawer = !a.editor.drawer
+    }
+    if msg is .Paint(_) || msg is .FilterMask(_) || msg is .UndoMask { a.compare.current += 1 }
+    if msg is .Zoom(_) || (msg is .Drag(_) && a.editor.tool != .Select) {
+        a.canvas.prepare_frame(a.doc, a.editor, a.width, a.height)
+    } else if msg is .Add(_) || msg is .Tab(_) || msg is .Drag(_) || msg is .Undo || msg is .Redo ||
+        msg is .Delete || msg is .Group || msg is .Toggle(_) || msg is .Collapse || msg is .Enter || msg is .Leave {
+        rebuild(mut a)
+    }
+}
+
+priv fn on_action(mut a: Desktop, move msg: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    update(mut a, msg)
+    move cmds
+}
