@@ -1,0 +1,174 @@
+namespace bloody.weights
+
+test "FP8 finite codes round trip including signed zero and subnormals" {
+    for i in 0..256 {
+        let code = i.to_u8()
+        let e4 = fp8_e4m3fn_to_f32(code)
+        let e5 = fp8_e5m2_to_f32(code)
+        if (code & 127) == 127 { assert std.f32.is_nan(e4) }
+        else { assert f32_to_fp8_e4m3fn(e4) == code }
+        if (code & 127) > 124 { assert std.f32.is_nan(e5) }
+        else { assert f32_to_fp8_e5m2(e5) == code }
+    }
+    assert fp8_e4m3fn_to_f32(1) == 0.001953125
+    assert fp8_e4m3fn_to_f32(126) == 448.0
+    assert fp8_e5m2_to_f32(1) == 0.0000152587890625
+    assert fp8_e5m2_to_f32(123) == 57344.0
+    assert fp8_e5m2_to_f32(252).to_bits() == 0xff800000
+    assert f32_to_fp8_e4m3fn(1.0625) == 56
+    assert f32_to_fp8_e4m3fn(1.1875) == 58
+    assert f32_to_fp8_e4m3fn(465.0) == 127
+    assert f32_to_fp8_e5m2(61440.0) == 124
+}
+
+test "FP8 and signed row scales stream across multiple rows and batches" {
+    let x: Vec<f32> = [1.0, 2.0, -1.0, 3.0]
+    let expected: Vec<f32> = [5.0, 0.0, 5.0, 2.5]
+    near_weights(quant_gemm(.Fp8E4M3Fn, [56, 64, 184, 48], [], 2, 2, x)?, expected)
+    near_weights(quant_gemm(.Fp8E5M2, [60, 64, 188, 56], [], 2, 2, x)?, expected)
+    near_weights(quant_gemm(.Int8PerRow, [1, 2, 254, 1], [1.0, 0.5], 2, 2, x)?, expected)
+}
+
+priv fn verify_block(fmt: QuantFormat, packed: [u8], scales: [f32], expected: [f32]) fails { QuantError } {
+    let scale = if scales.len() == 0 { 1.0 } else { scales[0] }
+    near_weights(decode_block(fmt, packed, scale)?, expected)
+    let x: Vec<f32> = []
+    let dots: Vec<f32> = []
+    for m in 0..2 {
+        let dot: f32 = 0.0
+        for i in 0..expected.len() {
+            let v = ((i + m) % 7).to_f32() - 3.0
+            x.push(v)
+            dot += v * expected[i]
+        }
+        dots.push(dot)
+    }
+    near_weights(quant_gemm(fmt, packed, scales, 1, expected.len(), x)?, dots)
+}
+
+test "NF4 high nibble first and distinct block scales" {
+    let reference: Vec<f32> = [
+        -1.0, -0.6961928, -0.52507305, -0.3949175, -0.28444138, -0.18477343, -0.091050036, 0.0,
+        0.0795803, 0.1609302, 0.2461123, 0.33791524, 0.44070983, 0.562617, 0.72295684, 1.0
+    ]
+    for i in 0..16 { assert nf4_to_f32(i.to_u8(), 1.0) == reference[i] }
+    let data: Vec<u8> = Vec.filled(64, 0x0f)
+    data[0] = 0x78
+    data[1] = 0x1e
+    let expected: Vec<f32> = []
+    for _ in 0..32 {
+        expected.push(-2.0)
+        expected.push(2.0)
+    }
+    expected[0] = 0.0
+    expected[1] = 0.1591606
+    expected[2] = -1.3923856
+    expected[3] = 1.4459137
+    verify_block(.Nf4, data[0..32], [2.0], expected)?
+    let x: Vec<f32> = Vec.filled(128, 0.0)
+    x[5] = 2.0
+    x[64] = 1.0
+    near_weights(quant_gemm(.Nf4, data, [2.0, 3.0], 1, 128, x)?, [1.0])
+}
+
+test "GGML Q8_0 signed bytes and little endian half scale" {
+    let data: Vec<u8> = Vec.filled(34, 0)
+    data[1] = 0x38
+    let expected: Vec<f32> = []
+    for i in 0..32 {
+        data[i + 2] = (128 + i).to_u8()
+        expected.push((i.to_f32() - 128.0) * 0.5)
+    }
+    data[33] = 127
+    expected[31] = 63.5
+    verify_block(.Q8_0, data, [], expected)?
+    assert (try decode_block(.Q8_0, data[0..33], 1.0)).is_err()
+}
+
+test "GGML Q4_K reconstructs six bit scale and minimum for all eight groups" {
+    // d=0.5, dmin=0.25. Cross-byte extensions exercise both high bits.
+    let packed: Vec<u8> = [0, 56, 0, 52, 65, 130, 195, 4, 197, 134, 71, 8, 33, 50, 67, 159]
+    let scales: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 17.0, 34.0, 51.0, 15.0]
+    let mins: Vec<f32> = [5.0, 6.0, 7.0, 8.0, 50.0, 35.0, 20.0, 9.0]
+    for i in 0..128 {
+        let q = (i + i / 32) % 16
+        packed.push((q + 16 * (15 - q)).to_u8())
+    }
+    let expected: Vec<f32> = []
+    for g in 0..8 {
+        for i in 0..32 {
+            let low = (i + g / 2) % 16
+            let q = if g % 2 == 0 { low } else { 15 - low }
+            expected.push(0.5 * scales[g] * q.to_f32() - 0.25 * mins[g])
+        }
+    }
+    verify_block(.Q4_K, packed, [], expected)?
+    assert (try quant_desc(.Q4_K, 255)).is_err()
+    assert (try decode_block(.Q4_K, packed[0..143], 1.0)).is_err()
+    assert (try quant_gemm(.Int8PerRow, [1], [], 1, 1, [1.0])).is_err()
+}
+
+test "GGUF accepts an unpadded last block and rejects duplicate tensor names" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("GGUF")
+    buf.push_u32_le(3)
+    buf.push_u64_le(1)
+    buf.push_u64_le(0)
+    gguf_desc(mut buf, "w", 32, 8, 0)
+    while buf.len() % 32 != 0 { buf.push_byte(0) }
+    let payload: Vec<u8> = Vec.filled(68, 0)
+    buf.push_bytes(payload)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let entries = parse_gguf_bytes(bytes)?
+    assert entries[0].data_end == bytes.len()
+    let duplicate = fixture_gguf(3, 32, 160)
+    duplicate[73] = 'a'
+    assert (try parse_gguf_bytes(duplicate)).is_err()
+}
+
+priv fn gguf_desc(mut buf: std.bytes.Bytes, name: str, cols: u64, tag: u32, offset: u64) {
+    buf.push_u64_le(name.len())
+    buf.push_str(name)
+    buf.push_u32_le(2)
+    buf.push_u64_le(cols)
+    buf.push_u64_le(2)
+    buf.push_u32_le(tag)
+    buf.push_u64_le(offset)
+}
+
+priv fn fixture_gguf(version: u32, q8_cols: u64, last_offset: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("GGUF")
+    buf.push_u32_le(version)
+    buf.push_u64_le(4)
+    buf.push_u64_le(0)
+    gguf_desc(mut buf, "a", 3, 0, 0)
+    gguf_desc(mut buf, "b", 3, 1, 32)
+    gguf_desc(mut buf, "c", q8_cols, 8, 64)
+    gguf_desc(mut buf, "d", 256, 12, last_offset)
+    while buf.len() % 32 != 0 { buf.push_byte(0) }
+    let payload: Vec<u8> = Vec.filled(448, 0)
+    buf.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "GGUF v2 and v3 convert fastest dimension first and retain exact payload spans" {
+    for version in 2..4 {
+        let entries = parse_gguf_bytes(fixture_gguf(version.to_u32(), 32, 160))?
+        assert entries.len() == 4
+        assert entries[0].dtype == .F32 && entries[0].data_start == 192 && entries[0].data_end == 216
+        assert entries[1].dtype == .F16 && entries[1].data_start == 224 && entries[1].data_end == 236
+        assert entries[2].dtype == .Q8_0 && entries[2].data_start == 256 && entries[2].data_end == 324
+        assert entries[3].dtype == .Q4_K && entries[3].data_start == 352 && entries[3].data_end == 640
+        assert entries[3].name == "d"
+        assert entries[3].shape[0] == 2 && entries[3].shape[1] == 256
+    }
+}
+
+test "GGUF rejects partial rows, overlapping blocks, unsupported versions and truncation" {
+    assert (try parse_gguf_bytes(fixture_gguf(3, 16, 160))).is_err()
+    assert (try parse_gguf_bytes(fixture_gguf(3, 32, 128))).is_err()
+    assert (try parse_gguf_bytes(fixture_gguf(1, 32, 160))).is_err()
+    let good = fixture_gguf(3, 32, 160)
+    assert (try parse_gguf_bytes(good[0..639])).is_err()
+}

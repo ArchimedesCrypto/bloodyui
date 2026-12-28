@@ -4,6 +4,8 @@ Package {
     caps: []
     test_caps: [.Fs, .Env]
     deps: [
+        Dep { name: "gguf", source: .Blood, caps: [] }
+        Dep { name: "bloody_tensor", source: .Path { path: "../tensor" }, caps: [] }
         Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }
     ]
 }

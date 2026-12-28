@@ -1,0 +1,163 @@
+namespace bloody.weights
+
+@derive(Copy, Eq, Show)
+pub enum QuantFormat { Fp8E4M3Fn, Fp8E5M2, Int8PerRow, Nf4, Q8_0, Q4_K }
+
+@derive(Copy, Eq, Show)
+pub enum QuantError { InvalidShape, InvalidStorage }
+
+/// Groups run along K in a row-major [N,K] weight matrix. Packed byte
+/// counts include inline GGML scales but exclude separate FP32 scales.
+@derive(Copy)
+pub struct QuantDesc {
+    pub format: QuantFormat
+    pub block_size: u64
+    pub block_bytes: u64
+    pub scale_dtype: Option<bloody.core.DType>
+    pub group_axis: u64
+}
+
+priv fn block_desc(format: QuantFormat, row_bytes_int8: u64) -> QuantDesc {
+    let scale: Option<bloody.core.DType> = match format {
+        .Fp8E4M3Fn | .Fp8E5M2 => .None
+        .Int8PerRow | .Nf4 => .Some(.F32)
+        .Q8_0 | .Q4_K => .Some(.F16)
+    }
+    let sizes: (u64, u64) = match format {
+        .Fp8E4M3Fn | .Fp8E5M2 => (1, 1)
+        .Int8PerRow => (row_bytes_int8, row_bytes_int8)
+        .Nf4 => (64, 32)
+        .Q8_0 => (32, 34)
+        .Q4_K => (256, 144)
+    }
+    QuantDesc { format, block_size: sizes.0, block_bytes: sizes.1, scale_dtype: scale, group_axis: 1 }
+}
+
+pub fn quant_desc(format: QuantFormat, cols: u64) -> QuantDesc fails { QuantError } {
+    let d = block_desc(format, cols)
+    if cols == 0 || cols % d.block_size != 0 { fail .InvalidShape }
+    d
+}
+
+pub fn fp8_e4m3fn_to_f32(code: u8) -> f32 {
+    let bits = code.to_u32()
+    let sign = (bits & 128) << 24
+    let mag = bits & 127
+    if mag == 127 { return std.f32.from_bits(sign | 0x7fc00000) }
+    if mag < 8 {
+        let sub = mag.to_f32() * 0.001953125
+        return std.f32.from_bits(sign | sub.to_bits())
+    }
+    std.f32.from_bits(sign | ((mag + 960) << 20))
+}
+
+pub fn fp8_e5m2_to_f32(code: u8) -> f32 {
+    bloody.tensor.engine.f16_to_f32(code.to_u16() << 8)
+}
+
+// Round to nearest, ties to even. Positive finite codes are monotone.
+// E4M3FN overflows to NaN, E5M2 to infinity (non-saturating conversion).
+priv fn encode_fp8(x: f32, e5: bool) -> u8 {
+    let sign = ((x.to_bits() >> 24) & 128).to_u8()
+    let v = std.f32.from_bits(x.to_bits() & 0x7fffffff)
+    if std.f32.is_nan(v) { return sign | 127 }
+    if e5 && v >= 61440.0 { return sign | 124 }
+    if !e5 && v > 464.0 { return sign | 127 }
+    let lo: u8 = 0
+    let hi: u8 = if e5 { 123 } else { 126 }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let a = if e5 { fp8_e5m2_to_f32(mid) } else { fp8_e4m3fn_to_f32(mid) }
+        let b = if e5 { fp8_e5m2_to_f32(mid + 1) } else { fp8_e4m3fn_to_f32(mid + 1) }
+        let cut = (a + b) * 0.5
+        if v > cut || (v == cut && (mid & 1) == 1) { lo = mid + 1 } else { hi = mid }
+    }
+    sign | lo
+}
+
+pub fn f32_to_fp8_e4m3fn(x: f32) -> u8 { encode_fp8(x, false) }
+pub fn f32_to_fp8_e5m2(x: f32) -> u8 { encode_fp8(x, true) }
+
+pub fn nf4_to_f32(code: u8, scale: f32) -> f32 {
+    let table: [f32; 16] = [
+        -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
+        -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
+        0.07958029955625534, 0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
+        0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0
+    ]
+    table[(code & 15).to_u64()] * scale
+}
+
+priv fn signed_byte(b: u8) -> f32 {
+    if b < 128 { b.to_f32() } else { b.to_f32() - 256.0 }
+}
+
+priv fn half_le(data: [u8], pos: u64) -> f32 {
+    bloody.tensor.engine.f16_to_f32(data[pos].to_u16() | (data[pos + 1].to_u16() << 8))
+}
+
+// GGML stores four pairs of 32-lane groups, low nibble group first.
+// The upper two bits of each of the first eight bytes extend groups 4..7.
+priv fn q4_lane(data: [u8], pos: u64, lane: u64) -> f32 {
+    let g = lane / 32
+    let j = pos + 4 + g % 4
+    let sc = data[j] & 63
+    let mn = data[j + 4] & 63
+    if g >= 4 {
+        sc = (data[j + 8] & 15) | ((data[j] >> 6) << 4)
+        mn = (data[j + 8] >> 4) | ((data[j + 4] >> 6) << 4)
+    }
+    let pair = data[pos + 16 + (g / 2) * 32 + lane % 32]
+    let q = if g % 2 == 0 { pair & 15 } else { pair >> 4 }
+    half_le(data, pos) * sc.to_f32() * q.to_f32() - half_le(data, pos + 2) * mn.to_f32()
+}
+
+priv fn decode_lane(fmt: QuantFormat, data: [u8], pos: u64, lane: u64, scale: f32) -> f32 {
+    match fmt {
+        .Fp8E4M3Fn => fp8_e4m3fn_to_f32(data[pos])
+        .Fp8E5M2 => fp8_e5m2_to_f32(data[pos])
+        .Int8PerRow => signed_byte(data[pos + lane]) * scale
+        .Nf4 => {
+            let pair = data[pos + lane / 2]
+            nf4_to_f32(if lane % 2 == 0 { pair >> 4 } else { pair & 15 }, scale)
+        }
+        .Q8_0 => half_le(data, pos) * signed_byte(data[pos + 2 + lane])
+        .Q4_K => q4_lane(data, pos, lane)
+    }
+}
+
+pub fn decode_block(fmt: QuantFormat, data: [u8], scale: f32) -> Vec<f32> fails { QuantError } {
+    let d = block_desc(fmt, data.len())
+    if data.len() == 0 || data.len() != d.block_bytes { fail .InvalidStorage }
+    let out: Vec<f32> = []
+    for lane in 0..d.block_size { out.push(decode_lane(fmt, data, 0, lane, scale)) }
+    out
+}
+
+/// X[M,K] times packed W[N,K] transposed. M=1 is GEMV. NF4 uses one
+/// external scale per 64 values, INT8 one per row, all others take [].
+pub fn quant_gemm(fmt: QuantFormat, data: [u8], scales: [f32], rows: u64, cols: u64, x: [f32])
+    -> Vec<f32> fails { QuantError }
+{
+    let d = quant_desc(fmt, cols)?
+    if rows == 0 || x.len() == 0 || x.len() % cols != 0 { fail .InvalidShape }
+    let blocks = cols / d.block_size
+    let count = rows.checked_mul(blocks) catch { _ => fail .InvalidShape }
+    let size = count.checked_mul(d.block_bytes) catch { _ => fail .InvalidShape }
+    let external = fmt == .Int8PerRow || fmt == .Nf4
+    if data.len() != size || scales.len() != (if external { count } else { 0 }) { fail .InvalidStorage }
+    let batch = x.len() / cols
+    let len = batch.checked_mul(rows) catch { _ => fail .InvalidShape }
+    let out: Vec<f32> = Vec.filled(len, 0.0)
+    for block in 0..count {
+        let scale = if external { scales[block] } else { 1.0 }
+        let start = (block % blocks) * d.block_size
+        for lane in 0..d.block_size {
+            let w = decode_lane(fmt, data, block * d.block_bytes, lane, scale)
+            for m in 0..batch {
+                out[m * rows + block / blocks] += w * x[m * cols + start + lane]
+            }
+        }
+    }
+    out
+}

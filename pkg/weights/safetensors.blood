@@ -214,6 +214,10 @@ priv fn validate_non_overlapping(tensors: Vec<TensorEntry>, data_len: u64) fails
         let t = tensors[i]
         spans.push((t.data_start, t.data_end))
     }
+    validate_spans(move spans, data_len)?
+}
+
+fn validate_spans(move spans: Vec<(u64, u64)>, data_len: u64) fails { WeightError } {
     spans.sort_by { a, b => a.0.cmp(b.0) }
     let prev_end: u64 = 0
     for i in 0..spans.len() {
