@@ -1,7 +1,7 @@
 Package {
     name: "bloody_weights"
     version: "0.1.0"
-    caps: [.Fs]
+    caps: []
     test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "bloody_core", source: .Path { path: "../core" }, caps: [] }

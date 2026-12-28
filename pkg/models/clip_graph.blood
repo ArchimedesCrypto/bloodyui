@@ -1,0 +1,83 @@
+namespace bloody.models
+
+/// Source names map to graph values. The caller gathers token and position
+/// rows before execution and supplies scalar constants by their literal names.
+pub struct ClipGraph {
+    pub graph: bloody.tensor.engine.TensorGraph
+    pub sources: Map<str, bloody.tensor.engine.ValueId>
+    pub hidden: bloody.tensor.engine.ValueId
+    pub final_state: bloody.tensor.engine.ValueId
+    pub pooled: bloody.tensor.engine.ValueId
+}
+
+fn source(mut plan: ClipGraph, name: str, move shape: Vec<u64>, input: bool) -> bloody.tensor.engine.ValueId fails { bloody.tensor.engine.Error } {
+    let id = plan.graph.source(if input { .Input } else { .WeightRef }, move shape, .F32)?
+    plan.sources.insert(name.clone(), id)
+    id
+}
+
+fn affine(mut plan: ClipGraph, x: bloody.tensor.engine.ValueId, name: str, d: u64, width: u64, bias: bool) -> bloody.tensor.engine.ValueId fails { bloody.tensor.engine.Error } {
+    let w = source(mut plan, "$name.weight", [width, d], false)?
+    let wt = plan.graph.emit(.Transpose(0, 1), [w])?
+    let y = plan.graph.emit(.MatMul, [x, wt])?
+    if !bias { return y }
+    let b = source(mut plan, "$name.bias", [width], false)?
+    plan.graph.emit(.Add, [y, b])?
+}
+
+fn graph_norm(mut plan: ClipGraph, x: bloody.tensor.engine.ValueId, name: str, d: u64) -> bloody.tensor.engine.ValueId fails { bloody.tensor.engine.Error } {
+    let w = source(mut plan, "$name.weight", [d], false)?
+    let b = source(mut plan, "$name.bias", [d], false)?
+    let y = plan.graph.emit(.LayerNorm, [x])?
+    let scaled = plan.graph.emit(.Mul, [y, w])?
+    plan.graph.emit(.Add, [scaled, b])?
+}
+
+pub fn build_clip_graph(c: ClipConfig, length: u64, skip: u64) -> ClipGraph fails { bloody.tensor.engine.Error } {
+    check_clip(c, length, skip)?
+    let d = c.width
+    let plan = ClipGraph { graph: bloody.tensor.engine.TensorGraph.new(), sources: Map.new(),
+        hidden: bloody.tensor.engine.ValueId(0), final_state: bloody.tensor.engine.ValueId(0), pooled: bloody.tensor.engine.ValueId(0) }
+    let tokens = source(mut plan, "token_rows", [length, d], true)?
+    let positions = source(mut plan, "position_rows", [length, d], true)?
+    let zero = source(mut plan, "0", [1], false)?
+    let x = plan.graph.emit(.Add, [tokens, positions])?
+    for i in 0..c.layers {
+        let n = "encoder.layers.$i"
+        let y = graph_norm(mut plan, x, "$n.layer_norm1", d)?
+        let heads: Vec<bloody.tensor.engine.ValueId> = []
+        for kind in ["q", "k", "v"] {
+            let proj = affine(mut plan, y, "$n.self_attn.${kind}_proj", d, d, true)?
+            let split = plan.graph.emit(.Reshape([length, c.heads, d / c.heads]), [proj])?
+            heads.push(plan.graph.emit(.Transpose(0, 1), [split])?)
+        }
+        let attn = plan.graph.emit(.Sdpa(true), move heads)?
+        let transposed = plan.graph.emit(.Transpose(0, 1), [attn])?
+        // Materialize the strided view before flattening the heads.
+        let dense = plan.graph.emit(.Add, [transposed, zero])?
+        let joined = plan.graph.emit(.Reshape([length, d]), [dense])?
+        let out = affine(mut plan, joined, "$n.self_attn.out_proj", d, d, true)?
+        x = plan.graph.emit(.Add, [x, out])?
+        let h = graph_norm(mut plan, x, "$n.layer_norm2", d)?
+        let fc = affine(mut plan, h, "$n.mlp.fc1", d, 4 * d, true)?
+        let act = if c.quick_gelu {
+            let scale = source(mut plan, "$n.1.702", [1], false)?
+            let inv = source(mut plan, "$n.1/1.702", [1], false)?
+            let z = plan.graph.emit(.Mul, [fc, scale])?
+            let a = plan.graph.emit(.SiLU, [z])?
+            plan.graph.emit(.Mul, [a, inv])?
+        } else { plan.graph.emit(.Gelu, [fc])? }
+        let mlp = affine(mut plan, act, "$n.mlp.fc2", 4 * d, d, true)?
+        x = plan.graph.emit(.Add, [x, mlp])?
+        if i + 1 == c.layers - skip { plan.hidden = x }
+    }
+    let last = graph_norm(mut plan, x, "final_layer_norm", d)?
+    plan.final_state = last
+    let selector = source(mut plan, "eos_one_hot", [1, length], true)?
+    let pooled = plan.graph.emit(.MatMul, [selector, last])?
+    let projected = if c.projection == 0 { pooled } else {
+        affine(mut plan, pooled, "text_projection", d, c.projection, false)?
+    }
+    plan.pooled = projected
+    plan
+}

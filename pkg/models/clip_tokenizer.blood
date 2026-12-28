@@ -1,0 +1,201 @@
+namespace bloody.models
+
+pub struct ClipTokenizer {
+    priv alphabet: Vec<str>
+    priv vocab: Map<str, u64>
+    priv ranks: Map<str, u64>
+    pub pad: u64
+}
+
+pub struct TokenChunk {
+    pub ids: Vec<u64>
+    pub weights: Vec<f32>
+    pub eos: u64
+}
+
+fn visible_byte(b: u64) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174
+}
+
+/// Supply the uncompressed OpenAI BPE merges (or HF merges.txt).
+pub fn ClipTokenizer.new(merges: str, pad: u64) -> ClipTokenizer fails { bloody.tensor.engine.Error } {
+    let alphabet: Vec<str> = Vec.filled(256, "")
+    let vocab: Map<str, u64> = Map.new()
+    let ranks: Map<str, u64> = Map.new()
+    let extra: u64 = 256
+    let id: u64 = 0
+    for pass in 0..2 {
+        for b in 0..256 {
+            if visible_byte(b) == (pass == 0) {
+                let code = if pass == 0 { b } else { extra }
+                if pass == 1 { extra += 1 }
+                let sym = std.text.from_scalar(code.to_u32())
+                alphabet[b] = sym.clone()
+                vocab.insert(sym.clone(), id)
+                vocab.insert("${sym}</w>", id + 256)
+                id += 1
+            }
+        }
+    }
+    // Reserve the second set of 256 byte IDs for end-of-word forms.
+    id += 256
+    for line in merges.lines() {
+        if id == 49406 { break }
+        let pair = line.trim()
+        if pair.is_empty() || pair.contains("#version:") { continue }
+        let parts = pair.split(" ")
+        if parts.len() != 2 || !vocab.contains(parts[0]) || !vocab.contains(parts[1]) { fail .InvalidValue }
+        ranks.insert(pair.clone(), id)
+        vocab.insert("${parts[0]}${parts[1]}", id)
+        id += 1
+    }
+    ClipTokenizer { alphabet, vocab, ranks, pad }
+}
+
+fn bpe(t: ClipTokenizer, word: str, mut out: Vec<u64>) fails { bloody.tensor.engine.Error } {
+    let symbols: Vec<str> = []
+    for i in 0..word.len() {
+        let sym = t.alphabet[word.byte(i).to_u64()].clone()
+        if i + 1 == word.len() { sym.push("</w>") }
+        symbols.push(move sym)
+    }
+    while symbols.len() > 1 {
+        let best: u64 = 49406
+        let at: u64 = 0
+        for i in 1..symbols.len() {
+            let key = "${symbols[i - 1]} ${symbols[i]}"
+            if t.ranks.lookup(key) is .Some(rank) {
+                if rank < best {
+                    best = rank
+                    at = i
+                }
+            }
+        }
+        if best == 49406 { break }
+        let next: Vec<str> = []
+        let i: u64 = 0
+        while i < symbols.len() {
+            if i + 1 < symbols.len() && symbols[i] == symbols[at - 1] && symbols[i + 1] == symbols[at] {
+                next.push("${symbols[i]}${symbols[i + 1]}")
+                i += 2
+            } else {
+                next.push(symbols[i].clone())
+                i += 1
+            }
+        }
+        symbols = move next
+    }
+    for sym in symbols {
+        let .Some(id) = t.vocab.lookup(sym) else { fail .InvalidValue }
+        out.push(id)
+    }
+}
+
+fn category(c: std.text.Char) -> u64 {
+    if std.text.is_whitespace(c) { return 0 }
+    if std.text.is_alphabetic(c) { return 1 }
+    if std.text.is_alphanumeric(c) { return 2 }
+    3
+}
+
+fn tokenize_span(t: ClipTokenizer, s: str, mut ids: Vec<u64>) fails { bloody.tensor.engine.Error } {
+    let lower = ""
+    for c in s.chars() { std.text.push_char(mut lower, std.text.lower_char(std.text.Char(c))) }
+    let i: u64 = 0
+    while i < lower.len() {
+        if lower.byte(i) == 60 {
+            if lower[i..lower.len()].starts_with("<|startoftext|>") {
+                ids.push(49406)
+                i += "<|startoftext|>".len()
+                continue
+            }
+            if lower[i..lower.len()].starts_with("<|endoftext|>") {
+                ids.push(49407)
+                i += "<|endoftext|>".len()
+                continue
+            }
+        }
+        let start = i
+        let kind = category(std.text.Char(std.text.scalar_at(lower, i)))
+        if lower.byte(i) == 39 {
+            for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+                if lower[i..lower.len()].starts_with(suffix) {
+                    i += suffix.len()
+                    break
+                }
+            }
+        }
+        if i == start {
+            loop {
+                i += 1
+                while i < lower.len() && !lower.is_char_boundary(i) { i += 1 }
+                if i == lower.len() || kind == 2 || category(std.text.Char(std.text.scalar_at(lower, i))) != kind { break }
+            }
+        }
+        if kind != 0 { bpe(t, lower[start..i], mut ids)? }
+    }
+}
+
+fn flush_span(t: ClipTokenizer, mut span: str, mut ids: Vec<u64>, mut weights: Vec<f32>) fails { bloody.tensor.engine.Error } {
+    tokenize_span(t, span, mut ids)?
+    while weights.len() < ids.len() { weights.push(1.0) }
+    span = ""
+}
+
+/// Parentheses apply to token ranges. Escapes stay in the current lexical span.
+pub fn ClipTokenizer.encode(t: ClipTokenizer, prompt: str) -> Vec<TokenChunk> fails { bloody.tensor.engine.Error } {
+    let ids: Vec<u64> = []
+    let weights: Vec<f32> = []
+    let stack: Vec<u64> = []
+    let span = ""
+    let escaped = false
+    for c in prompt.chars() {
+        if escaped {
+            if c != 40 && c != 41 && c != 92 { std.text.push_char(mut span, std.text.Char(92)) }
+            std.text.push_char(mut span, std.text.Char(c))
+            escaped = false
+        } else if c == 92 {
+            escaped = true
+        } else if c == 40 {
+            flush_span(t, mut span, mut ids, mut weights)?
+            stack.push(ids.len())
+        } else if c == 41 && !stack.is_empty() {
+            let start = stack.pop() ?? 0
+            let factor: f32 = 1.1
+            let colon = span.len()
+            while colon > 0 && span.byte(colon - 1) != 58 { colon -= 1 }
+            if colon > 0 {
+                if (try std.num.parse_f64(span[colon..span.len()])) is .Ok(v) {
+                    factor = v.to_f32()
+                    span = span[0..colon - 1].clone()
+                }
+            }
+            flush_span(t, mut span, mut ids, mut weights)?
+            for j in start..ids.len() { weights[j] *= factor }
+        } else {
+            std.text.push_char(mut span, std.text.Char(c))
+        }
+    }
+    if escaped { std.text.push_char(mut span, std.text.Char(92)) }
+    flush_span(t, mut span, mut ids, mut weights)?
+    let chunks: Vec<TokenChunk> = []
+    let pos: u64 = 0
+    loop {
+        let chunk = TokenChunk { ids: [49406], weights: [1.0], eos: 1 }
+        while pos < ids.len() && chunk.ids.len() < 76 {
+            chunk.ids.push(ids[pos])
+            chunk.weights.push(weights[pos])
+            pos += 1
+        }
+        chunk.eos = chunk.ids.len()
+        chunk.ids.push(49407)
+        chunk.weights.push(1.0)
+        while chunk.ids.len() < 77 {
+            chunk.ids.push(t.pad)
+            chunk.weights.push(1.0)
+        }
+        chunks.push(move chunk)
+        if pos == ids.len() { break }
+    }
+    chunks
+}

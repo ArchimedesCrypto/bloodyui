@@ -1,0 +1,53 @@
+namespace bloody.models
+
+fn entry(name: str, move shape: Vec<u64>) -> bloody.weights.TensorEntry {
+    bloody.weights.TensorEntry { name: name.clone(), shape, dtype: .F16, data_start: 0, data_end: 0 }
+}
+
+fn header(move tensors: Vec<bloody.weights.TensorEntry>) -> bloody.weights.SafetensorsHeader {
+    bloody.weights.SafetensorsHeader { data_offset: 0, data_len: 0, tensors, has_metadata: false }
+}
+
+test "checkpoint detection validates UNet context and XL label dimensions" {
+    let h = header([entry("model.diffusion_model.input_blocks.0.0.weight", [320, 4, 3, 3]),
+        entry("first_stage_model.encoder.conv_in.weight", [128, 3, 3, 3])])
+    assert (try detect(h)).is_err()
+    h.tensors.push(entry("model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight", [320, 768]))
+    let sd = detect(h)?
+    assert sd.component == .Checkpoint && sd.architecture == .Sd15
+    h.tensors[2].shape = [640, 2048]
+    assert (try detect(h)).is_err()
+    h.tensors.push(entry("model.diffusion_model.label_emb.0.0.weight", [1280, 2816]))
+    assert detect(h)?.architecture == .SdxlBase
+    h.tensors[3].shape = [1280, 2560]
+    assert (try detect(h)).is_err()
+}
+
+test "split diffusers UNet, CLIP and KL headers" {
+    let h = header([entry("conv_in.weight", [320, 4, 3, 3]),
+        entry("down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight", [640, 2048]),
+        entry("add_embedding.linear_1.weight", [1280, 2816])])
+    let xl = detect(h)?
+    assert xl.diffusers && xl.component == .Unet && xl.architecture == .SdxlBase
+    let clip = header([entry("text_model.embeddings.token_embedding.weight", [49408, 768]),
+        entry("text_model.embeddings.position_embedding.weight", [77, 768])])
+    assert detect(clip)?.component == .Clip
+    let vae = header([entry("encoder.conv_in.weight", [128, 3, 3, 3]),
+        entry("decoder.conv_in.weight", [512, 4, 3, 3])])
+    assert detect(vae)?.component == .Vae
+    assert (try detect(header([]))).is_err()
+}
+
+test "CompVis and OpenCLIP parameters bind to canonical keys" {
+    assert unet_key("input_blocks.4.0.in_layers.2.weight")? == "down_blocks.1.resnets.0.conv1.weight"
+    assert unet_key("output_blocks.5.2.conv.bias")? == "up_blocks.1.upsamplers.0.conv.bias"
+    assert unet_key("middle_block.1.transformer_blocks.0.attn2.to_out.0.weight")? ==
+        "mid_block.attentions.0.transformer_blocks.0.attn2.to_out.0.weight"
+    assert vae_key("decoder.up.3.block.0.norm1.weight") == "decoder.up_blocks.0.resnets.0.norm1.weight"
+    let p = Weights.new()
+    p.bind(.Clip, "transformer.resblocks.0.attn.in_proj_bias", sample([12])?)?
+    let v = parameter(p, "encoder.layers.0.self_attn.v_proj.bias", [4])?
+    assert v.at(0)? == sample([12])?.at(8)?
+    p.bind(.Vae, "encoder.mid.attn_1.q.weight", sample([2, 2, 1, 1])?)?
+    assert parameter(p, "encoder.mid_block.attentions.0.to_q.weight", [2, 2])?.len() == 4
+}
