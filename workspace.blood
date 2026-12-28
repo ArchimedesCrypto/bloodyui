@@ -5,6 +5,7 @@ Workspace {
         "pkg/core"
         "pkg/gpu_hal"
         "pkg/gpu_cuda"
+        "pkg/tensor"
         "pkg/weights"
         "pkg/verify_models"
     ]

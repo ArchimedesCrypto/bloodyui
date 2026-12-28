@@ -1,0 +1,78 @@
+namespace bloody.tensor.engine
+
+test "all binary16 and bfloat16 payloads round trip with NaNs quieted" {
+    for i in 0..65536 {
+        let h = i.to_u16()
+        let f = f32_to_f16(f16_to_f32(h))
+        let b = f32_to_bf16(bf16_to_f32(h))
+        if (h & 0x7fff) > 0x7c00 { assert f == (h | 512) } else { assert f == h }
+        if (h & 0x7fff) > 0x7f80 { assert b == (h | 64) } else { assert b == h }
+    }
+}
+
+test "half signed zero subnormals finite limits infinities and rounding ties" {
+    assert f16_to_f32(0x8000).to_bits() == 0x80000000
+    assert f16_to_f32(1).to_bits() == 0x33800000
+    assert f16_to_f32(0x7bff) == 65504.0
+    assert f32_to_f16(65520.0) == 0x7c00
+    assert f32_to_f16(std.f32.from_bits(0x33000000)) == 0
+    assert f32_to_f16(std.f32.from_bits(0x33000001)) == 1
+    assert f32_to_f16(std.f32.from_bits(0x3f801000)) == 0x3c00
+    assert f32_to_f16(std.f32.from_bits(0x3f803000)) == 0x3c02
+    assert f32_to_bf16(std.f32.from_bits(0x3f808000)) == 0x3f80
+    assert f32_to_bf16(std.f32.from_bits(0x3f818000)) == 0x3f82
+    assert f32_to_bf16(std.f32.from_bits(0x7f800001)) == 0x7fc0
+}
+
+test "strided views validate both ends and preserve offsets" {
+    let x = dense([2, 3], .F32)?
+    let y = transpose(x, 0, 1)?
+    assert !y.is_contiguous
+    assert (try reshape(y, [6])).is_err()
+    assert (try permute(x, [1, 1])).is_err()
+    let z = slice(y, 0, 2, 3, -1)?
+    assert z.byte_offset == 8 && z.strides[0] == -1
+    let (lo, end) = byte_bounds(z, 24)?
+    assert lo == 0 && end == 24
+    assert (try byte_bounds(z, 23)).is_err()
+    assert (try slice(y, 0, 1, 3, -1)).is_err()
+    z.byte_offset = 4
+    assert (try byte_bounds(z, 24)).is_err()
+    let flat = reshape(x, [6])?
+    assert slice(flat, 0, 1, 3, 2)?.byte_offset == 4
+}
+
+test "broadcast and overlapping descriptors are read only" {
+    let x = dense([2, 1], .F16)?
+    let y = broadcast_to(x, [3, 2, 4])?
+    assert y.read_only && y.strides[0] == 0 && y.strides[2] == 0
+    let _ = byte_bounds(y, 4)?
+    assert (try broadcast_shapes([2], [3])).is_err()
+    assert broadcast_shapes([0], [1])?[0] == 0
+    let z = dense([2, 2], .F32)?
+    z.strides[0] = 1
+    assert validate_view(move z, 12)?.read_only
+}
+
+test "shape and address overflow fail before wrapping" {
+    assert (try dense([4294967296, 4294967296], .F32)).is_err()
+    let x = dense([3], .F32)?
+    x.strides[0] = 0x7fffffffffffffff
+    assert (try byte_bounds(x, 100)).is_err()
+    x.strides[0] = 1
+    x.byte_offset = 0xfffffffffffffffc
+    assert (try byte_bounds(x, 0xffffffffffffffff)).is_err()
+}
+
+test "view constructors reject inconsistent metadata and signed stride overflow" {
+    let d = dense([2, 3], .F32)?
+    d.strides = [1]
+    assert (try transpose(d, 0, 1)).is_err()
+    assert (try slice(d, 1, 0, 1, 1)).is_err()
+    assert (try broadcast_to(d, [2, 3])).is_err()
+    d.strides = [1, 2]
+    assert (try reshape(d, [6])).is_err()
+    let x = dense([1], .U8)?
+    x.strides[0] = 0x8000000000000000u64.to_i64()
+    assert (try slice(x, 0, 0, 1, -1)).is_err()
+}

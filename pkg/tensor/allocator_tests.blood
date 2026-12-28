@@ -1,0 +1,50 @@
+namespace bloody.tensor.engine
+
+test "aligned gaps coalesce after out of order fence retirement" {
+    let a = DeviceAllocator.new(3, 256, 1024, 512, 128)
+    let x = a.allocate(bloody.gpu_hal.AllocDesc { bytes: 17 })?
+    let y = a.allocate(bloody.gpu_hal.AllocDesc { bytes: 512, alignment: 512 })?
+    let z = a.allocate(bloody.gpu_hal.AllocDesc { bytes: 256 })?
+    assert y.offset == 512 && z.offset == 256
+    assert a.stats(.Activations).peak == 785
+    a.release(y, 7)?
+    a.release(x, 3)?
+    a.release(z, 3)?
+    assert !a.is_live(x)
+    assert (try a.release(x, 4)).is_err()
+    a.retire_up_to(3)
+    assert a.stats(.Activations).used == 512
+    let full = bloody.gpu_hal.AllocDesc { bytes: 1024 }
+    assert (try a.allocate(full)).is_err()
+    a.retire_up_to(7)
+    let next = a.allocate(full)?
+    assert next.offset == 0 && next.generation != x.generation
+    assert (try a.release(x, 8)).is_err()
+    assert a.stats(.Activations).peak == 1024
+}
+
+test "pools and devices isolate handles" {
+    let a = DeviceAllocator.new(1, 128, 128, 128, 128)
+    let b = DeviceAllocator.new(2, 128, 128, 128, 128)
+    let kinds: Vec<bloody.gpu_hal.MemoryPoolKind> = [.PersistentWeights, .Activations, .ScratchWorkspace, .PinnedTransfer]
+    for kind in kinds {
+        let req = bloody.gpu_hal.AllocDesc { bytes: 128, pool: kind }
+        let x = a.allocate(req)?
+        let y = b.allocate(req)?
+        assert !a.is_live(y) && a.is_live(x)
+        assert (try a.allocate(req)).is_err()
+        a.release(x, 1)?
+    }
+    a.retire_up_to(1)
+    for kind in kinds { assert a.stats(kind).used == 0 && a.stats(kind).peak == 128 }
+    assert (try a.allocate(bloody.gpu_hal.AllocDesc { bytes: 1, alignment: 128 })).is_err()
+}
+
+test "weight budgets saturate and reserve streaming slots" {
+    let resident: Vec<VramMode> = [.GpuOnly, .HighVram, .NormalVram, .Shared]
+    for mode in resident { assert weight_budget(mode, 100, 10, 20, 5, 4) == 61 }
+    assert weight_budget(.LowVram, 100, 10, 20, 5, 4) == 30
+    assert weight_budget(.NoVram, 100, 0, 0, 0, 0) == 0
+    assert weight_budget(.Cpu, 100, 0, 0, 0, 0) == 0
+    assert weight_budget(.NormalVram, 100, 90, 20, 0, 0) == 0
+}
