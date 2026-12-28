@@ -1,0 +1,267 @@
+namespace bloody.graph
+
+fn reject(mut n: Node, name: str, code: str) {
+    n.errors.push(NodeError { code: code.clone(), input_name: name.clone() })
+    n.valid = false
+}
+
+priv fn coerce(p: bloody.schema.InputSpec, v: std.json.Value) -> std.json.Value {
+    if v is .Str(s) {
+        let text = s.trim()
+        if p.socket_type is .Int {
+            let unsigned: Option<u64> = try std.num.parse_u64(text)
+            if unsigned is .Some(u) { return std.json.Value.from_u64(u) }
+            let signed: Option<i64> = try std.num.parse_i64(text)
+            if signed is .Some(i) { return std.json.Value.from_i64(i) }
+        }
+        if p.socket_type is .Float {
+            let number = try std.num.parse_f64(text)
+            if number is .Ok(f) { return std.json.Value.from_f64(f) }
+        }
+        if p.socket_type is .Boolean { return .Bool(s != "") }
+    }
+    if p.socket_type is .String && v.is_number() { return .Str(std.json.encode(v)) }
+    if v is .Bool(flag) {
+        if p.socket_type is .String { return .Str(if flag { "True" } else { "False" }) }
+        if p.socket_type is .Int || p.socket_type is .Float {
+            return std.json.Value.from_i64(if flag { 1 } else { 0 })
+        }
+    }
+    if p.socket_type is .Int && v.as_i64() is .None && v.as_u64() is .None &&
+        v.as_f64() is .Some(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+        return std.json.Value.from_i64(f.to_i64())
+    }
+    if p.socket_type is .Boolean && v.as_f64() is .Some(number) { return .Bool(number != 0.0) }
+    v.clone()
+}
+
+priv fn bind(mut node: Node, p: bloody.schema.InputSpec, inputs: std.json.Value,
+    indices: Map<str, NodeIndex>) -> Binding {
+    if p.section == .Hidden { return .Missing }
+    match raw_input(inputs, p) {
+        .Missing => {
+            if p.section == .Required { reject(mut node, p.name, "required_input_missing") }
+            .Missing
+        }
+        .Link(link) | .RawLink(link) => {
+            if indices.get_cloned(link.id) is .Some(idx) && link.slot < 65535 {
+                let output = OutputRef { node: idx, slot: SocketIndex(link.slot.to_u16()) }
+                if p.raw_link { return .RawLink(output) }
+                if p.lazy { node.lazy.push(idx) } else { node.eager.push(idx) }
+                return .Link(output)
+            }
+            reject(mut node, p.name, "bad_linked_input")
+            .Missing
+        }
+        .Literal(v) | .WrappedList(v) => {
+            if v.is_array() {
+                reject(mut node, p.name, "bad_linked_input")
+                return .Missing
+            }
+            let value = coerce(p, v)
+            let checked = try bloody.schema.validate_literal(p, value)
+            if checked is .Err(e) { reject(mut node, p.name, e.code) }
+            if bloody.schema.wrapped_list(value) is .Some(items) { return .Literal(items.clone()) }
+            .Literal(move value)
+        }
+    }
+}
+
+fn append_nodes(mut nodes: Vec<Node>, mut indices: Map<str, NodeIndex>, wire: Vec<WireNode>,
+    registry: bloody.schema.NodeRegistrySnapshot, parent: Option<Source>) fails { Error } {
+    let base = nodes.len()
+    if base + wire.len() > 0xffffffff { fail problem("node_limit") }
+    for i in 0..wire.len() {
+        let id = wire[i].external_id.clone()
+        if indices.contains(id) { fail problem("duplicate_node") }
+        indices.insert(move id, NodeIndex((base + i).to_u32()))
+    }
+    for raw in wire {
+        let .Some(spec) = registry.lookup(raw.class_type) else { fail problem("missing_node_type") }
+        let source = Source { external_id: raw.external_id.clone(), class_type: raw.class_type.clone(),
+            display_node_id: raw.external_id.clone() }
+        if parent is .Some(owner) {
+            source.parent_id = .Some(owner.external_id.clone())
+            source.display_node_id = owner.display_node_id.clone()
+            source.depth = owner.depth + 1
+        }
+        let n = Node { source: move source, spec: spec.clone() }
+        for p in spec.inputs {
+            let input = bind(mut n, p, raw.inputs, indices)
+            n.inputs.push(move input)
+        }
+        nodes.push(move n)
+    }
+}
+
+fn linked(input: Binding) -> Option<OutputRef> {
+    match input {
+        .Link(o) | .RawLink(o) => .Some(o)
+        _ => .None
+    }
+}
+
+priv fn check_ports(mut nodes: Vec<Node>, i: u64) {
+    let types = bloody.schema.Bindings.new()
+    for k in 0..nodes[i].inputs.len() {
+        let .Some(o) = linked(nodes[i].inputs[k]) else { continue }
+        let j = o.node.to_u64()
+        let p = nodes[i].spec.inputs[k].clone()
+        if o.slot.to_u64() >= nodes[j].spec.outputs.len() {
+            reject(mut nodes[i], p.name, "bad_linked_input")
+            continue
+        }
+        let upstream = nodes[j].spec.outputs[o.slot.to_u64()].socket_type.clone()
+        let check = try bloody.schema.validate_link(mut types, p, upstream)
+        if check is .Err(e) { reject(mut nodes[i], p.name, e.code) }
+    }
+    for out in mut nodes[i].spec.outputs {
+        if out.match_type is .Some(id) && types.resolve(id) is .Some(t) { out.socket_type = t.clone() }
+        else if out.socket_type is .MatchType { template_id, .. } && types.resolve(template_id) is .Some(bound) {
+            out.socket_type = bound.clone()
+        }
+    }
+}
+
+/// Explicit frames keep deep prompts off the native call stack.
+@derive(Copy)
+priv struct Frame { pub index: u64, pub next: u64 = 0 }
+
+fn dependency_order(mut nodes: Vec<Node>) -> Vec<u64> {
+    let colors: Vec<u8> = []
+    let order: Vec<u64> = []
+    for i in 0..nodes.len() { colors.push(0) }
+    for start in 0..nodes.len() {
+        if colors[start] != 0 { continue }
+        let stack: Vec<Frame> = [Frame { index: start }]
+        colors[start] = 1
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let i = stack[top].index
+            let k = stack[top].next
+            let eager = nodes[i].eager.len()
+            if k == eager + nodes[i].lazy.len() {
+                colors[i] = 2
+                order.push(i)
+                let _ = stack.pop() ?? Frame { index: i }
+                continue
+            }
+            stack[top].next += 1
+            let j = if k < eager { nodes[i].eager[k].to_u64() } else { nodes[i].lazy[k - eager].to_u64() }
+            if colors[j] == 1 { reject(mut nodes[i], "", "dependency_cycle") }
+            if colors[j] == 0 {
+                colors[j] = 1
+                stack.push(Frame { index: j })
+            }
+        }
+    }
+    order
+}
+fn ancestors(nodes: Vec<Node>, roots: Vec<NodeIndex>) -> Set<u64> {
+    let seen: Set<u64> = []
+    let pending = roots.clone()
+    while !pending.is_empty() {
+        let id = pending.pop() ?? 0
+        if !seen.insert(id.to_u64()) { continue }
+        let i = id.to_u64()
+        for dep in nodes[i].eager { pending.push(dep) }
+        for dep in nodes[i].lazy { pending.push(dep) }
+    }
+    seen
+}
+
+/// EndLoop identifies its StartLoop by a direct link (including a raw flow-control port).
+/// Every path out of the body must pass through that end before reaching a consumer.
+fn check_loops(mut nodes: Vec<Node>) {
+    let users: Vec<Vec<NodeIndex>> = []
+    let ends: Vec<Vec<NodeIndex>> = []
+    for i in 0..nodes.len() {
+        users.push([])
+        ends.push([])
+    }
+    for i in 0..nodes.len() {
+        let starts: Set<u64> = []
+        for input in nodes[i].inputs {
+            let .Some(o) = linked(input) else { continue }
+            users[o.node.to_u64()].push(NodeIndex(i.to_u32()))
+            if nodes[i].spec.id == "EndLoop" && nodes[o.node.to_u64()].spec.id == "StartLoop" &&
+                starts.insert(o.node.to_u64()) {
+                ends[o.node.to_u64()].push(NodeIndex(i.to_u32()))
+            }
+        }
+        if nodes[i].spec.id == "EndLoop" && starts.len() != 1 { reject(mut nodes[i], "", "loop_boundary") }
+    }
+    for start in 0..nodes.len() {
+        if nodes[start].spec.id != "StartLoop" { continue }
+        if ends[start].len() != 1 {
+            reject(mut nodes[start], "", "loop_boundary")
+            for id in ends[start] { reject(mut nodes[id.to_u64()], "", "loop_boundary") }
+            continue
+        }
+        let end = ends[start][0]
+        let body = ancestors(nodes, [end])
+        let pending = users[start].clone()
+        let seen: Set<u64> = []
+        while !pending.is_empty() {
+            let id = pending.pop() ?? end
+            if id == end || !seen.insert(id.to_u64()) { continue }
+            let i = id.to_u64()
+            if !body.contains(i) || nodes[i].spec.flags.output_node {
+                reject(mut nodes[i], "", "loop_boundary")
+                reject(mut nodes[start], "", "loop_boundary")
+                reject(mut nodes[end.to_u64()], "", "loop_boundary")
+                break
+            }
+            for user in users[i] { pending.push(user) }
+        }
+    }
+}
+
+fn check_nodes(mut nodes: Vec<Node>, base: u64) {
+    let order = dependency_order(mut nodes)
+    check_loops(mut nodes)
+    for i in order {
+        if i >= base { check_ports(mut nodes, i) }
+        let invalid = false
+        for dep in nodes[i].eager {
+            if !nodes[dep.to_u64()].valid { invalid = true }
+        }
+        for dep in nodes[i].lazy {
+            if !nodes[dep.to_u64()].valid { invalid = true }
+        }
+        if invalid { nodes[i].valid = false }
+    }
+}
+
+priv fn selected(targets: Option<Vec<str>>, id: str) -> bool {
+    let .Some(ids) = targets else { return true }
+    for target in ids {
+        if target == id { return true }
+    }
+    false
+}
+
+pub fn validate_prompt(wire: WirePrompt, registry: bloody.schema.NodeRegistrySnapshot) -> ValidatedGraph {
+    let graph = ValidatedGraph {}
+    let added = try append_nodes(mut graph.nodes, mut graph.indices, wire.nodes, registry, .None)
+    if added is .Err(e) { return ValidatedGraph { error: .Some(e.code.clone()) } }
+    check_nodes(mut graph.nodes, 0)
+    let requested = false
+    for i in 0..graph.nodes.len() {
+        let id = graph.nodes[i].source.external_id.clone()
+        if !graph.nodes[i].errors.is_empty() { graph.node_errors.insert(id.clone(), graph.nodes[i].errors.clone()) }
+        if graph.nodes[i].spec.flags.output_node && selected(wire.partial_execution_targets, id) {
+            requested = true
+            if graph.nodes[i].valid { graph.roots.push(NodeIndex(i.to_u32())) }
+        }
+    }
+    if !requested { graph.error = .Some("prompt_no_outputs") }
+    else if graph.roots.is_empty() { graph.error = .Some("prompt_outputs_failed_validation") }
+    graph
+}
+
+pub fn execution_plan(graph: ValidatedGraph) -> ExecutionPlan fails { Error } {
+    if graph.error is .Some(code) { fail problem(code) }
+    ExecutionPlan { nodes: graph.nodes.clone(), indices: graph.indices.clone(), roots: graph.roots.clone(),
+        reachable: ancestors(graph.nodes, graph.roots) }
+}

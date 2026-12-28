@@ -8,6 +8,7 @@ Workspace {
         "pkg/tensor"
         "pkg/weights"
         "pkg/schema"
+        "pkg/graph"
         "pkg/storage"
         "pkg/preview_bridge"
         "pkg/ui_native"

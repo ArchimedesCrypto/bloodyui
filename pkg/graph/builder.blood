@@ -1,0 +1,20 @@
+namespace node
+
+pub struct GraphBuilder {
+    pub parent: str
+    pub call_index: u32
+    pub graph_index: u32
+    pub nodes: Vec<bloody.graph.WireNode> = []
+    pub returns: Vec<bloody.graph.WireLink> = []
+}
+
+pub fn GraphBuilder.id(b: GraphBuilder, local_id: str) -> str {
+    "${b.parent}.${b.call_index}.${b.graph_index}.$local_id"
+}
+
+/// Inputs and returns use fully qualified IDs so external links remain unambiguous.
+pub fn GraphBuilder.add(mut b: GraphBuilder, local_id: str, kind: str, inputs: std.json.Value) -> str {
+    let id = b.id(local_id)
+    b.nodes.push(bloody.graph.WireNode { external_id: id.clone(), class_type: kind.clone(), inputs: inputs.clone() })
+    id
+}

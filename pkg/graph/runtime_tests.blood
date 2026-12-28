@@ -1,0 +1,83 @@
+namespace bloody.graph
+
+test "graph: lazy promotion is monotonic and completion recorded once" {
+    let g = validate(r#"{"p":{"class_type":"Pass","inputs":{"x":1}},"l":{"class_type":"Lazy","inputs":{"x":["p",0]}},"o":{"class_type":"Out","inputs":{"x":["l",0]}}}"#)?
+    let run = RunGraph { plan: execution_plan(g)? }
+    assert run.plan.nodes[1].lazy.len() == 1
+    assert run.plan.nodes[1].eager.is_empty()
+    run.promote(1, "x")?
+    assert run.plan.nodes[1].eager.len() == 1
+    let again = try run.promote(1, "x")
+    assert again.error()?.code == "lazy_no_progress"
+    run.complete(1, [[.Int(1)]])?
+    assert run.completed.get(1)?[0][0] is .Int(1)
+}
+
+priv fn fragment(parent: str, inputs: str) -> node.GraphBuilder fails { std.json.Bad } {
+    let b = node.GraphBuilder { parent: parent.clone(), call_index: 2, graph_index: 0 }
+    let id = b.add("inner", "Pass", std.json.Value.parse(inputs)?)
+    b.returns.push(WireLink { id: move id, slot: 0 })
+    b
+}
+
+test "graph: nested expansion preserves attribution and rejects runtime cycles atomically" {
+    let g = validate(r#"{"p":{"class_type":"Pass","inputs":{"x":1}},"o":{"class_type":"Out","inputs":{"x":["p",0]}}}"#)?
+    let run = RunGraph { plan: execution_plan(g)? }
+    let reg = registry()?
+    let first = fragment("p", r#"{"x":2}"#)?
+    let limits = ExpansionLimits {}
+    let over = try run.expand(first, reg, ExpansionLimits { max_nodes: 2 })
+    assert over.error()?.code == "node_limit"
+    run.expand(first, reg, limits)?
+    assert run.plan.nodes[2].source.external_id == "p.2.0.inner"
+    assert run.returns.get(first.id(""))?[0].node == 2
+    let cycle = fragment("p.2.0.inner", r#"{"x":["p",0]}"#)?
+    let bad = try run.expand(cycle, reg, limits)
+    assert bad.error()?.code == "dependency_cycle"
+    assert run.plan.nodes.len() == 3
+    assert run.plan.nodes[2].eager.is_empty()
+    assert run.returns.len() == 1
+    let second = fragment("p.2.0.inner", r#"{"x":3}"#)?
+    let deep = try run.expand(second, reg, ExpansionLimits { max_depth: 1 })
+    assert deep.error()?.code == "depth_limit"
+    run.expand(second, reg, limits)?
+    assert run.plan.nodes[3].source.display_node_id == "p"
+    assert run.plan.nodes[3].source.parent_id == .Some("p.2.0.inner")
+    assert run.plan.reachable.len() == 4
+    run.complete(3, [[.Int(3)]])?
+    run.complete(2, run.expanded_outputs(second.id(""))?)?
+    assert run.expanded_outputs(first.id(""))?[0][0] is .Int(3)
+}
+
+test "graph: execution lists repeat last items and concatenate only list slots" {
+    let calls = map_input_lists([[.Int(1), .Int(2)], [.Int(9)]], false)
+    assert calls.len() == 2
+    assert calls[1].inputs[1][0] is .Int(9)
+    let out = collect_outputs(calls, [
+        [[.Int(1)], [.Int(2), .Int(3)]],
+        [[.Int(4)], [.Int(5)]]
+    ], [false, true])?
+    assert out[0].len() == 2
+    assert out[1].len() == 3
+    assert out[1][2] is .Int(5)
+    assert map_input_lists([], false).len() == 1
+    assert map_input_lists([[], [.Int(1)]], false).is_empty()
+    let whole = map_input_lists([[], [.Int(1), .Int(2)]], true)
+    assert whole.len() == 1
+    assert whole[0].inputs[1].len() == 2
+}
+
+test "graph: blockers suppress per invocation and only messages report diagnostics" {
+    let silent = ExecutionBlocker {}
+    let loud = ExecutionBlocker { message: .Some("stop") }
+    let calls = map_input_lists([[.Blocker(move silent), .Int(1), .Blocker(loud.clone())]], false)
+    assert calls[0].blocker is .Some(_)
+    assert calls[0].diagnostic() is .None
+    assert calls[1].blocker is .None
+    assert calls[2].diagnostic() is .Some(d) && d.message == "stop"
+    let out = collect_outputs(calls, [[], [[.Int(4)]], []], [true])?
+    assert out[0][0] is .Blocker(_)
+    assert out[0][1] is .Int(4)
+    assert out[0][2] is .Blocker(_)
+    assert map_input_lists([[.Int(1), .Blocker(loud.clone())]], true)[0].blocker is .Some(_)
+}
