@@ -1,0 +1,80 @@
+namespace bloody.plugin_abi
+
+pub const READ: u32 = 1
+pub const WRITE: u32 = 2
+pub const CONSUME: u32 = 4
+pub const TENSOR: u32 = 1
+pub const ASSET: u32 = 2
+
+@repr(C) @derive(Copy, Eq)
+pub struct OpaqueHandle {
+    pub kind: u32
+    pub id: u64
+    pub gen: u32
+    pub issuer_plugin: u32
+}
+
+/// Trusted context supplied by the broker, never read from guest memory.
+@derive(Copy, Eq)
+pub struct HandleOwner {
+    pub plugin: u32
+    pub invocation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandleError { InvalidArg, StaleHandle, DeniedCapability }
+
+@derive(Copy)
+priv struct Slot {
+    handle: OpaqueHandle
+    owner: HandleOwner
+    permissions: u32
+    resource: u64
+}
+
+/// One table per host. Only the broker may issue handles or select permission masks.
+/// The resource is an index into host storage. No tensor bytes cross this protocol.
+pub struct HandleTable {
+    priv slots: Vec<Slot> = []
+    priv free: Vec<u64> = []
+}
+
+pub fn HandleTable.issue(mut t: HandleTable, owner: HandleOwner, kind: u32,
+    permissions: u32, resource: u64) -> OpaqueHandle fails { HandleError } {
+    if (kind != TENSOR && kind != ASSET) || permissions == 0 || permissions > (READ | WRITE | CONSUME) {
+        fail .InvalidArg
+    }
+    let id = t.free.pop() ?? t.slots.len()
+    let gen: u32 = if id == t.slots.len() { 1 } else { t.slots[id].handle.gen + 1 }
+    let handle = OpaqueHandle { kind, id, gen, issuer_plugin: owner.plugin }
+    let slot = Slot { handle, owner, permissions, resource }
+    if id == t.slots.len() { t.slots.push(slot) } else { t.slots[id] = slot }
+    handle
+}
+
+priv fn invalidate(mut t: HandleTable, id: u64) {
+    t.slots[id].permissions = 0
+    // Retire exhausted slots permanently to avoid generation wraparound.
+    if t.slots[id].handle.gen < 4_294_967_295 { t.free.push(id) }
+}
+
+/// Resolve immediately before each broker operation. Consume revokes atomically
+/// under the broker's exclusive table borrow, including combined READ | CONSUME.
+pub fn HandleTable.resolve(mut t: HandleTable, owner: HandleOwner, h: OpaqueHandle,
+    expected_kind: u32, required_bits: u32) -> u64 fails { HandleError } {
+    if required_bits == 0 { fail .InvalidArg }
+    if h.id >= t.slots.len() { fail .StaleHandle }
+    let slot = t.slots[h.id]
+    if slot.permissions == 0 || h.gen != slot.handle.gen { fail .StaleHandle }
+    if h != slot.handle || owner != slot.owner || h.kind != expected_kind ||
+        (slot.permissions & required_bits) != required_bits { fail .DeniedCapability }
+    if (required_bits & CONSUME) != 0 { invalidate(mut t, h.id) }
+    slot.resource
+}
+
+/// Call on every completion path, including traps, cancellation and timeout.
+pub fn HandleTable.end_invocation(mut t: HandleTable, owner: HandleOwner) {
+    for i in 0..t.slots.len() {
+        if t.slots[i].permissions != 0 && t.slots[i].owner == owner { invalidate(mut t, i) }
+    }
+}

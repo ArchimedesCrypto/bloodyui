@@ -10,6 +10,7 @@ Workspace {
         "pkg/models"
         "pkg/samplers"
         "pkg/schema"
+        "pkg/plugin_abi"
         "pkg/workflow"
         "pkg/graph"
         "pkg/storage"

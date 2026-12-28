@@ -1,0 +1,146 @@
+namespace bloody.plugin_abi
+
+pub const ABI_VERSION_V1: u32 = 1
+
+/// Only the integer code crosses the boundary. Never transmute an unknown return value.
+@repr(u32) @derive(Copy, Eq)
+pub enum PluginStatusCode {
+    Ok, InvalidArg, DeniedCapability, QuotaExceeded, StaleHandle, Cancelled, Trap, AbiMismatch
+}
+
+pub fn PluginStatusCode.code(status: PluginStatusCode) -> u32 {
+    match status {
+        .Ok => 0
+        .InvalidArg => 1
+        .DeniedCapability => 2
+        .QuotaExceeded => 3
+        .StaleHandle => 4
+        .Cancelled => 5
+        .Trap => 6
+        .AbiMismatch => 7
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct PluginInfoV1 {
+    pub abi_version: u32
+    pub struct_size: u32
+    pub sdk_version: u32
+    pub schema_version: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct PluginBufferV1 {
+    pub address: u64
+    pub length: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct PluginInvokeReqV1 {
+    pub invocation: u64
+    pub node_id: PluginBufferV1
+    pub input: PluginBufferV1
+}
+
+@repr(C) @derive(Copy)
+pub struct PluginInvokeRespV1 {
+    pub output: PluginBufferV1
+    pub written: u64
+}
+
+/// Freestanding wasm32 guest. All imports and the bloody_plugin_execute_v1
+/// export take (request_offset, request_len, response_offset, response_capacity,
+/// written_offset) -> status, all i32. Offsets address guest memory, never native
+/// pointers. Check all spans before use, including the four-byte written count.
+pub const WASM_MODULE_V1: str = "bloody_host_v1"
+pub const WASM_EXECUTE_V1: str = "bloody_plugin_execute_v1"
+pub const WASM_SIGNATURE_V1: str = "(i32,i32,i32,i32,i32)->i32"
+
+/// Host-side view of the five wasm32 arguments. Widen before adding, since
+/// the exclusive end of the last valid byte is not representable in u32.
+@derive(Copy)
+pub struct WasmCallV1 {
+    pub request_offset: u32
+    pub request_len: u32
+    pub response_offset: u32
+    pub response_capacity: u32
+    pub written_offset: u32
+}
+
+pub fn WasmCallV1.validate(call: WasmCallV1, memory_bytes: u64, quota: WasmQuota) -> PluginStatusCode {
+    let start = call.response_offset.to_u64()
+    let end = start + call.response_capacity.to_u64()
+    let count = call.written_offset.to_u64()
+    if memory_bytes > 4_294_967_296 || end > memory_bytes || count + 4 > memory_bytes ||
+        call.request_offset.to_u64() + call.request_len.to_u64() > memory_bytes ||
+        (start < end && count < end && count + 4 > start) { return .InvalidArg }
+    if memory_bytes > quota.max_memory_bytes || call.response_capacity.to_u64() > quota.max_output_bytes {
+        return .QuotaExceeded
+    }
+    .Ok
+}
+
+pub fn wasm_imports_v1() -> Vec<str> {
+    ["tensor.shape", "tensor.slice", "image.resize", "image.blend",
+        "latent.concatenate", "model.infer", "progress.emit", "graph.expand"]
+}
+
+/// Canonical C11 declarations for the native plugin loader and SDK.
+pub fn emit_c_header_v1() -> str {
+    r#"#ifndef BLOODY_PLUGIN_V1_H
+#define BLOODY_PLUGIN_V1_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define BLOODY_PLUGIN_ABI_V1 1u
+typedef uint32_t PluginStatusCode;
+#define BLOODY_OK 0u
+#define BLOODY_INVALID_ARG 1u
+#define BLOODY_DENIED_CAPABILITY 2u
+#define BLOODY_QUOTA_EXCEEDED 3u
+#define BLOODY_STALE_HANDLE 4u
+#define BLOODY_CANCELLED 5u
+#define BLOODY_TRAP 6u
+#define BLOODY_ABI_MISMATCH 7u
+
+typedef struct OpaqueHandle {
+    uint32_t kind;
+    uint64_t id;
+    uint32_t gen, issuer_plugin;
+} OpaqueHandle;
+typedef struct PluginInfoV1 {
+    uint32_t abi_version, struct_size, sdk_version, schema_version;
+} PluginInfoV1;
+typedef struct PluginBufferV1 {
+    uint64_t address, length;
+} PluginBufferV1;
+typedef struct PluginInvokeReqV1 {
+    uint64_t invocation;
+    PluginBufferV1 node_id, input;
+} PluginInvokeReqV1;
+typedef struct PluginInvokeRespV1 {
+    PluginBufferV1 output;
+    uint64_t written;
+} PluginInvokeRespV1;
+
+_Static_assert(sizeof(OpaqueHandle) == 24 && offsetof(OpaqueHandle, id) == 8, "handle layout");
+_Static_assert(sizeof(PluginInfoV1) == 16 && _Alignof(PluginInfoV1) == 4, "info layout");
+_Static_assert(sizeof(PluginBufferV1) == 16 && _Alignof(PluginBufferV1) == 8, "buffer layout");
+_Static_assert(sizeof(PluginInvokeReqV1) == 40 && offsetof(PluginInvokeReqV1, input) == 24, "request layout");
+_Static_assert(sizeof(PluginInvokeRespV1) == 24 && offsetof(PluginInvokeRespV1, written) == 16, "response layout");
+
+/* Query before init. Reject a different ABI or info size. One instance per
+   loaded library. Shutdown after draining all invocations. All buffers are
+   host-owned and borrowed only for the call. Address is a native uintptr_t
+   widened to uint64_t. Length is bytes (capacity on output). Never change
+   output.address or output.length. On success written must fit that capacity.
+   Node IDs are UTF-8 without a terminator. Cancel targets an active invocation. */
+PluginStatusCode bloody_plugin_query_v1(PluginInfoV1 *info);
+PluginStatusCode bloody_plugin_init_v1(const PluginInfoV1 *host);
+PluginStatusCode bloody_plugin_describe_v1(PluginInvokeRespV1 *response);
+PluginStatusCode bloody_plugin_execute_v1(const PluginInvokeReqV1 *request, PluginInvokeRespV1 *response);
+PluginStatusCode bloody_plugin_cancel_v1(uint64_t invocation);
+PluginStatusCode bloody_plugin_shutdown_v1(void);
+#endif
+"#
+}

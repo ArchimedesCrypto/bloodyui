@@ -1,0 +1,46 @@
+namespace bloody.plugin_abi
+
+test "plugin broker rejects forged handles and checks the trusted call context" {
+    let table = HandleTable {}
+    let owner = HandleOwner { plugin: 4, invocation: 7 }
+    let h = table.issue(owner, TENSOR, READ, 123)?
+    assert table.resolve(owner, h, TENSOR, READ)? == 123
+    let denied = try table.resolve(owner, h, TENSOR, WRITE)
+    assert denied is .Err(.DeniedCapability)
+    let other = try table.resolve(HandleOwner { plugin: 4, invocation: 8 }, h, TENSOR, READ)
+    assert other is .Err(.DeniedCapability)
+    let wrong = try table.resolve(HandleOwner { plugin: 5, invocation: 7 }, h, TENSOR, READ)
+    assert wrong is .Err(.DeniedCapability)
+    let kind = try table.resolve(owner, h, ASSET, READ)
+    assert kind is .Err(.DeniedCapability)
+    let forged = h
+    forged.issuer_plugin = 5
+    let spoof = try table.resolve(owner, forged, TENSOR, READ)
+    assert spoof is .Err(.DeniedCapability)
+    forged = h
+    forged.kind = ASSET
+    let fake = try table.resolve(owner, forged, ASSET, READ)
+    assert fake is .Err(.DeniedCapability)
+    forged.id = 100
+    let missing = try table.resolve(owner, forged, ASSET, READ)
+    assert missing is .Err(.StaleHandle)
+}
+
+test "plugin consume and teardown invalidate handles across slot reuse" {
+    let table = HandleTable {}
+    let owner = HandleOwner { plugin: 4, invocation: 7 }
+    let h = table.issue(owner, ASSET, READ | CONSUME, 42)?
+    let denied = try table.resolve(owner, h, ASSET, WRITE | CONSUME)
+    assert denied is .Err(.DeniedCapability)
+    assert table.resolve(owner, h, ASSET, READ | CONSUME)? == 42
+    let consumed = try table.resolve(owner, h, ASSET, READ)
+    assert consumed is .Err(.StaleHandle)
+    let next = table.issue(owner, ASSET, READ | WRITE, 77)?
+    assert next.id == h.id && next.gen != h.gen
+    let stale = try table.resolve(owner, h, ASSET, READ)
+    assert stale is .Err(.StaleHandle)
+    assert table.resolve(owner, next, ASSET, WRITE)? == 77
+    table.end_invocation(owner)
+    let expired = try table.resolve(owner, next, ASSET, READ)
+    assert expired is .Err(.StaleHandle)
+}

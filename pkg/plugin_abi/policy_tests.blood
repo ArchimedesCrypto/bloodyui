@@ -1,0 +1,29 @@
+namespace bloody.plugin_abi
+
+test "plugin authority needs all five grants and never implies frontend trust" {
+    let all = Capabilities { progress: true, asset_read: ["in", "models"], asset_write: ["out"],
+        http_origins: ["https://example.org"], tensor_ops: ["tensor.shape", "model.infer"] }
+    let reduced = Capabilities { asset_read: ["in"], tensor_ops: ["tensor.shape"] }
+    assert effective_capabilities(reduced, all, all, all, all) == reduced
+    assert effective_capabilities(all, reduced, all, all, all) == reduced
+    assert effective_capabilities(all, all, reduced, all, all) == reduced
+    assert effective_capabilities(all, all, all, reduced, all) == reduced
+    assert effective_capabilities(all, all, all, all, reduced) == reduced
+    assert effective_capabilities(all, all, all, all, all) == all
+    let js = FrontendJsPolicy {}
+    assert !js.allows("digest")
+    js.approved_digests.push("digest")
+    assert js.allows("digest") && !js.allows("other")
+}
+
+test "plugin quotas clamp every dimension including zero" {
+    let host = WasmQuota { max_memory_bytes: 4_194_304, max_fuel: 100, timeout_ms: 10,
+        max_output_bytes: 200, max_concurrent_calls: 3 }
+    let stricter = WasmQuota { max_memory_bytes: 1024, max_fuel: 0, timeout_ms: 9,
+        max_output_bytes: 1, max_concurrent_calls: 2 }
+    assert host.clamp(stricter) == stricter
+    assert stricter.clamp(host) == stricter
+    let q = host.for_manifest(Limits { memory_mib: 1, timeout_ms: 50, max_concurrent_calls: 1 })
+    assert q.max_memory_bytes == 1_048_576 && q.max_fuel == 100
+    assert q.timeout_ms == 10 && q.max_output_bytes == 200 && q.max_concurrent_calls == 1
+}

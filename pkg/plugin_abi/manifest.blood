@@ -1,0 +1,157 @@
+namespace bloody.plugin_abi
+
+@derive(Copy, Eq)
+pub enum RuntimeKind { Wasm, Native }
+
+pub struct PackageInfo {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub license: str
+}
+
+pub struct Compatibility {
+    pub sdk: str
+    pub host_abi: str
+    pub schema: str
+}
+
+pub struct Runtime { pub kind: RuntimeKind, pub entry: str }
+
+@derive(Copy)
+pub struct Limits {
+    pub memory_mib: u32
+    pub timeout_ms: u32
+    pub max_concurrent_calls: u32
+}
+
+pub struct NodeDeclaration { pub id: str, pub schema: str }
+
+pub struct Manifest {
+    pub manifest_version: u32
+    pub package: PackageInfo
+    pub compatibility: Compatibility
+    pub runtime: Runtime
+    pub capabilities: Capabilities
+    pub limits: Limits
+    pub nodes: Vec<NodeDeclaration>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError {
+    BadToml, UnsupportedVersion, InvalidField, InvalidPath, InvalidLimit, DuplicateNode,
+    SdkMismatch, AbiMismatch, SchemaMismatch
+}
+
+/// v1 uses exact identifiers on three independent version axes.
+pub fn check_compatibility(host_ver: Compatibility, manifest: Manifest) fails { ManifestError } {
+    if manifest.manifest_version != 1 { fail .UnsupportedVersion }
+    if host_ver.host_abi != manifest.compatibility.host_abi { fail .AbiMismatch }
+    if host_ver.sdk != manifest.compatibility.sdk { fail .SdkMismatch }
+    if host_ver.schema != manifest.compatibility.schema { fail .SchemaMismatch }
+}
+
+priv fn required(t: toml.Value, key: str) -> str fails { ManifestError } {
+    let s = t.get_str(key) ?? ""
+    if s.trim().is_empty() || s.contains("\0") { fail .InvalidField }
+    s
+}
+
+priv fn version(t: toml.Value, key: str) -> str fails { ManifestError } {
+    if t.get_int(key) is .Some(n) && n >= 0 { return "$n" }
+    required(t, key)?
+}
+
+priv fn limit(t: toml.Value, key: str, ceiling: i64) -> u32 fails { ManifestError } {
+    let n = t.get_int(key) ?? 0
+    if n <= 0 || n > ceiling { fail .InvalidLimit }
+    n.to_u32()
+}
+
+/// Lexical confinement only. The loader must also prevent symlink/reparse-point escapes.
+priv fn relative(t: toml.Value, key: str) -> str fails { ManifestError } {
+    let path = required(t, key)?
+    let bytes: [u8] = path
+    for b in bytes {
+        if b < 32 || b is 37 | 58 | 92 | 60 | 62 | 34 | 124 | 63 | 42 { fail .InvalidPath }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { fail .InvalidPath }
+        let stem = (part.split(".").get(0) ?? "").trim_end().ascii_lower_str()
+        if stem is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" { fail .InvalidPath }
+        if stem.starts_with("com") || stem.starts_with("lpt") {
+            for digit in ["1","2","3","4","5","6","7","8","9","¹","²","³"] {
+                if stem == "com$digit" || stem == "lpt$digit" { fail .InvalidPath }
+            }
+        }
+    }
+    path
+}
+
+priv fn grants(t: toml.Value, key: str) -> Vec<str> fails { ManifestError } {
+    let .Some(value) = t.get(key) else { return [] }
+    let .Array(items) = value else { fail .InvalidField }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str(s) = item else { fail .InvalidField }
+        if s.trim().is_empty() || s.contains("\0") { fail .InvalidField }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn requests(t: toml.Value) -> Capabilities fails { ManifestError } {
+    let .Table(entries) = t else { fail .InvalidField }
+    for e in entries {
+        if !(e.key is "progress" | "asset_read" | "asset_write" | "http_origins" | "tensor_ops") {
+            fail .InvalidField
+        }
+    }
+    if t.get("progress") is .Some(_) && t.get_bool("progress") is .None { fail .InvalidField }
+    Capabilities {
+        progress: t.get_bool("progress") ?? false,
+        asset_read: grants(t, "asset_read")?, asset_write: grants(t, "asset_write")?,
+        http_origins: grants(t, "http_origins")?, tensor_ops: grants(t, "tensor_ops")?
+    }
+}
+
+pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
+    let doc = toml.parse(text) catch { _ => fail .BadToml }
+    if doc.get_int("manifest_version") != .Some(1) { fail .UnsupportedVersion }
+    let .Some(p) = doc.get_table("package") else { fail .InvalidField }
+    let .Some(c) = doc.get_table("compatibility") else { fail .InvalidField }
+    let .Some(r) = doc.get_table("runtime") else { fail .InvalidField }
+    let .Some(l) = doc.get_table("limits") else { fail .InvalidField }
+    let .Some(declarations) = doc.get_array("nodes") else { fail .InvalidField }
+    if declarations.is_empty() { fail .InvalidField }
+    let nodes: Vec<NodeDeclaration> = []
+    let ids: Vec<str> = []
+    for node in declarations {
+        let id = required(node, "id")?
+        if ids.contains(id) { fail .DuplicateNode }
+        ids.push(id.clone())
+        nodes.push(NodeDeclaration { id, schema: relative(node, "schema")? })
+    }
+    let kind: RuntimeKind = match required(r, "kind")? {
+        "wasm" => .Wasm
+        "native" => .Native
+        _ => fail .InvalidField
+    }
+    let capabilities = match doc.get("capabilities") {
+        .Some(t) => requests(t)?
+        .None => Capabilities {}
+    }
+    Manifest {
+        manifest_version: 1,
+        package: PackageInfo { id: required(p, "id")?, name: required(p, "name")?,
+            version: required(p, "version")?, license: required(p, "license")? },
+        compatibility: Compatibility { sdk: version(c, "sdk")?, host_abi: version(c, "host_abi")?,
+            schema: version(c, "schema")? },
+        runtime: Runtime { kind, entry: relative(r, "entry")? },
+        capabilities,
+        limits: Limits { memory_mib: limit(l, "memory_mib", 4096)?,
+            timeout_ms: limit(l, "timeout_ms", 3_600_000)?,
+            max_concurrent_calls: limit(l, "max_concurrent_calls", 1024)? },
+        nodes
+    }
+}

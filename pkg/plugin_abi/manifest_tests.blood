@@ -1,0 +1,80 @@
+namespace bloody.plugin_abi
+
+priv fn sample() -> str {
+    r#"manifest_version = 1
+[package]
+id = 'org.example.resize'
+name = 'Image Resize'
+version = '0.1.0'
+license = 'MIT'
+[compatibility]
+sdk = '0.2'
+host_abi = 1
+schema = '3'
+[runtime]
+kind = 'wasm'
+entry = 'bin/plugin.wasm'
+[capabilities]
+progress = true
+asset_read = ['input']
+asset_write = ['output']
+http_origins = ['https://example.org']
+tensor_ops = ['tensor.shape', 'image.resize']
+[limits]
+memory_mib = 256
+timeout_ms = 5000
+max_concurrent_calls = 2
+[[nodes]]
+id = 'Resize'
+schema = 'schemas/resize.json'
+[[nodes]]
+id = 'Shape'
+schema = 'schemas/shape.json'
+"#
+}
+
+test "plugin manifest reads both tiers and independent compatibility axes" {
+    let m = parse_manifest(sample())?
+    assert m.runtime.kind == .Wasm && m.package.id == "org.example.resize"
+    assert m.nodes.len() == 2 && m.nodes[1].schema == "schemas/shape.json"
+    assert m.capabilities.progress && m.capabilities.tensor_ops.contains("image.resize")
+    assert m.limits.memory_mib == 256
+    let host = Compatibility { sdk: "0.2", host_abi: "1", schema: "3" }
+    check_compatibility(host, m)?
+    host.sdk = "0.1"
+    let sdk = try check_compatibility(host, m)
+    assert sdk is .Err(.SdkMismatch)
+    host.sdk = "0.2"
+    host.schema = "2"
+    let schema = try check_compatibility(host, m)
+    assert schema is .Err(.SchemaMismatch)
+    host.host_abi = "2"
+    let abi = try check_compatibility(host, m)
+    assert abi is .Err(.AbiMismatch)
+    let native = parse_manifest(sample().replace("wasm", "native"))?
+    assert native.runtime.kind == .Native
+}
+
+test "plugin manifest rejects malformed declarations before loading" {
+    let malformed = try parse_manifest("[package")
+    assert malformed is .Err(.BadToml)
+    let unsupported = try parse_manifest(sample().replace("manifest_version = 1", "manifest_version = 2"))
+    assert unsupported is .Err(.UnsupportedVersion)
+    let duplicate = try parse_manifest(sample().replace("'Shape'", "'Resize'"))
+    assert duplicate is .Err(.DuplicateNode)
+    for bad in ["../secret", "/bin", "C:/x", "a\\..\\x", "a/./b", "a//b", "a/.. /b", "nul.txt", "x:stream", "%2e%2e/x"] {
+        for original in ["bin/plugin.wasm", "schemas/shape.json"] {
+            let invalid = try parse_manifest(sample().replace(original, bad))
+            assert invalid is .Err(.InvalidPath)
+        }
+    }
+    for field in ["256", "5000", "max_concurrent_calls = 2"] {
+        let replacement = if field == "max_concurrent_calls = 2" { "max_concurrent_calls = 9999999999" } else { "9999999999" }
+        let invalid = try parse_manifest(sample().replace(field, replacement))
+        assert invalid is .Err(.InvalidLimit)
+    }
+    for field in ["true", "['input']", "'wasm'", "'MIT'"] {
+        let invalid = try parse_manifest(sample().replace(field, "0"))
+        assert invalid is .Err(.InvalidField)
+    }
+}

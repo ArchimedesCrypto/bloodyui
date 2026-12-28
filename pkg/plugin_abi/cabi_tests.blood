@@ -1,0 +1,55 @@
+namespace bloody.plugin_abi
+
+test "plugin v1 native sizes and alignments match C11" {
+    assert std.mem.size_of<PluginStatusCode>() == 4 && std.mem.align_of<PluginStatusCode>() == 4
+    assert std.mem.size_of<OpaqueHandle>() == 24 && std.mem.align_of<OpaqueHandle>() == 8
+    assert std.mem.size_of<PluginInfoV1>() == 16 && std.mem.align_of<PluginInfoV1>() == 4
+    assert std.mem.size_of<PluginBufferV1>() == 16 && std.mem.align_of<PluginBufferV1>() == 8
+    assert std.mem.size_of<PluginInvokeReqV1>() == 40 && std.mem.align_of<PluginInvokeReqV1>() == 8
+    assert std.mem.size_of<PluginInvokeRespV1>() == 24 && std.mem.align_of<PluginInvokeRespV1>() == 8
+}
+
+test "plugin C11 header exposes the full integer status and lifecycle contract" {
+    let header = emit_c_header_v1()
+    assert header.starts_with("#ifndef BLOODY_PLUGIN_V1_H")
+    assert header.contains("typedef uint32_t PluginStatusCode;")
+    assert header.contains("uint64_t address, length;")
+    assert !header.contains("Vec<") && !header.contains(" enum ")
+    for name in ["query", "init", "describe", "execute", "cancel", "shutdown"] {
+        assert header.contains("PluginStatusCode bloody_plugin_${name}_v1(")
+    }
+    let statuses: Vec<PluginStatusCode> = [.Ok, .InvalidArg, .DeniedCapability, .QuotaExceeded,
+        .StaleHandle, .Cancelled, .Trap, .AbiMismatch]
+    let names = ["OK", "INVALID_ARG", "DENIED_CAPABILITY", "QUOTA_EXCEEDED",
+        "STALE_HANDLE", "CANCELLED", "TRAP", "ABI_MISMATCH"]
+    for i in 0..statuses.len() {
+        assert statuses[i].code() == i.to_u32()
+        assert header.contains("#define BLOODY_${names[i]} ${i}u")
+    }
+}
+
+test "plugin wasm guest imports are a closed freestanding table" {
+    let imports = wasm_imports_v1()
+    assert imports.len() == 8
+    for op in ["tensor.shape", "tensor.slice", "image.resize", "image.blend",
+        "latent.concatenate", "model.infer", "progress.emit", "graph.expand"] {
+        assert imports.contains(op)
+    }
+}
+
+test "plugin wasm spans check overflow, overlapping outputs and host quotas" {
+    let q = WasmQuota { max_memory_bytes: 4_294_967_296, max_fuel: 10, timeout_ms: 20,
+        max_output_bytes: 64, max_concurrent_calls: 1 }
+    let call = WasmCallV1 { request_offset: 0, request_len: 4, response_offset: 4,
+        response_capacity: 64, written_offset: 68 }
+    assert call.validate(72, q) == .Ok
+    assert call.validate(71, q) == .InvalidArg
+    call.written_offset = 67
+    assert call.validate(72, q) == .InvalidArg
+    call.written_offset = 4_294_967_292
+    assert call.validate(q.max_memory_bytes, q) == .Ok
+    call.response_capacity = 65
+    assert call.validate(q.max_memory_bytes, q) == .QuotaExceeded
+    call.request_offset = 4_294_967_295
+    assert call.validate(q.max_memory_bytes, q) == .InvalidArg
+}

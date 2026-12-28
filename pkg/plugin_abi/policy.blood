@@ -1,0 +1,69 @@
+namespace bloody.plugin_abi
+
+/// Entries are exact host-defined identifiers. No wildcards or prefix matching.
+@derive(Eq)
+pub struct Capabilities {
+    pub progress: bool = false
+    pub asset_read: Vec<str> = []
+    pub asset_write: Vec<str> = []
+    pub http_origins: Vec<str> = []
+    pub tensor_ops: Vec<str> = []
+}
+
+priv fn intersection(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in a {
+        if b.contains(item) && !out.contains(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn intersect(a: Capabilities, b: Capabilities) -> Capabilities {
+    Capabilities {
+        progress: a.progress && b.progress,
+        asset_read: intersection(a.asset_read, b.asset_read),
+        asset_write: intersection(a.asset_write, b.asset_write),
+        http_origins: intersection(a.http_origins, b.http_origins),
+        tensor_ops: intersection(a.tensor_ops, b.tensor_ops)
+    }
+}
+
+pub fn effective_capabilities(manifest: Capabilities, host_allowed: Capabilities,
+    admin_policy: Capabilities, user_grants: Capabilities, run_authority: Capabilities) -> Capabilities {
+    intersect(intersect(intersect(intersect(manifest, host_allowed), admin_policy), user_grants), run_authority)
+}
+
+/// Host approvals are scoped to the exact frontend artifact digest.
+pub struct FrontendJsPolicy { pub approved_digests: Vec<str> = [] }
+
+pub fn FrontendJsPolicy.allows(p: FrontendJsPolicy, digest: str) -> bool {
+    !digest.is_empty() && p.approved_digests.contains(digest)
+}
+
+@derive(Copy, Eq)
+pub struct WasmQuota {
+    pub max_memory_bytes: u64
+    pub max_fuel: u64
+    pub timeout_ms: u64
+    pub max_output_bytes: u64
+    pub max_concurrent_calls: u32
+}
+
+/// Zero is a hard denial, never an unlimited sentinel.
+pub fn WasmQuota.clamp(q: WasmQuota, ceiling: WasmQuota) -> WasmQuota {
+    WasmQuota {
+        max_memory_bytes: std.num.min(q.max_memory_bytes, ceiling.max_memory_bytes),
+        max_fuel: std.num.min(q.max_fuel, ceiling.max_fuel),
+        timeout_ms: std.num.min(q.timeout_ms, ceiling.timeout_ms),
+        max_output_bytes: std.num.min(q.max_output_bytes, ceiling.max_output_bytes),
+        max_concurrent_calls: std.num.min(q.max_concurrent_calls, ceiling.max_concurrent_calls)
+    }
+}
+
+pub fn WasmQuota.for_manifest(ceiling: WasmQuota, limits: Limits) -> WasmQuota {
+    ceiling.clamp(WasmQuota {
+        max_memory_bytes: limits.memory_mib.to_u64() * 1_048_576,
+        max_fuel: ceiling.max_fuel, timeout_ms: limits.timeout_ms.to_u64(),
+        max_output_bytes: ceiling.max_output_bytes, max_concurrent_calls: limits.max_concurrent_calls
+    })
+}
