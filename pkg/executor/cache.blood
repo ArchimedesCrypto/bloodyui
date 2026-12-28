@@ -1,0 +1,209 @@
+namespace bloody.executor
+
+pub struct NodeCacheKey { pub digest: str }
+
+pub struct Revision {
+    pub implementation: str = "1"
+    pub schema_version: u64 = 1
+    pub semantics: str = "default"
+}
+
+fn field(mut h: std.hash.Blake3, bytes: [u8]) {
+    h.update("${bytes.len}:")
+    h.update(bytes)
+}
+
+fn canonical(mut h: std.hash.Blake3, value: std.json.Value) {
+    match value {
+        .Object { keys, values } => {
+            field(mut h, "object:${keys.len()}")
+            let names: Vec<str> = []
+            for i in 0..keys.len() { names.push(keys[i].clone()) }
+            names.sort()
+            for name in names {
+                field(mut h, name)
+                for i in 0..keys.len() {
+                    if keys[i] == name { canonical(mut h, values[i]) }
+                }
+            }
+        }
+        .List(items) => {
+            field(mut h, "list:${items.len()}")
+            for i in 0..items.len() { canonical(mut h, items[i]) }
+        }
+        _ => field(mut h, value.encode())
+    }
+}
+
+fn fingerprint(mut h: std.hash.Blake3, value: bloody.graph.RuntimeValue) {
+    match value {
+        .Int(n) => field(mut h, "i$n")
+        .Float(f) => field(mut h, "f${f.to_bits()}")
+        .Bool(b) => field(mut h, "b$b")
+        .Str(s) => field(mut h, "s$s")
+        .Json(v) => {
+            field(mut h, "json")
+            canonical(mut h, v)
+        }
+        .Bytes(bytes) => {
+            field(mut h, "bytes")
+            field(mut h, bytes)
+        }
+        .OpaqueHandle { kind, id, gen } => {
+            field(mut h, "handle:$id:$gen")
+            field(mut h, kind)
+        }
+        .Blocker(_) => field(mut h, "blocked")
+        .None => field(mut h, "none")
+    }
+}
+
+/// Inputs are schema-aligned normalized literals or resolved producer slots.
+/// Opaque handle generations must identify immutable content for their lifetime.
+pub fn cache_key(spec: bloody.schema.NodeSchema, revision: Revision,
+    inputs: Vec<Vec<bloody.graph.RuntimeValue>>, selected: Vec<str>, external: str) -> NodeCacheKey {
+    let h = std.hash.Blake3.new()
+    field(mut h, "bloody-cache-v1")
+    field(mut h, spec.id)
+    field(mut h, revision.implementation)
+    field(mut h, "${revision.schema_version}")
+    field(mut h, revision.semantics)
+    field(mut h, "${spec.flags.is_input_list}:${spec.outputs.len()}")
+    for slot in spec.outputs { field(mut h, "${slot.is_list}:${slot.socket_type.wire_name()}") }
+    field(mut h, "${inputs.len()}")
+    for i in 0..inputs.len() {
+        field(mut h, spec.inputs[i].name)
+        field(mut h, "${inputs[i].len()}")
+        for item in inputs[i] { fingerprint(mut h, item) }
+    }
+    let names = selected.clone()
+    names.sort()
+    field(mut h, "${names.len()}")
+    for name in names { field(mut h, name) }
+    field(mut h, external)
+    NodeCacheKey { digest: std.enc.hex_32(h.finish()) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CacheMode { RamPressure, Lru(u64), Classic, None }
+
+/// Parse the cache option slice after the CLI separates unrelated arguments.
+pub fn cache_mode(args: Vec<str>) -> CacheMode fails { bloody.graph.Error } {
+    if args.is_empty() { return .RamPressure }
+    if args.len() == 1 {
+        if args[0] == "--cache-ram" { return .RamPressure }
+        if args[0] == "--cache-none" { return .None }
+        if args[0] == "--cache-classic" { return .Classic }
+    }
+    if args.len() == 2 && args[0] == "--cache-lru" {
+        let n = std.num.parse_u64(args[1]) catch { _ => fail problem("invalid_cache_size") }
+        return .Lru(n)
+    }
+    fail problem("invalid_cache_mode")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tier { Device, Host, Artifact }
+
+pub struct ResultEntry {
+    pub values: Vec<Vec<bloody.graph.RuntimeValue>>
+    pub ui: Vec<std.json.Value> = []
+    pub tier: Tier = .Host
+    pub selected: Vec<str> = []
+    pub per_run: bool = false
+    pub fence: u64 = 0
+    priv touched: u64 = 0
+}
+
+/// L0 is the scheduler's run-local table. Shared tiers retain immutable handles,
+/// host values or artifact references. Fence values use one monotonic timeline.
+pub struct Cache {
+    pub mode: CacheMode = .RamPressure
+    priv entries: Map<str, ResultEntry> = []
+    priv keys: Vec<str> = []
+    priv clock: u64 = 0
+    priv completed: u64 = 0
+    priv retired: Vec<ResultEntry> = []
+}
+
+pub fn Cache.len(c: Cache) -> u64 { c.keys.len() }
+pub fn Cache.pending_retirement(c: Cache) -> u64 { c.retired.len() }
+
+pub fn Cache.pin_fence(mut c: Cache, key: NodeCacheKey, fence: u64) -> bool {
+    let .Some(entry) = c.entries.get_cloned(key.digest) else { return false }
+    let updated = entry.clone()
+    if fence > updated.fence { updated.fence = fence }
+    c.entries.insert(key.digest.clone(), move updated)
+    true
+}
+
+/// Also accepts uncached or cancelled submissions from the device worker.
+pub fn Cache.defer_release(mut c: Cache, entry: ResultEntry) {
+    if entry.fence > c.completed { c.retired.push(entry.clone()) }
+}
+
+pub fn Cache.retire_fence(mut c: Cache, fence: u64) {
+    if fence <= c.completed { return }
+    c.completed = fence
+    let held: Vec<ResultEntry> = []
+    for entry in c.retired {
+        if entry.fence > fence { held.push(entry.clone()) }
+    }
+    c.retired = move held
+}
+
+pub fn Cache.lookup(mut c: Cache, key: NodeCacheKey) -> Option<ResultEntry> {
+    if c.mode == .None { return .None }
+    let .Some(entry) = c.entries.get_cloned(key.digest) else { return .None }
+    let updated = entry.clone()
+    c.clock += 1
+    updated.touched = c.clock
+    c.entries.insert(key.digest.clone(), updated.clone())
+    .Some(move updated)
+}
+
+fn evict(mut c: Cache, index: u64) {
+    let key = c.keys.remove(index) ?? return
+    if c.entries.remove(key) is .Some(old) { c.defer_release(old) }
+}
+
+fn trim(mut c: Cache, limit: u64) {
+    while c.keys.len() > limit {
+        let oldest: u64 = 0
+        let time: u64 = 0xffffffffffffffff
+        for i in 0..c.keys.len() {
+            if c.entries.get_view(c.keys[i]) is .Some(e) && e.touched < time {
+                oldest = i
+                time = e.touched
+            }
+        }
+        evict(mut c, oldest)
+    }
+}
+
+pub fn Cache.pressure(mut c: Cache, keep: u64) {
+    if c.mode == .RamPressure { trim(mut c, keep) }
+}
+
+pub fn Cache.publish(mut c: Cache, key: NodeCacheKey, entry: ResultEntry) {
+    if c.mode == .None || entry.per_run {
+        c.defer_release(entry)
+        return
+    }
+    if c.entries.remove(key.digest) is .Some(old) { c.defer_release(old) }
+    else { c.keys.push(key.digest.clone()) }
+    c.clock += 1
+    let stored = entry.clone()
+    stored.touched = c.clock
+    c.entries.insert(key.digest.clone(), move stored)
+    if c.mode is .Lru(n) { trim(mut c, n) }
+}
+
+fn prune_classic(mut c: Cache, used: Set<str>) {
+    if c.mode != .Classic { return }
+    let i = c.keys.len()
+    while i > 0 {
+        i -= 1
+        if !used.contains(c.keys[i]) { evict(mut c, i) }
+    }
+}

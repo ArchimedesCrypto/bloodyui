@@ -1,0 +1,9 @@
+Package {
+    name: "bloody_executor"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bloody_graph", source: .Path { path: "../graph" }, caps: [] }
+        Dep { name: "bloody_schema", source: .Path { path: "../schema" }, caps: [] }
+    ]
+}

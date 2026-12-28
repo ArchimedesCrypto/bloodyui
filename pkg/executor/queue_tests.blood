@@ -1,0 +1,74 @@
+namespace bloody.executor
+
+test "heap honors explicit priority, front, FIFO ties, targeted cancellation and history" {
+    let q = PromptQueue {}
+    let a = (q.submit(Submission { id: "a", workflow_id: "w" }) ?? 999)
+    let b = (q.submit(Submission { id: "b", front: true }) ?? 999)
+    let c = (q.submit(Submission { id: "c", front: true, number: .Some(1.0) }) ?? 999)
+    let d = (q.submit(Submission { id: "d", front: true }) ?? 999)
+    let _ = (q.submit(Submission { id: "delete" }) ?? 999)
+    q.delete_pending("delete")
+    assert (q.dispatch() ?? 999) == d
+    assert (q.dispatch() ?? 999) == b
+    q.interrupt(.Some("d"))
+    q.interrupt(.Some("d"))
+    assert !q.finish(d, d, true)
+    assert q.rows[d].token.generation == d + 1
+    assert q.finish(b, b, true)
+    assert (q.dispatch() ?? 999) == a
+    assert (q.dispatch() ?? 999) == c
+    assert q.finish(a, a, false)
+    q.interrupt(.None)
+    assert q.dispatch() is .None
+    assert q.jobs(JobsQuery { status: .Some(.Cancelled) }).len() == 3
+    assert q.jobs(JobsQuery { workflow_id: .Some("w") })[0].status == .Failed
+    assert q.jobs(JobsQuery { by_priority: true, offset: 1, limit: 1 })[0].id == "b"
+    let _ = (q.submit(Submission { id: "clear" }) ?? 999)
+    q.clear_pending()
+    assert q.dispatch() is .None
+}
+
+test "LRU hit refresh and logical eviction retain pinned handles through last fence" {
+    let c = Cache { mode: .Lru(2) }
+    let a = NodeCacheKey { digest: "a" }
+    let b = NodeCacheKey { digest: "b" }
+    let e = ResultEntry { values: [[.Int(1)]] }
+    c.publish(a, e)
+    c.publish(b, e)
+    assert c.pin_fence(b, 7)
+    assert c.pin_fence(b, 4)
+    assert c.lookup(a) is .Some(_)
+    c.publish(NodeCacheKey { digest: "c" }, e)
+    assert c.lookup(b) is .None
+    c.retire_fence(6)
+    assert c.pending_retirement() == 1
+    c.retire_fence(7)
+    assert c.pending_retirement() == 0
+    c.mode = .RamPressure
+    c.pressure(0)
+    assert c.len() == 0
+    c.mode = .None
+    c.publish(a, e)
+    assert c.len() == 0
+}
+
+test "cache options and canonical fingerprints distinguish boundaries, not object order" {
+    assert cache_mode([])? == .RamPressure
+    assert cache_mode(["--cache-ram"])? == .RamPressure
+    assert cache_mode(["--cache-lru", "8"])? == .Lru(8)
+    assert cache_mode(["--cache-classic"])? == .Classic
+    assert cache_mode(["--cache-none"])? == .None
+    let bad = try cache_mode(["--cache-lru", "-1"])
+    assert bad is .Err(_)
+    let spec = bloody.schema.NodeSchema { id: "Json", inputs: [
+        bloody.schema.InputSpec { name: "data", socket_type: .Any }
+    ] }
+    let a = std.json.Value.parse(r#"{"a":[true,2],"b":"c"}"#)?
+    let b = std.json.Value.parse(r#"{"b":"c","a":[true,2]}"#)?
+    let key = cache_key(spec, Revision {}, [[.Json(a.clone())]], [], "")
+    assert key.digest.len() == 64
+    assert key.digest == cache_key(spec, Revision {}, [[.Json(b.clone())]], [], "").digest
+    assert key.digest != cache_key(spec, Revision { schema_version: 2 }, [[.Json(b.clone())]], [], "").digest
+    assert cache_key(spec, Revision {}, [[.Str("ab"), .Str("c")]], [], "").digest !=
+        cache_key(spec, Revision {}, [[.Str("a"), .Str("bc")]], [], "").digest
+}

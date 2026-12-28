@@ -12,6 +12,7 @@ Workspace {
         "pkg/schema"
         "pkg/workflow"
         "pkg/graph"
+        "pkg/executor"
         "pkg/storage"
         "pkg/protocol"
         "pkg/preview_bridge"

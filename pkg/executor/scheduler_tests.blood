@@ -1,0 +1,235 @@
+namespace bloody.executor
+
+priv fn fixtures() -> bloody.schema.NodeRegistrySnapshot fails { bloody.schema.DuplicateNode } {
+    let x = bloody.schema.InputSpec { name: "x", socket_type: .Int }
+    let y = bloody.schema.InputSpec { name: "y", socket_type: .Int }
+    let out = bloody.schema.OutputSpec { socket_type: .Int }
+    let list = bloody.schema.OutputSpec { socket_type: .Int, is_list: true }
+    let expand = bloody.schema.NodeFlags { enable_expand: true }
+    bloody.schema.snapshot([
+        bloody.schema.NodeSchema { id: "Pass", inputs: [x.clone()], outputs: [out.clone()] },
+        bloody.schema.NodeSchema { id: "File", outputs: [out.clone()], cache_policy: .External },
+        bloody.schema.NodeSchema { id: "Bad", outputs: [out.clone()] },
+        bloody.schema.NodeSchema { id: "Seed", inputs: [x.clone(), y.clone()], outputs: [out.clone()], cache_policy: .Seeded },
+        bloody.schema.NodeSchema { id: "Switch", inputs: [
+            bloody.schema.InputSpec { name: "x", socket_type: .Int, lazy: true },
+            bloody.schema.InputSpec { name: "y", socket_type: .Int, lazy: true }
+        ], outputs: [out.clone()] },
+        bloody.schema.NodeSchema { id: "Expand", outputs: [out.clone()], flags: expand },
+        bloody.schema.NodeSchema { id: "Inner", outputs: [out.clone()], flags: expand },
+        bloody.schema.NodeSchema { id: "Items", outputs: [list.clone()] },
+        bloody.schema.NodeSchema { id: "Pair", inputs: [x.clone(), y.clone()], outputs: [list.clone()] },
+        bloody.schema.NodeSchema { id: "Block", inputs: [x.clone()], outputs: [out.clone()] },
+        bloody.schema.NodeSchema { id: "StartLoop", outputs: [out.clone()] },
+        bloody.schema.NodeSchema { id: "EndLoop", inputs: [x.clone(), y.clone()], outputs: [out.clone()] },
+        bloody.schema.NodeSchema { id: "Out", inputs: [x.clone()], outputs: [out.clone()],
+            flags: bloody.schema.NodeFlags { output_node: true }, cache_policy: .Effectful }
+    ])?
+}
+
+priv fn workflow(raw: str) -> Scheduler fails { bloody.graph.Error, bloody.schema.DuplicateNode } {
+    let registry = fixtures()?
+    let plan = bloody.graph.execution_plan(bloody.graph.validate_prompt(bloody.graph.decode_wire_prompt(raw)?, registry))?
+    Scheduler { registry: move registry, run: bloody.graph.RunGraph { plan: move plan } }
+}
+
+layer NodeRunner.Fixture: NodeRunner {
+    let version: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+
+    fn fingerprint_external(call: Invocation) -> str fails { bloody.graph.Error } {
+        let n = version.load(std.sync.Ordering.Relaxed)
+        "file-$n"
+    }
+
+    fn inspect_lazy(call: Invocation) -> Vec<str> fails { bloody.graph.Error } {
+        if call.selected.is_empty() { return ["x"] }
+        []
+    }
+
+    fn execute_node(call: Invocation) -> NodeExecOutcome fails { bloody.graph.Error } {
+        let kind = call.source.class_type.clone()
+        if kind == "Bad" { fail problem("unexpected_dispatch") }
+        if kind == "File" || kind == "StartLoop" { return .Outputs { values: [[.Int(1)]], ui: .Null } }
+        if kind == "Items" { return .Outputs { values: [[.Int(1), .Int(2), .Int(3)]], ui: .Null } }
+        if kind == "Expand" || kind == "Inner" {
+            let b = node.GraphBuilder { parent: call.source.external_id.clone(), call_index: call.call_index,
+                graph_index: call.iteration }
+            let args = std.json.object()
+            let child = "Inner"
+            if kind == "Inner" {
+                child = "Pass"
+                args.push("x", std.json.Value.from_i64(42))
+            }
+            let id = b.add("child", child, std.json.ObjectBuilder.finish(move args))
+            b.returns.push(bloody.graph.WireLink { id: move id, slot: 0 })
+            return .Expand { fragment: move b, ui: .Null }
+        }
+        let .Int(x) = call.inputs[0][0] else { fail problem("expected_int") }
+        if kind == "Pair" { return .Outputs { values: [[.Int(x), call.inputs[1][0].clone()]], ui: .Null } }
+        if kind == "Block" {
+            if x == 1 { return .Blocked(bloody.graph.ExecutionBlocker {}) }
+            if x == 3 { return .Blocked(bloody.graph.ExecutionBlocker { message: .Some("stop") }) }
+        }
+        if kind == "EndLoop" {
+            if x < 3 { return .Repeat([[.Int(x + 1)]]) }
+        }
+        if kind == "Out" { let _ = version.fetch_add(1, std.sync.Ordering.Relaxed) }
+        .Outputs { values: [[.Int(x)]], ui: .Str("preview") }
+    }
+}
+
+priv fn drive(mut s: Scheduler, mut cache: Cache) needs { NodeRunner } {
+    while s.step(mut cache, CancelToken {}) {}
+}
+
+priv fn count(s: Scheduler, kind: str) -> u64 {
+    let total: u64 = 0
+    for e in s.events { if e.kind == kind { total += 1 } }
+    total
+}
+
+test "lazy demand and partial targets leave unselected outputs dormant" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let s = workflow(r#"{"prompt":{"a":{"class_type":"Pass","inputs":{"x":7}},"b":{"class_type":"Bad","inputs":{}},"s":{"class_type":"Switch","inputs":{"x":["a",0],"y":["b",0]}},"o":{"class_type":"Out","inputs":{"x":["s",0]}},"skip":{"class_type":"Out","inputs":{"x":["b",0]}}},"partial_execution_targets":["o"]}"#)?
+        drive(mut s, mut c)
+        assert s.status == .Completed
+        assert s.run.completed.len() == 3
+        assert s.run.completed.get(3)?[0][0] is .Int(7)
+        assert !s.run.completed.contains(1)
+    }
+}
+
+test "nested expansion joins result slots and loop frames carry values" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let s = workflow(r#"{"a":{"class_type":"Expand","inputs":{}},"o":{"class_type":"Out","inputs":{"x":["a",0]}}}"#)?
+        drive(mut s, mut c)
+        assert s.status == .Completed
+        assert s.run.returns.len() == 2
+        assert s.run.completed.get(1)?[0][0] is .Int(42)
+        let l = workflow(r#"{"s":{"class_type":"StartLoop","inputs":{}},"p":{"class_type":"Pass","inputs":{"x":["s",0]}},"e":{"class_type":"EndLoop","inputs":{"x":["p",0],"y":["s",0]}},"o":{"class_type":"Out","inputs":{"x":["e",0]}}}"#)?
+        drive(mut l, mut c)
+        assert l.status == .Completed
+        assert l.run.completed.get(3)?[0][0] is .Int(3)
+    }
+}
+
+test "zip repeats final item and list outputs concatenate in order" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let s = workflow(r#"{"a":{"class_type":"Items","inputs":{}},"p":{"class_type":"Pair","inputs":{"x":["a",0],"y":9}},"o":{"class_type":"Out","inputs":{"x":["p",0]}}}"#)?
+        drive(mut s, mut c)
+        let values = s.run.completed.get(2)?
+        assert values[0].len() == 6
+        assert values[0][4] is .Int(3)
+        assert values[0][5] is .Int(9)
+    }
+}
+
+test "only loud blockers report errors and unaffected mapped items execute" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let s = workflow(r#"{"a":{"class_type":"Items","inputs":{}},"p":{"class_type":"Block","inputs":{"x":["a",0]}},"o":{"class_type":"Out","inputs":{"x":["p",0]}}}"#)?
+        drive(mut s, mut c)
+        assert count(s, "execution_error") == 1
+        let v = s.run.completed.get(2)?
+        assert v[0][0] is .Blocker(_)
+        assert v[0][1] is .Int(2)
+        assert v[0][2] is .Blocker(_)
+    }
+}
+
+test "downstream seed change preserves upstream UI replay, external digest invalidates" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache { mode: .Classic }
+        let a = workflow(r#"{"p":{"class_type":"Pass","inputs":{"x":4}},"s":{"class_type":"Seed","inputs":{"x":["p",0],"y":1}},"o":{"class_type":"Out","inputs":{"x":["s",0]}}}"#)?
+        drive(mut a, mut c)
+        let b = workflow(r#"{"p":{"class_type":"Pass","inputs":{"x":4}},"s":{"class_type":"Seed","inputs":{"x":["p",0],"y":2}},"o":{"class_type":"Out","inputs":{"x":["s",0]}}}"#)?
+        drive(mut b, mut c)
+        assert count(b, "execution_cached") == 1
+        assert b.events[1].id == "p"
+        assert b.events[2].ui[0] is .Str("preview")
+        assert c.len() == 2
+        let raw = r#"{"p":{"class_type":"File","inputs":{}},"o":{"class_type":"Out","inputs":{"x":["p",0]}}}"#
+        let first = workflow(raw)?
+        let next = workflow(raw)?
+        drive(mut first, mut c)
+        drive(mut next, mut c)
+        assert count(next, "execution_cached") == 0
+        assert next.status == .Completed
+    }
+}
+
+test "cancel between dispatch and join suppresses stale publication and cache writes" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let s = workflow(r#"{"p":{"class_type":"Pass","inputs":{"x":4}},"o":{"class_type":"Out","inputs":{"x":["p",0]}}}"#)?
+        let t = CancelToken {}
+        assert s.step(mut c, t)
+        assert s.step(mut c, t)
+        t.cancel()
+        assert !s.step(mut c, t)
+        assert s.status == .Cancelled
+        assert s.run.completed.is_empty()
+        assert count(s, "execution_interrupted") == 1
+        assert c.len() == 0
+    }
+}
+
+test "queue interrupt discards staged cache writes and records one terminal event" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let q = PromptQueue {}
+        let _ = q.submit(Submission { id: "later" })
+        let _ = q.submit(Submission { id: "front", front: true })
+        let row = q.dispatch() ?? 999
+        assert row == 1
+        let s = workflow(r#"{"p":{"class_type":"Pass","inputs":{"x":4}},"o":{"class_type":"Out","inputs":{"x":["p",0]}}}"#)?
+        while s.run.completed.is_empty() { assert q.tick(row, mut s, mut c) }
+        q.interrupt(.Some("front"))
+        assert !q.tick(row, mut s, mut c)
+        assert !q.tick(row, mut s, mut c)
+        assert count(s, "execution_interrupted") == 1
+        assert q.rows[row].status == .Cancelled
+        assert c.len() == 0
+    }
+}
+
+test "failed branch rolls back staged results, repeat limit fails closed" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let s = workflow(r#"{"p":{"class_type":"Pass","inputs":{"x":4}},"b":{"class_type":"Bad","inputs":{}},"s":{"class_type":"Seed","inputs":{"x":["p",0],"y":["b",0]}},"o":{"class_type":"Out","inputs":{"x":["s",0]}}}"#)?
+        drive(mut s, mut c)
+        assert s.status == .Failed
+        assert s.run.completed.contains(0)
+        assert count(s, "execution_error") == 1
+        assert c.len() == 0
+        let l = workflow(r#"{"s":{"class_type":"StartLoop","inputs":{}},"p":{"class_type":"Pass","inputs":{"x":["s",0]}},"e":{"class_type":"EndLoop","inputs":{"x":["p",0],"y":["s",0]}},"o":{"class_type":"Out","inputs":{"x":["e",0]}}}"#)?
+        l.settings.max_iterations = 1
+        drive(mut l, mut c)
+        assert l.status == .Failed
+        assert l.events[l.events.len() - 1].message == "iteration_limit"
+        assert c.len() == 0
+    }
+}
+
+test "PerRun shares identical calls locally while Never and Effectful always dispatch" {
+    provide { NodeRunner.Fixture } {
+        let c = Cache {}
+        let raw = r#"{"a":{"class_type":"Pass","inputs":{"x":1}},"b":{"class_type":"Pass","inputs":{"x":1}},"o":{"class_type":"Out","inputs":{"x":["a",0]}},"p":{"class_type":"Out","inputs":{"x":["b",0]}}}"#
+        let s = workflow(raw)?
+        s.run.plan.nodes[0].spec.cache_policy = .PerRun
+        s.run.plan.nodes[1].spec.cache_policy = .PerRun
+        drive(mut s, mut c)
+        assert count(s, "execution_cached") == 1
+        assert count(s, "executing") == 3
+        assert c.len() == 0
+        let t = workflow(raw)?
+        t.run.plan.nodes[0].spec.cache_policy = .Never
+        t.run.plan.nodes[1].spec.cache_policy = .Never
+        drive(mut t, mut c)
+        assert count(t, "executing") == 4
+        assert c.len() == 0
+    }
+}

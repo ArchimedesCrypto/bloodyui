@@ -1,0 +1,168 @@
+namespace bloody.executor
+
+@derive(Copy)
+pub struct CancelToken {
+    pub generation: u64 = 0
+    pub cancelled: bool = false
+}
+
+pub fn CancelToken.cancel(mut token: CancelToken) {
+    if !token.cancelled {
+        token.cancelled = true
+        token.generation += 1
+    }
+}
+
+pub fn CancelToken.accepts(token: CancelToken, generation: u64) -> bool {
+    !token.cancelled && token.generation == generation
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status { Pending, InProgress, Completed, Failed, Cancelled }
+
+pub struct Job {
+    pub id: str
+    pub workflow_id: str = ""
+    pub priority: f64
+    pub status: Status = .Pending
+    pub token: CancelToken = CancelToken {}
+}
+
+pub struct Submission {
+    pub id: str
+    pub workflow_id: str = ""
+    pub front: bool = false
+    pub number: Option<f64> = .None
+}
+
+pub struct JobsQuery {
+    pub status: Option<Status> = .None
+    pub workflow_id: Option<str> = .None
+    pub by_priority: bool = false
+    pub descending: bool = false
+    pub offset: u64 = 0
+    pub limit: u64 = 0xffffffffffffffff
+}
+
+/// Stable row indices are dispatch handles. History and Jobs read these same rows.
+pub struct PromptQueue {
+    pub rows: Vec<Job> = []
+    priv ids: Map<str, u64> = []
+    priv heap: Vec<u64> = []
+    priv next: u64 = 1
+}
+
+fn before(q: PromptQueue, a: u64, b: u64) -> bool {
+    let x = q.rows[a].priority
+    let y = q.rows[b].priority
+    x < y || (x == y && a < b)
+}
+
+fn insert_pending(mut q: PromptQueue, row: u64) {
+    let i = q.heap.len()
+    q.heap.push(row)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        let other = q.heap[parent]
+        if !before(q, row, other) { break }
+        q.heap[i] = other
+        i = parent
+    }
+    q.heap[i] = row
+}
+
+pub fn PromptQueue.submit(mut q: PromptQueue, request: Submission) -> Option<u64> {
+    if q.ids.contains(request.id) { return .None }
+    let priority = q.next.to_f64()
+    if request.number is .Some(n) {
+        if !n.is_finite() { return .None }
+        priority = n
+    } else {
+        if request.front { priority = -priority }
+        q.next += 1
+    }
+    let row = q.rows.len()
+    q.ids.insert(request.id.clone(), row)
+    q.rows.push(Job { id: request.id.clone(), workflow_id: request.workflow_id.clone(),
+        priority: priority, token: CancelToken { generation: row } })
+    insert_pending(mut q, row)
+    .Some(row)
+}
+
+pub fn PromptQueue.dispatch(mut q: PromptQueue) -> Option<u64> {
+    if q.heap.is_empty() { return .None }
+    let row = q.heap[0]
+    let tail = q.heap.pop() ?? row
+    let i: u64 = 0
+    while 2 * i + 1 < q.heap.len() {
+        let child = 2 * i + 1
+        if child + 1 < q.heap.len() && before(q, q.heap[child + 1], q.heap[child]) { child += 1 }
+        let other = q.heap[child]
+        if !before(q, other, tail) { break }
+        q.heap[i] = other
+        i = child
+    }
+    if !q.heap.is_empty() { q.heap[i] = tail }
+    q.rows[row].status = .InProgress
+    .Some(row)
+}
+
+pub fn PromptQueue.finish(mut q: PromptQueue, row: u64, generation: u64, success: bool) -> bool {
+    if row >= q.rows.len() || q.rows[row].status != .InProgress ||
+        !q.rows[row].token.accepts(generation) { return false }
+    q.rows[row].status = if success { .Completed } else { .Failed }
+    true
+}
+
+fn cancel_row(mut job: Job) {
+    job.token.cancel()
+    job.status = .Cancelled
+}
+
+/// None targets all running jobs. Pending deletion is independent of interrupt.
+pub fn PromptQueue.interrupt(mut q: PromptQueue, target: Option<str>) {
+    for i in 0..q.rows.len() {
+        if target is .Some(id) && id != q.rows[i].id { continue }
+        if q.rows[i].status == .InProgress { cancel_row(mut q.rows[i]) }
+    }
+}
+
+pub fn PromptQueue.delete_pending(mut q: PromptQueue, id: str) {
+    let .Some(row) = q.ids.get_cloned(id) else { return }
+    if q.rows[row].status != .Pending { return }
+    cancel_row(mut q.rows[row])
+    let prior = std.mem.take(mut q.heap)
+    for i in prior {
+        if i != row { insert_pending(mut q, i) }
+    }
+}
+
+pub fn PromptQueue.clear_pending(mut q: PromptQueue) {
+    for row in q.heap { cancel_row(mut q.rows[row]) }
+    q.heap = []
+}
+
+pub fn PromptQueue.jobs(q: PromptQueue, query: JobsQuery) -> Vec<Job> {
+    let indices: Vec<u64> = []
+    for i in 0..q.rows.len() {
+        if query.status is .Some(s) && q.rows[i].status != s { continue }
+        if query.workflow_id is .Some(id) && q.rows[i].workflow_id != id { continue }
+        indices.push(i)
+        if query.by_priority {
+            let j = indices.len() - 1
+            while j > 0 && before(q, i, indices[j - 1]) {
+                let prior = indices[j - 1]
+                indices[j] = prior
+                j -= 1
+            }
+            indices[j] = i
+        }
+    }
+    if query.descending { indices.reverse() }
+    let page: Vec<Job> = []
+    for i in query.offset..indices.len() {
+        if page.len() == query.limit { break }
+        page.push(q.rows[indices[i]].clone())
+    }
+    page
+}

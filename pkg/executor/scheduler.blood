@@ -1,0 +1,407 @@
+namespace bloody.executor
+
+pub struct Invocation {
+    pub source: bloody.graph.Source
+    pub call_index: u32
+    pub iteration: u32
+    pub inputs: Vec<Vec<bloody.graph.RuntimeValue>>
+    pub selected: Vec<str>
+    pub generation: u64
+}
+
+/// GraphBuilder.returns holds the fragment's result bindings. Repeat supplies
+/// the next StartLoop output slots and is legal only at an EndLoop boundary.
+pub enum NodeExecOutcome {
+    Outputs { values: Vec<Vec<bloody.graph.RuntimeValue>>, ui: std.json.Value }
+    Expand { fragment: node.GraphBuilder, ui: std.json.Value }
+    Blocked(bloody.graph.ExecutionBlocker)
+    Repeat(Vec<Vec<bloody.graph.RuntimeValue>>)
+}
+
+pub service NodeRunner {
+    fn inspect_lazy(call: Invocation) -> Vec<str> fails { bloody.graph.Error }
+    fn fingerprint_external(call: Invocation) -> str fails { bloody.graph.Error }
+    fn execute_node(call: Invocation) -> NodeExecOutcome fails { bloody.graph.Error }
+}
+
+pub struct Event {
+    pub kind: str
+    pub id: str = ""
+    pub ui: Vec<std.json.Value> = []
+    pub message: str = ""
+}
+
+pub struct Settings {
+    pub revision: Revision = Revision {}
+    pub limits: bloody.graph.ExpansionLimits = bloody.graph.ExpansionLimits {}
+    pub max_iterations: u32 = 1000
+}
+
+struct Frame {
+    pub calls: Vec<bloody.graph.MappedCall>
+    pub results: Vec<Vec<Vec<bloody.graph.RuntimeValue>>> = []
+    pub prefixes: Vec<str> = []
+    pub ui: Vec<std.json.Value> = []
+    pub key: Option<NodeCacheKey> = .None
+}
+
+pub struct Scheduler {
+    pub run: bloody.graph.RunGraph
+    pub registry: bloody.schema.NodeRegistrySnapshot
+    pub settings: Settings = Settings {}
+    pub generation: u64 = 0
+    pub events: Vec<Event> = []
+    pub status: Status = .Pending
+    priv frontier: Frontier = Frontier {}
+    priv frames: Map<u64, Frame> = []
+    priv iterations: Map<u64, u32> = []
+    priv local: Map<str, ResultEntry> = []
+    priv writes: Vec<NodeCacheKey> = []
+    priv used: Set<str> = []
+    priv current: str = ""
+}
+
+fn problem(code: str) -> bloody.graph.Error { bloody.graph.Error { code: code.clone() } }
+
+/// Breadth-first ranks prefer ready roots, then nodes nearest a visible
+/// output. Only graph edits invalidate the reverse edges and indegrees.
+struct Frontier {
+    pub users: Vec<Vec<bloody.graph.NodeIndex>> = []
+    pub degree: Vec<u64> = []
+    pub rank: Vec<u64> = []
+    pub ready: Vec<bloody.graph.NodeIndex> = []
+    pub remaining: u64 = 0
+}
+
+fn frontier(run: bloody.graph.RunGraph) -> Frontier {
+    let f = Frontier {}
+    for i in 0..run.plan.nodes.len() {
+        f.users.push([])
+        f.degree.push(0)
+        f.rank.push(0)
+    }
+    let pending = run.plan.roots.clone()
+    let cursor: u64 = 0
+    while cursor < pending.len() {
+        let index = pending[cursor]
+        cursor += 1
+        let i = index.to_u64()
+        if run.completed.contains(i) || f.rank[i] != 0 { continue }
+        f.rank[i] = cursor
+        f.remaining += 1
+        for dep in run.plan.nodes[i].eager {
+            let j = dep.to_u64()
+            if run.completed.contains(j) { continue }
+            f.degree[i] += 1
+            f.users[j].push(index)
+            pending.push(dep)
+        }
+        if f.degree[i] == 0 { f.ready.push(index) }
+    }
+    f
+}
+
+fn next_ready(mut f: Frontier) -> Option<bloody.graph.NodeIndex> fails { bloody.graph.Error } {
+    if f.remaining == 0 { return .None }
+    if f.ready.is_empty() { fail problem("dependency_cycle") }
+    let best: u64 = 0
+    for k in 1..f.ready.len() {
+        if f.rank[f.ready[k].to_u64()] < f.rank[f.ready[best].to_u64()] { best = k }
+    }
+    .Some(f.ready[best])
+}
+
+fn release_users(mut f: Frontier, index: bloody.graph.NodeIndex) {
+    f.remaining -= 1
+    for k in 0..f.ready.len() {
+        if f.ready[k] == index {
+            let _ = f.ready.remove(k) ?? index
+            break
+        }
+    }
+    for user in f.users[index.to_u64()] {
+        let i = user.to_u64()
+        f.degree[i] -= 1
+        if f.degree[i] == 0 { f.ready.push(user) }
+    }
+}
+
+fn literal(v: std.json.Value) -> bloody.graph.RuntimeValue {
+    if v is .Str(s) { return .Str(s.clone()) }
+    if v is .Bool(b) { return .Bool(b) }
+    if v.as_i64() is .Some(n) { return .Int(n) }
+    if v.as_u64() is .None && v.as_f64() is .Some(f) { return .Float(f) }
+    .Json(v.clone())
+}
+
+fn resolve(run: bloody.graph.RunGraph, n: bloody.graph.Node, selected: Vec<str>)
+    -> Vec<Vec<bloody.graph.RuntimeValue>> fails { bloody.graph.Error } {
+    let inputs: Vec<Vec<bloody.graph.RuntimeValue>> = []
+    for k in 0..n.inputs.len() {
+        match n.inputs[k] {
+            .Missing => inputs.push([.None])
+            .Literal(v) => inputs.push([literal(v)])
+            .RawLink(o) => {
+                let id = run.plan.nodes[o.node.to_u64()].source.external_id.clone()
+                let pair = std.buf.new<std.json.Value>()
+                pair.push(.Str(move id))
+                pair.push(std.json.Value.from_u64(o.slot.to_u64()))
+                inputs.push([.Json(.List(move pair))])
+            }
+            .Link(o) => {
+                if n.spec.inputs[k].lazy && !selected.contains(n.spec.inputs[k].name) {
+                    inputs.push([.None])
+                    continue
+                }
+                let .Some(slots) = run.completed.get_view(o.node.to_u64()) else { fail problem("pending_output") }
+                inputs.push(slots[o.slot.to_u64()].clone())
+            }
+        }
+    }
+    inputs
+}
+
+fn invocation(s: Scheduler, i: u64, calls: Vec<bloody.graph.MappedCall>, k: u64) -> Invocation {
+    Invocation { source: s.run.plan.nodes[i].source.clone(), call_index: k.to_u32(),
+        iteration: s.iterations.get_cloned(i) ?? 0, inputs: calls[k].inputs.clone(),
+        selected: s.run.promoted.get_cloned(i) ?? [], generation: s.generation }
+}
+
+fn prepare(mut s: Scheduler, mut cache: Cache, index: bloody.graph.NodeIndex)
+    needs { NodeRunner } fails { bloody.graph.Error } {
+    let i = index.to_u64()
+    let n = s.run.plan.nodes[i].clone()
+    let selected = s.run.promoted.get_cloned(i) ?? []
+    let inputs = resolve(s.run, n, selected)?
+    let calls = bloody.graph.map_input_lists(inputs, n.spec.flags.is_input_list)
+    let requests: Vec<str> = []
+    let external = ""
+    let reusable = cache.mode != .None && !n.spec.flags.not_idempotent && !n.spec.flags.enable_expand &&
+        n.spec.cache_policy != .Effectful && n.spec.cache_policy != .Never &&
+        n.spec.id != "EndLoop" && n.spec.id != "StartLoop"
+    for k in 0..calls.len() {
+        if calls[k].blocker is .Some(_) {
+            reusable = false
+            continue
+        }
+        if !n.lazy.is_empty() {
+            let ports = NodeRunner.inspect_lazy(invocation(s, i, calls, k))?
+            for port in ports {
+                if !requests.contains(port) { requests.push(port.clone()) }
+            }
+        }
+    }
+    if !requests.is_empty() {
+        for name in requests { s.run.promote(index, name)? }
+        s.frontier = frontier(s.run)
+        return
+    }
+    if reusable && n.spec.cache_policy == .External {
+        for k in 0..calls.len() {
+            let digest = NodeRunner.fingerprint_external(invocation(s, i, calls, k))?
+            external.push("${digest.len()}:$digest")
+        }
+    }
+    let frame = Frame { calls: move calls }
+    if reusable {
+        let key = cache_key(n.spec, s.settings.revision, inputs, selected, external)
+        let _ = s.used.insert(key.digest.clone())
+        let hit = s.local.get_cloned(key.digest)
+        if hit is .None && n.spec.cache_policy != .PerRun { hit = cache.lookup(key) }
+        if hit is .Some(entry) {
+            s.run.complete(index, entry.values)?
+            s.events.push(Event { kind: "execution_cached", id: s.current.clone() })
+            s.events.push(Event { kind: "executed", id: s.current.clone(), ui: entry.ui.clone() })
+            return
+        }
+        frame.key = .Some(move key)
+    }
+    s.events.push(Event { kind: "executing", id: s.current.clone() })
+    s.frames.insert(i, move frame)
+}
+
+fn linked(b: bloody.graph.Binding) -> Option<bloody.graph.OutputRef> {
+    match b {
+        .Link(o) | .RawLink(o) => .Some(o)
+        _ => .None
+    }
+}
+
+fn repeat_loop(mut s: Scheduler, end: u64, carry: Vec<Vec<bloody.graph.RuntimeValue>>)
+    fails { bloody.graph.Error } {
+    let n = s.run.plan.nodes[end].clone()
+    if n.spec.id != "EndLoop" { fail problem("loop_boundary") }
+    let count = s.iterations.get_cloned(end) ?? 0
+    if count + 1 >= s.settings.max_iterations { fail problem("iteration_limit") }
+    let start: Option<bloody.graph.NodeIndex> = .None
+    for input in n.inputs {
+        if linked(input) is .Some(o) {
+            if s.run.plan.nodes[o.node.to_u64()].spec.id == "StartLoop" { start = .Some(o.node) }
+        }
+    }
+    let .Some(first) = start else { fail problem("loop_boundary") }
+    // Validation forbids escape edges. Reset only descendants up to this end.
+    let body: Set<u64> = []
+    let _ = body.insert(first.to_u64())
+    let changed = true
+    while changed {
+        changed = false
+        for j in 0..s.run.plan.nodes.len() {
+            if body.contains(j) { continue }
+            for binding in s.run.plan.nodes[j].inputs {
+                if linked(binding) is .Some(o) {
+                    let dep = o.node.to_u64()
+                    if dep != end && body.contains(dep) {
+                        let _ = body.insert(j)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for j in 0..s.run.plan.nodes.len() {
+        if !body.contains(j) { continue }
+        let _ = s.run.completed.remove(j)
+        let _ = s.run.promoted.remove(j)
+        let _ = s.frames.remove(j)
+        let eager: Vec<bloody.graph.NodeIndex> = []
+        for k in 0..s.run.plan.nodes[j].inputs.len() {
+            if s.run.plan.nodes[j].inputs[k] is .Link(o) && !s.run.plan.nodes[j].spec.inputs[k].lazy {
+                eager.push(o.node)
+            }
+        }
+        s.run.plan.nodes[j].eager = move eager
+        s.iterations.insert(j, count + 1)
+    }
+    s.run.complete(first, carry)?
+    s.frontier = frontier(s.run)
+}
+
+fn dispatch_call(mut s: Scheduler, index: bloody.graph.NodeIndex, move frame: Frame)
+    needs { NodeRunner } fails { bloody.graph.Error } {
+    let i = index.to_u64()
+    let k = frame.results.len()
+    let values: Vec<Vec<bloody.graph.RuntimeValue>> = []
+    let prefix = ""
+    if frame.calls[k].blocker is .None {
+        let call = invocation(s, i, frame.calls, k)
+        match NodeRunner.execute_node(call)? {
+            .Outputs { values: slots, ui } => {
+                values = slots.clone()
+                if !(ui is .Null) { frame.ui.push(ui.clone()) }
+            }
+            .Expand { fragment, ui } => {
+                if fragment.parent != s.current || fragment.call_index != call.call_index ||
+                    fragment.graph_index != call.iteration { fail problem("invalid_expansion") }
+                s.run.expand(fragment, s.registry, s.settings.limits)?
+                s.frontier = frontier(s.run)
+                prefix = fragment.id("")
+                if !(ui is .Null) { frame.ui.push(ui.clone()) }
+            }
+            .Blocked(b) => {
+                frame.calls[k].blocker = .Some(b.clone())
+                frame.key = .None
+                if b.message is .Some(msg) {
+                    s.events.push(Event { kind: "execution_error", id: s.current.clone(),
+                        message: "ExecutionBlocked: $msg" })
+                }
+            }
+            .Repeat(carry) => {
+                if frame.calls.len() != 1 { fail problem("mapped_loop_boundary") }
+                repeat_loop(mut s, i, carry)?
+                return
+            }
+        }
+    }
+    frame.results.push(move values)
+    frame.prefixes.push(move prefix)
+    s.frames.insert(i, move frame)
+}
+
+fn join_frame(mut s: Scheduler, index: bloody.graph.NodeIndex, move frame: Frame) fails { bloody.graph.Error } {
+    let i = index.to_u64()
+    let lists: Vec<bool> = []
+    for output in s.run.plan.nodes[i].spec.outputs { lists.push(output.is_list) }
+    for k in 0..frame.prefixes.len() {
+        if !frame.prefixes[k].is_empty() {
+            frame.results[k] = s.run.expanded_outputs(frame.prefixes[k])?
+        }
+    }
+    let values = bloody.graph.collect_outputs(frame.calls, frame.results, lists)?
+    s.run.complete(index, values)?
+    if frame.key is .Some(key) {
+        let entry = ResultEntry { values: values.clone(), ui: frame.ui.clone(),
+            selected: s.run.promoted.get_cloned(i) ?? [],
+            per_run: s.run.plan.nodes[i].spec.cache_policy == .PerRun }
+        for slot in values {
+            for item in slot {
+                if item is .OpaqueHandle { .. } { entry.tier = .Device }
+                if item is .Blocker(_) { entry.per_run = true }
+            }
+        }
+        s.local.insert(key.digest.clone(), move entry)
+        s.writes.push(key.clone())
+    }
+    s.events.push(Event { kind: "executed", id: s.current.clone(), ui: frame.ui.clone() })
+}
+
+fn advance(mut s: Scheduler, mut cache: Cache) needs { NodeRunner } fails { bloody.graph.Error } {
+    let .Some(index) = next_ready(mut s.frontier)? else {
+        for key in s.writes {
+            if s.local.get_view(key.digest) is .Some(entry) { cache.publish(key, entry) }
+        }
+        prune_classic(mut cache, s.used)
+        s.status = .Completed
+        s.events.push(Event { kind: "execution_success" })
+        return
+    }
+    let i = index.to_u64()
+    s.current = s.run.plan.nodes[i].source.external_id.clone()
+    if s.frames.remove(i) is .Some(frame) {
+        if frame.results.len() < frame.calls.len() {
+            dispatch_call(mut s, index, frame.clone())?
+        } else {
+            join_frame(mut s, index, frame.clone())?
+        }
+    } else {
+        prepare(mut s, mut cache, index)?
+    }
+    if s.run.completed.contains(i) { release_users(mut s.frontier, index) }
+}
+
+/// One cooperative turn. The owner samples the live job token between calls
+/// and again before publishing a completed frame or committing shared entries.
+pub fn Scheduler.step(mut s: Scheduler, mut cache: Cache, token: CancelToken) -> bool needs { NodeRunner } {
+    if s.status == .Pending {
+        s.status = .InProgress
+        s.frontier = frontier(s.run)
+        s.events.push(Event { kind: "execution_start" })
+    }
+    if s.status != .InProgress { return false }
+    if !token.accepts(s.generation) {
+        s.status = .Cancelled
+        s.events.push(Event { kind: "execution_interrupted", id: s.current.clone() })
+    } else {
+        let result = try advance(mut s, mut cache)
+        if result is .Err(e) {
+            s.status = .Failed
+            s.events.push(Event { kind: "execution_error", id: s.current.clone(), message: e.code.clone() })
+        }
+    }
+    s.status == .InProgress
+}
+
+/// Drive a dequeued job using its live token. Keep the same scheduler across
+/// turns so that an interrupt between dispatch and join invalidates the result.
+pub fn PromptQueue.tick(mut q: PromptQueue, row: u64, mut s: Scheduler, mut cache: Cache)
+    -> bool needs { NodeRunner } {
+    if row >= q.rows.len() { return false }
+    let job = q.rows[row].clone()
+    if job.status != .InProgress && job.status != .Cancelled { return false }
+    if s.status == .Pending { s.generation = row }
+    if s.generation != row { return false }
+    if s.step(mut cache, job.token) { return true }
+    let _ = q.finish(row, s.generation, s.status == .Completed)
+    false
+}
