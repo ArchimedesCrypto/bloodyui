@@ -1,0 +1,303 @@
+namespace bloody.models
+
+@derive(Copy, Eq)
+pub enum ModernFamily { Flux, Sd3, T5, Wan, ControlNet, Rrdb }
+
+/// Offsets and strides are in bytes. Fused Flux linear2 has two column
+/// ranges, so a logical weight need not be contiguous.
+pub struct ModernTensor {
+    pub dtype: bloody.core.DType
+    pub shape: Vec<u64>
+    priv index: u64
+    priv offset: u64
+    priv stride: u64
+    priv row_bytes: u64
+    priv swap_halves: bool = false
+}
+
+pub linear struct ModernCheckpoint {
+    priv file: bloody.weights.SafetensorsFile
+    priv entries: Map<str, ModernTensor>
+}
+
+priv fn modern_key(family: ModernFamily, key: str) -> str fails { bloody.tensor.engine.Error } {
+    let k = key.clone()
+    for prefix in ["model.diffusion_model.", "diffusion_model.", "control_model.", "text_encoders.t5xxl.transformer.", "transformer."] {
+        if k.starts_with(prefix) { k = k[prefix.len()..k.len()].clone() }
+    }
+    if family == .ControlNet {
+        if k.starts_with("zero_convs.") {
+            let parts = k.split(".")
+            if parts.len() != 4 || parts[2] != "0" { fail .InvalidValue }
+            let i = std.num.parse_u64(parts[1]) ?? fail .InvalidValue
+            return "controlnet_down_blocks.$i.${parts[3]}"
+        }
+        if k.starts_with("input_hint_block.") {
+            let parts = k.split(".")
+            if parts.len() != 3 { fail .InvalidValue }
+            let i = std.num.parse_u64(parts[1]) ?? fail .InvalidValue
+            if i > 14 || i % 2 != 0 { fail .InvalidValue }
+            let part = if i == 0 { "conv_in" } else if i == 14 { "conv_out" } else { "blocks.${i / 2 - 1}" }
+            return "controlnet_cond_embedding.$part.${parts[2]}"
+        }
+        return unet_key(k.replace("middle_block_out.0.", "controlnet_mid_block."))?
+    }
+    if family == .T5 { return k.replace("encoder.embed_tokens.", "shared.") }
+    if family == .Rrdb { return k }
+    if family == .Wan {
+        if k == "scale_shift_table" { return "head.modulation" }
+        return k.replace("condition_embedder.text_embedder.linear_1.", "text_embedding.0.")
+            .replace("condition_embedder.text_embedder.linear_2.", "text_embedding.2.")
+            .replace("condition_embedder.time_embedder.", "time_embedding.")
+            .replace("condition_embedder.time_proj.", "time_projection.1.")
+            .replace(".scale_shift_table", ".modulation")
+            .replace("time_embedding.0.", "time_embedding.linear_1.").replace("time_embedding.2.", "time_embedding.linear_2.")
+            .replace(".attn1.", ".self_attn.").replace(".attn2.", ".cross_attn.")
+            .replace(".cross_attn.norm_q.", ".cross_attn.q_norm.").replace(".cross_attn.norm_k.", ".cross_attn.k_norm.")
+            .replace(".self_attn.to_out.0.", ".self_attn.o.").replace(".self_attn.to_", ".self_attn.")
+            .replace(".self_attn.norm_q.", ".self_attn.q_norm.").replace(".self_attn.norm_k.", ".self_attn.k_norm.")
+            .replace(".cross_attn.q.", ".cross_attn.to_q.").replace(".cross_attn.k.", ".cross_attn.to_k.")
+            .replace(".cross_attn.v.", ".cross_attn.to_v.").replace(".cross_attn.o.", ".cross_attn.to_out.0.")
+            .replace(".norm3.", ".norm.").replace(".ffn.net.0.proj.", ".ffn.0.").replace(".ffn.net.2.", ".ffn.2.")
+            .replace("head.head.", "final.proj.").replace("proj_out.", "final.proj.")
+    }
+    let flux_model = family == .Flux
+    if k.starts_with("single_transformer_blocks.") {
+        k = k.replace("single_transformer_blocks.", "single_blocks.").replace(".norm.linear.", ".mods.")
+            .replace(".proj_mlp.", ".ff.0.").replace(".proj_out.", ".linear2.")
+    }
+    if k.starts_with("transformer_blocks.") {
+        k = k.replace("transformer_blocks.", if flux_model { "double_blocks." } else { "joint_blocks." })
+            .replace(".norm1.linear.", ".img.mods.").replace(".norm1_context.linear.", ".txt.mods.")
+            .replace(".attn.to_out.0.", ".img.out.").replace(".attn.to_add_out.", ".txt.out.")
+            .replace(".attn.norm_added_q.", ".txt.q_norm.").replace(".attn.norm_added_k.", ".txt.k_norm.")
+            .replace(".attn.norm_q.", ".img.q_norm.").replace(".attn.norm_k.", ".img.k_norm.")
+            .replace(".attn.to_", ".img.").replace(".attn.add_q_proj.", ".txt.q.")
+            .replace(".attn.add_k_proj.", ".txt.k.").replace(".attn.add_v_proj.", ".txt.v.")
+            .replace(".ff_context.", ".txt.mlp.").replace(".ff.", ".img.mlp.")
+            .replace(".mlp.net.0.proj.", ".ff.0.").replace(".mlp.net.2.", ".ff.2.")
+    }
+    if k.starts_with("proj_out.") { k = k.replace("proj_out.", "final.proj.") }
+    if k.starts_with("context_embedder.weight") || k == "context_embedder.bias" {
+        k = k.replace("context_embedder.", if flux_model { "txt_in." } else { "context_embedder.0." })
+    }
+    k.replace("x_embedder.proj.", "x_embedder.").replace("pos_embed.proj.", "x_embedder.")
+        .replace("x_embedder.", if flux_model { "img_in." } else { "x_embedder." })
+        .replace("time_text_embed.timestep_embedder.", if flux_model { "time_in." } else { "t_embedder." })
+        .replace("time_text_embed.text_embedder.", if flux_model { "vector_in." } else { "y_embedder." })
+        .replace("time_text_embed.guidance_embedder.", "guidance_in.")
+        .replace(".in_layer.", ".linear_1.").replace(".out_layer.", ".linear_2.")
+        .replace("_embedder.mlp.0.", "_embedder.linear_1.").replace("_embedder.mlp.2.", "_embedder.linear_2.")
+        .replace(".img_mod.lin.", ".img.mods.").replace(".txt_mod.lin.", ".txt.mods.")
+        .replace(".modulation.lin.", ".mods.").replace(".img_attn.", ".img.attn.").replace(".txt_attn.", ".txt.attn.")
+        .replace(".img_mlp.", ".img.ff.").replace(".txt_mlp.", ".txt.ff.")
+        .replace(".x_block.", ".img.").replace(".context_block.", ".txt.")
+        .replace(".adaLN_modulation.1.", ".mods.").replace(".mlp.fc1.", ".ff.0.").replace(".mlp.fc2.", ".ff.2.")
+        .replace(".attn.qkv.", ".qkv.").replace(".attn.proj.", ".out.")
+        .replace(".attn.norm.", ".norm.").replace(".norm.query_norm.scale", ".q_norm.weight")
+        .replace(".norm.key_norm.scale", ".k_norm.weight").replace(".attn.ln_q.", ".q_norm.").replace(".attn.ln_k.", ".k_norm.")
+        .replace(".attn.to_", ".").replace(".attn.norm_q.", ".q_norm.").replace(".attn.norm_k.", ".k_norm.")
+        .replace("final_layer.linear.", "final.proj.").replace("final_layer.mods.", "final.mods.").replace("norm_out.linear.", "final.mods.")
+}
+
+priv fn register_tensor(mut entries: Map<str, ModernTensor>, key: str, move t: ModernTensor) fails { bloody.tensor.engine.Error } {
+    if entries.get_view(key) is .Some(_) { fail .InvalidValue }
+    entries.insert(move key.clone(), move t)
+}
+
+pub fn ModernCheckpoint.open(path: str, family: ModernFamily) -> ModernCheckpoint needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let file = bloody.weights.SafetensorsFile.open(path) ?? fail .InvalidValue
+    errdefer bloody.weights.SafetensorsFile.close_quiet(move file)
+    let h = file.index()
+    let entries: Map<str, ModernTensor> = []
+    let total: u64 = 0
+    for i in 0..h.tensors.len() {
+        let t = h.tensors[i]
+        total += t.data_end - t.data_start
+        let k = modern_key(family, t.name)?
+        if !(t.dtype is .F32 | .F16 | .BF16 | .F8E4M3FN) { fail .InvalidValue }
+        let size = t.dtype.dense_byte_size() ?? fail .InvalidValue
+        let shape = t.shape.clone()
+        if shape.is_empty() || t.data_end == t.data_start { fail .InvalidShape }
+        let stride = (t.data_end - t.data_start) / shape[0]
+        if (k == "x_embedder.weight" && shape.len() == 4) || (k == "patch_embedding.weight" && shape.len() == 5) {
+            shape = [shape[0], stride / size]
+        }
+        if family == .Wan && k.ends_with(".modulation") && shape.len() == 2 { shape = [1,shape[0],shape[1]] }
+        let view = ModernTensor { index: i, dtype: t.dtype, shape, offset: 0, stride, row_bytes: stride }
+        // Diffusers AdaLayerNormContinuous stores scale then shift.
+        if t.name.contains("norm_out.linear.") && k.starts_with("final.mods.") {
+            if view.shape[0] % 2 != 0 { fail .InvalidShape }
+            view.swap_halves = true
+        }
+        let single = k.starts_with("single_blocks.")
+        if k.contains(".qkv.") || (single && k.contains(".linear1.")) {
+            let fused = k.contains(".linear1.")
+            let count: u64 = if fused { 7 } else { 3 }
+            let d = view.shape[0] / count
+            if d == 0 || view.shape[0] % count != 0 || (k.ends_with(".weight") && view.shape != [count*d, d]) ||
+                (k.ends_with(".bias") && view.shape.len() != 1) { fail .InvalidShape }
+            let base = k.replace(".linear1.", ".qkv.")
+            for part in ["q", "k", "v", "ff.0"] {
+                if part == "ff.0" && !fused { break }
+                view.shape[0] = if part == "ff.0" { 4*d } else { d }
+                register_tensor(mut entries, base.replace(".qkv.", ".$part."), view.clone())?
+                view.offset += view.shape[0] * stride
+            }
+        } else if single && k.ends_with(".linear2.weight") {
+            let d = view.shape[0]
+            if view.shape.len() != 2 || view.shape[1] % 5 != 0 || view.shape[1] / 5 != d { fail .InvalidShape }
+            view.shape[1] = d
+            view.row_bytes = d * size
+            register_tensor(mut entries, k.replace(".linear2.", ".out."), view.clone())?
+            view.offset = d * size
+            view.row_bytes *= 4
+            view.shape[1] *= 4
+            register_tensor(mut entries, k.replace(".linear2.", ".ff.2."), move view)?
+        } else {
+            register_tensor(mut entries, k.replace(".linear2.bias", ".ff.2.bias"), move view)?
+        }
+    }
+    if total != h.data_len { fail .InvalidValue }
+    let anchor = match family {
+        .Flux => "img_in.weight"
+        .Sd3 => "x_embedder.weight"
+        .Wan => "patch_embedding.weight"
+        .T5 => "shared.weight"
+        .ControlNet => "controlnet_cond_embedding.conv_in.weight"
+        .Rrdb => "conv_first.weight"
+    }
+    let root = entries.get_view(anchor) ?? fail .InvalidValue
+    let rank: u64 = if family is .Rrdb | .ControlNet { 4 } else { 2 }
+    if root.shape.len() != rank { fail .InvalidShape }
+    let d = root.shape[0]
+    if family is .Flux | .Sd3 | .Wan {
+        let out = entries.get_view("final.proj.weight") ?? fail .InvalidValue
+        if out.shape.len() != 2 || out.shape[1] != d { fail .InvalidShape }
+        let first = match family {
+            .Flux => "double_blocks.0.img.q.weight"
+            .Sd3 => "joint_blocks.0.img.q.weight"
+            _ => "blocks.0.self_attn.q.weight"
+        }
+        let q = entries.get_view(first) ?? fail .InvalidValue
+        if q.shape != [d,d] { fail .InvalidShape }
+    } else if family == .T5 {
+        let norm = entries.get_view("encoder.final_layer_norm.weight") ?? fail .InvalidValue
+        let q = entries.get_view("encoder.block.0.layer.0.SelfAttention.q.weight") ?? fail .InvalidValue
+        if norm.shape != [root.shape[1]] || q.shape.len() != 2 || q.shape[1] != root.shape[1] { fail .InvalidShape }
+    } else if family == .ControlNet {
+        let mid = entries.get_view("controlnet_mid_block.weight") ?? fail .InvalidValue
+        if mid.shape.len() != 4 || mid.shape[0] != mid.shape[1] || mid.shape[2] != 1 || mid.shape[3] != 1 { fail .InvalidShape }
+    } else {
+        let out = entries.get_view("conv_last.weight") ?? fail .InvalidValue
+        if out.shape != [3,d,3,3] { fail .InvalidShape }
+    }
+    for name in entries.keys() {
+        if name.ends_with(".bias") {
+            let stem = name[0..(name.len()-5)].clone()
+            if entries.get_view("$stem.weight") is .Some(weight) {
+                let bias = entries.get_view(name) ?? fail .InvalidValue
+                if bias.shape != [weight.shape[0]] { fail .InvalidShape }
+            }
+        }
+    }
+    ModernCheckpoint { file, entries }
+}
+
+pub fn ModernCheckpoint.close(move c: ModernCheckpoint) {
+    let ModernCheckpoint { file, .. } = move c
+    bloody.weights.SafetensorsFile.close_quiet(move file)
+}
+
+pub fn ModernCheckpoint.tensor(c: ModernCheckpoint, name: str, expected: [u64]) -> ModernTensor fails { bloody.tensor.engine.Error } {
+    let t = c.entries.get(name) ?? fail .InvalidValue
+    if t.shape != expected.to_vec() { fail .InvalidShape }
+    t
+}
+
+/// Borrow a contiguous logical tensor, including slices of fused QKV.
+pub fn ModernCheckpoint.bytes(c: ModernCheckpoint, name: str) -> [u8] from { c } fails { bloody.tensor.engine.Error } {
+    let t = c.entries.get_view(name) ?? fail .InvalidValue
+    if t.stride != t.row_bytes || t.swap_halves { fail .InvalidShape }
+    let bytes = c.file.tensor_bytes(t.index) ?? fail .InvalidValue
+    bytes[t.offset..(t.offset + t.shape[0]*t.row_bytes)]
+}
+
+/// A borrowed row also works for strided slices of fused projections.
+pub fn ModernCheckpoint.row(c: ModernCheckpoint, name: str, i: u64) -> [u8] from { c } fails { bloody.tensor.engine.Error } {
+    let t = c.entries.get_view(name) ?? fail .InvalidValue
+    if i >= t.shape[0] { fail .OutOfBounds }
+    let row = if t.swap_halves { (i+t.shape[0]/2) % t.shape[0] } else { i }
+    let start = t.offset + row * t.stride
+    let bytes = c.file.tensor_bytes(t.index) ?? fail .InvalidValue
+    bytes[start..(start + t.row_bytes)]
+}
+
+pub fn ModernCheckpoint.decode(c: ModernCheckpoint, name: str) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let t = c.entries.get(name) ?? fail .InvalidValue
+    let size = t.dtype.dense_byte_size() ?? fail .InvalidValue
+    let data: Vec<f32> = Vec.with_capacity(t.shape[0]*(t.row_bytes/size))
+    for i in 0..t.shape[0] {
+        let bytes = c.row(name, i)?
+        for j in 0..(bytes.len() / size) {
+            let k = j * size
+            if size == 1 { data.push(bloody.weights.fp8_e4m3fn_to_f32(bytes[k])) }
+            else {
+                let lo = bytes[k].to_u16() | (bytes[k+1].to_u16() << 8)
+                if size == 4 { data.push(std.f32.from_bits(lo.to_u32() | (bytes[k+2].to_u32() << 16) | (bytes[k+3].to_u32() << 24))) }
+                else if t.dtype == .F16 { data.push(bloody.tensor.engine.f16_to_f32(lo)) }
+                else { data.push(bloody.tensor.engine.bf16_to_f32(lo)) }
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new(t.shape.clone(), move data)?
+}
+
+pub fn ModernCheckpoint.weights(c: ModernCheckpoint) -> Weights fails { bloody.tensor.engine.Error } {
+    let p = Weights.new()
+    for name in c.entries.keys() { p.tensors.insert(move name.clone(), c.decode(name)?) }
+    p
+}
+
+// Wan 2.1 text-to-video uses a shared time projection, learned per-block
+// offsets and full-width QK normalization before splitting into heads.
+priv fn wan_attention(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, context: bloody.tensor.engine.HostTensor,
+    c: DitConfig, grid: Option<Grid>) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = c.width
+    let cross = name.ends_with("cross_attn")
+    let prefix = if cross { "$name.to_" } else { "$name." }
+    let q = rms(p,"$name.q_norm",linear_layer(p,"${prefix}q",x,d,true)?)?
+    let k = rms(p,"$name.k_norm",linear_layer(p,"${prefix}k",context,d,true)?)?
+    let v = linear_layer(p,"${prefix}v",context,d,true)?
+    let a = attend(Qkv { q,k,v },c,grid,true)?
+    linear_layer(p,if cross { "$name.to_out.0" } else { "$name.o" },a,d,true)?
+}
+
+pub fn wan_checkpoint(p: Weights, c: DitConfig, x: bloody.tensor.engine.HostTensor, text: bloody.tensor.engine.HostTensor,
+    t: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let grid = patch_grid(s,c)?
+    let d = c.width
+    if dims(text).len() != 3 || dims(text)[0] != s[0] { fail .InvalidShape }
+    let h = linear_layer(p,"patch_embedding",patches(x,s,c,false)?,d,true)?
+    let ctx = linear_layer(p,"text_embedding.0",text,d,true)?
+    ctx = linear_layer(p,"text_embedding.2",bloody.tensor.engine.gelu_tanh(ctx),d,true)?
+    let cond = dit_time(p,"time_embedding",t,d)?
+    let base = modulation(p,"time_projection.1",cond,6)?
+    for i in 0..c.layers {
+        let name = "blocks.$i"
+        let mods = bloody.tensor.engine.add(base,parameter(p,"$name.modulation",[1,6,d])?)?
+        let z = adaptive(h,mods,0)?
+        h = gated(h,wan_attention(p,"$name.self_attn",z,z,c,.Some(grid))?,mods,2)?
+        let cross = norm(p,"$name.norm",h,0,1e-6)?
+        h = bloody.tensor.engine.add(h,wan_attention(p,"$name.cross_attn",cross,ctx,c,.None)?)?
+        let ff = p.tensors.get_view("$name.ffn.0.weight") ?? fail .InvalidValue
+        let shape = ff.descriptor().shape
+        if shape.len() != 2 { fail .InvalidShape }
+        let y = linear_layer(p,"$name.ffn.0",adaptive(h,mods,3)?,shape[0],true)?
+        h = gated(h,linear_layer(p,"$name.ffn.2",bloody.tensor.engine.gelu_tanh(y),d,true)?,mods,5)?
+    }
+    let final = bloody.tensor.engine.add(parameter(p,"head.modulation",[1,2,d])?,reshape(cond,[1,1,d])?)?
+    let tokens = linear_layer(p,"final.proj",adaptive(h,final,0)?,s[1]*c.temporal*c.patch*c.patch,true)?
+    patches(tokens,s,c,true)?
+}

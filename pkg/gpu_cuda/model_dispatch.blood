@@ -1,0 +1,378 @@
+namespace bloody.gpu_cuda
+
+/// One sample. DiT inputs are [text, image], T5 inputs are token-major,
+/// UNet inputs are NCHW. All projections use checkpoint [out,in] layout.
+pub struct BlockShape {
+    pub width: u64
+    pub heads: u64
+    pub frames: u64 = 1
+    pub height: u64 = 1
+    pub cols: u64
+    pub text: u64 = 0
+    pub context: u64 = 0
+    pub groups: u64 = 1
+    pub ff: u64
+    pub silu: bool = false
+    pub time_width: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum BlockKind { Flux, Sd3, T5, Unet }
+
+/// Own all leases together. Setup and input upload precede dispatch. Only
+/// download synchronizes the result. Scratch is reused on the same stream.
+pub linear struct ModelDevice {
+    priv p: CudaModule
+    priv a: CudaModule
+    priv s: CudaStream
+    priv buf: Vec<CudaBuffer>
+    priv names: Map<str, u64>
+    priv c: BlockShape
+    priv kind: BlockKind
+}
+
+pub fn ModelDevice.close(move g: ModelDevice) needs { CudaSys } {
+    let ModelDevice { p, a, s, buf, .. } = move g
+    for b in move buf { CudaBuffer.free(move b) }
+    CudaStream.close(move s)
+    CudaModule.unload(move a)
+    CudaModule.unload(move p)
+}
+
+priv fn ModelDevice.id(g: ModelDevice, name: str) -> u64 fails { bloody.gpu_hal.ComputeError } {
+    g.names.get(name) ?? fail .InvalidBinding
+}
+
+priv fn ModelDevice.reserve(mut g: ModelDevice, name: str, count: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if g.names.get_view(name) is .Some(_) { fail .InvalidBinding }
+    let b = CudaBuffer.alloc(extent([count])? * 4)?
+    g.names.insert(move name.clone(), g.buf.len())
+    g.buf.push(move b)
+}
+
+/// Bind or replace a named FP32 weight/input. Names beginning with # are private.
+pub fn ModelDevice.bind(mut g: ModelDevice, name: str, data: [u8]) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if name.starts_with("#") || data.len() % 4 != 0 { fail .InvalidBinding }
+    if !(g.names.get_view(name) is .Some(_)) { g.reserve(name, data.len()/4)? }
+    let i = g.id(name)?
+    if g.buf[i].bytes != data.len() { fail .InvalidShape }
+    g.buf[i].upload(data, g.s)?
+}
+
+pub fn ModelDevice.download(g: ModelDevice, mut data: [u8]) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let i = g.id("#out")?
+    if g.buf[i].bytes != data.len() { fail .InvalidShape }
+    g.buf[i].download(mut data, g.s)?
+}
+
+// Gather indices transpose [rows,cols,inner] without touching activations on host.
+priv fn permutation(mut g: ModelDevice, name: str, rows: u64, cols: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let ids = std.bytes.Bytes.new()
+    for j in 0..cols {
+        for i in 0..rows { ids.push_u32_le((i*cols+j).to_u32()) }
+    }
+    g.reserve(name, rows*cols)?
+    g.buf[g.id(name)?].upload(std.bytes.Bytes.into_vec(move ids), g.s)?
+}
+
+pub fn ModelDevice.open(kind: BlockKind, c: BlockShape, ptx0: [u8], ptx1: [u8]) -> ModelDevice needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let d = c.width
+    let n = extent([c.frames, c.height, c.cols])?
+    if c.frames > 1 && kind != .Flux { fail .InvalidShape }
+    if c.text > 2147483647 || c.heads == 0 || d % c.heads != 0 || d/c.heads > 256 { fail .InvalidShape }
+    let joint = kind is .Flux | .Sd3
+    if kind == .Flux && (d/c.heads < (if c.frames > 1 { 6 } else { 4 }) || d/c.heads % 2 != 0) { fail .InvalidShape }
+    if kind != .T5 && c.text == 0 { fail .InvalidShape }
+    let rows = if joint { n+c.text } else { n }
+    let size = extent([rows, d])?
+    let kv = if kind == .Unet && c.text > n { extent([c.text, d])? } else { size }
+    let hidden = extent([rows, c.ff])?
+    let p = CudaModule.load_ptx(ptx0)?
+    let a = CudaModule.load_ptx(ptx1) catch {
+        e => {
+            CudaModule.unload(move p)
+            fail e
+        }
+    }
+    let s = CudaStream.open() catch {
+        e => {
+            CudaModule.unload(move a)
+            CudaModule.unload(move p)
+            fail e
+        }
+    }
+    let g = ModelDevice { p, a, s, kind, c: c.clone(), buf: Vec.new_linear<CudaBuffer>(), names: Map.new() }
+    errdefer ModelDevice.close(move g)
+    for name in ["#out", "#norm", "#joined", "#branch", "#attn", "#q"] { g.reserve(name, size)? }
+    for name in ["#k", "#v", "#tmp"] { g.reserve(name, kv)? }
+    g.reserve("#ff", hidden)?
+    if !joint { g.reserve("#gate", hidden)? }
+    permutation(mut g, "#split", rows, c.heads)?
+    permutation(mut g, "#merge", c.heads, rows)?
+    if joint {
+        g.reserve("#cond", d)?
+        g.reserve("#mods", 3*d)?
+        g.reserve("#unit", d)?
+        let unit = std.bytes.Bytes.new()
+        for _ in 0..d { unit.push_u32_le(0x3f800000) }
+        g.buf[g.id("#unit")?].upload(std.bytes.Bytes.into_vec(move unit), g.s)?
+        let zeros: Vec<u8> = Vec.filled(rows*4, 0u8)
+        g.reserve("#repeat", rows)?
+        g.buf[g.id("#repeat")?].upload(zeros, g.s)?
+        for stream in ["img", "txt"] {
+            g.reserve("#$stream.mods", 6*d)?
+            g.reserve("#$stream.h", if stream == "txt" { c.text*d } else { n*d })?
+        }
+    }
+    if kind == .Unet {
+        let _ = extent([c.text, c.context])?
+        g.reserve("#time", c.time_width)?
+        g.reserve("#res", size)?
+        permutation(mut g, "#cross", c.text, c.heads)?
+        permutation(mut g, "#sequence", d, n)?
+        permutation(mut g, "#image", n, d)?
+    }
+    g
+}
+
+// Private scoped subspans never escape the call or free the parent allocation.
+priv fn span_view(b: CudaBuffer, offset: u64, count: u64) -> CudaBuffer fails { bloody.gpu_hal.ComputeError } {
+    if offset > b.bytes/4 || count > b.bytes/4-offset { fail .InvalidShape }
+    CudaBuffer { dptr: b.dptr + 4*offset, bytes: 4*count }
+}
+
+priv fn end_view(move b: CudaBuffer) {
+    let CudaBuffer { dptr: _, bytes: _ } = move b
+}
+
+priv fn project(g: ModelDevice, name: str, x: CudaBuffer, y: CudaBuffer, rows: u64, inner: u64, cols: u64, bias: bool) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let w = g.id("$name.weight")?
+    let b = if bias { g.id("$name.bias")? } else { w }
+    if g.buf[w].bytes/4 != extent([cols, inner])? || (bias && g.buf[b].bytes/4 != cols) { fail .InvalidShape }
+    g.p.matmul_tiled_f32(g.s, x, g.buf[w], g.buf[b], y, rows, cols, inner, GemmOptions { use_bias: bias, transpose_b: true })?
+}
+
+priv fn split_device(g: ModelDevice, x: CudaBuffer, rows: u64, ids: str) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let h = g.c.heads
+    g.p.embedding_gather_f32(g.s, x, g.buf[g.id(ids)?], g.buf[g.id("#tmp")?], rows*h, rows*h, g.c.width/h)?
+    g.p.scale_f32(g.s, g.buf[g.id("#tmp")?], x, rows*g.c.width, 1.0)?
+}
+
+// T5 position bias is per head. Each Flash launch takes one dense Q x K bias.
+priv fn flash_device(g: ModelDevice, n: u64, keys: u64, cross: bool) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let h = g.c.heads
+    let d = g.c.width/h
+    let ids = if cross { "#cross" } else { "#split" }
+    split_device(g, g.buf[g.id("#q")?], n, "#split")?
+    split_device(g, g.buf[g.id("#k")?], keys, ids)?
+    split_device(g, g.buf[g.id("#v")?], keys, ids)?
+    if g.kind == .Flux {
+        for name in ["#q", "#k"] {
+            for i in 0..h {
+                let x = span_view(g.buf[g.id(name)?], (i*n+g.c.text)*d, (n-g.c.text)*d)?
+                defer end_view(move x)
+                if g.c.frames == 1 {
+                    g.a.rope_2d_f32(g.s, x, x, 1, g.c.height, g.c.cols, d/2, d/4)?
+                } else {
+                    let spatial = d/6
+                    g.a.rope_3d_f32(g.s, x, x, 1, g.c.frames, g.c.height, g.c.cols, d/2, d/2-2*spatial, spatial)?
+                }
+            }
+        }
+    }
+    if g.kind == .T5 {
+        let count = extent([n, n, h])?
+        require_span(g.buf[g.id("position_bias")?], count, 4)?
+        g.p.scale_f32(g.s, g.buf[g.id("#q")?], g.buf[g.id("#q")?], n*h*d, std.f32.sqrt(d.to_f32()))?
+        for i in 0..h {
+            let q = span_view(g.buf[g.id("#q")?], i*n*d, n*d)?
+            defer end_view(move q)
+            let k = span_view(g.buf[g.id("#k")?], i*n*d, n*d)?
+            defer end_view(move k)
+            let v = span_view(g.buf[g.id("#v")?], i*n*d, n*d)?
+            defer end_view(move v)
+            let bias = span_view(g.buf[g.id("position_bias")?], i*n*n, n*n)?
+            defer end_view(move bias)
+            let out = span_view(g.buf[g.id("#attn")?], i*n*d, n*d)?
+            defer end_view(move out)
+            g.a.flash_attn2_f32(g.s, q, k, v, bias, true, out,
+                FlashConfig { batch: 1, heads: 1, kv_heads: 1, queries: n, keys, depth: d })?
+        }
+    } else {
+        g.a.flash_attn2_f32(g.s, g.buf[g.id("#q")?], g.buf[g.id("#k")?], g.buf[g.id("#v")?], g.buf[g.id("#q")?], false, g.buf[g.id("#attn")?],
+            FlashConfig { batch: 1, heads: h, kv_heads: h, queries: n, keys, depth: d })?
+    }
+    g.p.embedding_gather_f32(g.s, g.buf[g.id("#attn")?], g.buf[g.id("#merge")?], g.buf[g.id("#joined")?], n*h, n*h, d)?
+}
+
+// P1 fuses a gate into AdaLN. DiT gates the projected branch instead,
+// so substitute ones here and broadcast the actual gate after projection.
+priv fn adaptive_device(g: ModelDevice, x: CudaBuffer, mods: CudaBuffer, rows: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let d = g.c.width
+    let unit = span_view(g.buf[g.id("#mods")?], 2*d, d)?
+    defer end_view(move unit)
+    g.p.scale_f32(g.s, mods, g.buf[g.id("#mods")?], 2*d, 1.0)?
+    g.p.scale_f32(g.s, g.buf[g.id("#unit")?], unit, d, 1.0)?
+    g.a.adaln_modulate_f32(g.s, x, g.buf[g.id("#mods")?], g.buf[g.id("#norm")?], 1, rows, d, 1e-6)?
+}
+
+priv fn gated_device(g: ModelDevice, x: CudaBuffer, mods: CudaBuffer, out: CudaBuffer, rows: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let d = g.c.width
+    let gate = span_view(mods, 2*d, d)?
+    defer end_view(move gate)
+    g.p.embedding_gather_f32(g.s, gate, g.buf[g.id("#repeat")?], g.buf[g.id("#tmp")?], rows, 1, d)?
+    g.p.mul_f32(g.s, g.buf[g.id("#tmp")?], g.buf[g.id("#branch")?], g.buf[g.id("#branch")?], rows*d)?
+    g.p.add_f32(g.s, x, g.buf[g.id("#branch")?], out, rows*d)?
+}
+
+priv fn joint_device(g: ModelDevice) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let d = g.c.width
+    let n = g.c.frames*g.c.cols*g.c.height
+    let h = g.c.heads
+    let f = g.c.ff
+    g.p.silu_f32(g.s, g.buf[g.id("cond")?], g.buf[g.id("#cond")?], d)?
+    for stream in ["txt", "img"] {
+        let rows = if stream == "txt" { g.c.text } else { n }
+        let offset = if stream == "txt" { 0 } else { g.c.text*d }
+        let x = span_view(g.buf[g.id("x")?], offset, rows*d)?
+        defer end_view(move x)
+        project(g, "$stream.mods", g.buf[g.id("#cond")?], g.buf[g.id("#$stream.mods")?], 1, d, 6*d, true)?
+        adaptive_device(g, x, g.buf[g.id("#$stream.mods")?], rows)?
+        for part in ["q", "k", "v"] {
+            let y = span_view(g.buf[g.id("#$part")?], offset, rows*d)?
+            defer end_view(move y)
+            project(g, "$stream.$part", g.buf[g.id("#norm")?], y, rows, d, d, true)?
+            if part != "v" {
+                g.p.rms_norm_f32(g.s, y, g.buf[g.id("$stream.${part}_norm.weight")?], y, rows*h, d/h, 1e-6)?
+            }
+        }
+    }
+    flash_device(g, n+g.c.text, n+g.c.text, false)?
+    for stream in ["txt", "img"] {
+        let rows = if stream == "txt" { g.c.text } else { n }
+        let offset = if stream == "txt" { 0 } else { g.c.text*d }
+        let x = span_view(g.buf[g.id("x")?], offset, rows*d)?
+        defer end_view(move x)
+        let y = span_view(g.buf[g.id("#joined")?], offset, rows*d)?
+        defer end_view(move y)
+        let out = span_view(g.buf[g.id("#out")?], offset, rows*d)?
+        defer end_view(move out)
+        let mods = span_view(g.buf[g.id("#$stream.mods")?], 3*d, 3*d)?
+        defer end_view(move mods)
+        project(g, "$stream.out", y, g.buf[g.id("#branch")?], rows, d, d, true)?
+        gated_device(g, x, g.buf[g.id("#$stream.mods")?], g.buf[g.id("#$stream.h")?], rows)?
+        adaptive_device(g, g.buf[g.id("#$stream.h")?], mods, rows)?
+        project(g, "$stream.ff.0", g.buf[g.id("#norm")?], g.buf[g.id("#ff")?], rows, d, f, true)?
+        g.p.gelu_tanh_f32(g.s, g.buf[g.id("#ff")?], g.buf[g.id("#ff")?], rows*f)?
+        project(g, "$stream.ff.2", g.buf[g.id("#ff")?], g.buf[g.id("#branch")?], rows, f, d, true)?
+        gated_device(g, g.buf[g.id("#$stream.h")?], mods, out, rows)?
+    }
+}
+
+/// Bind x [text+image,d], cond [d], and canonical img.* and txt.* block weights.
+pub fn gpu_flux_dual_block(g: ModelDevice) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if g.kind != .Flux { fail .InvalidBinding }
+    joint_device(g)?
+}
+
+pub fn gpu_sd3_mmdit_block(g: ModelDevice) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if g.kind != .Sd3 { fail .InvalidBinding }
+    joint_device(g)?
+}
+
+/// Keys relative to encoder.block.N.layer. Bind position_bias [heads,n,n]
+/// expanded from the relative bucket table, and x [n,d].
+pub fn gpu_t5_encoder_block(g: ModelDevice) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if g.kind != .T5 { fail .InvalidBinding }
+    let d = g.c.width
+    let n = g.c.height*g.c.cols
+    let f = g.c.ff
+    g.p.rms_norm_f32(g.s, g.buf[g.id("x")?], g.buf[g.id("0.layer_norm.weight")?], g.buf[g.id("#norm")?], n, d, 1e-6)?
+    for part in ["q", "k", "v"] {
+        project(g, "0.SelfAttention.$part", g.buf[g.id("#norm")?], g.buf[g.id("#$part")?], n, d, d, false)?
+    }
+    flash_device(g, n, n, false)?
+    project(g, "0.SelfAttention.o", g.buf[g.id("#joined")?], g.buf[g.id("#branch")?], n, d, d, false)?
+    g.p.add_f32(g.s, g.buf[g.id("x")?], g.buf[g.id("#branch")?], g.buf[g.id("#out")?], n*d)?
+    g.p.rms_norm_f32(g.s, g.buf[g.id("#out")?], g.buf[g.id("1.layer_norm.weight")?], g.buf[g.id("#norm")?], n, d, 1e-6)?
+    project(g, "1.DenseReluDense.wi_0", g.buf[g.id("#norm")?], g.buf[g.id("#gate")?], n, d, f, false)?
+    project(g, "1.DenseReluDense.wi_1", g.buf[g.id("#norm")?], g.buf[g.id("#ff")?], n, d, f, false)?
+    if g.c.silu { g.p.silu_f32(g.s, g.buf[g.id("#gate")?], g.buf[g.id("#gate")?], n*f)? }
+    else { g.p.gelu_tanh_f32(g.s, g.buf[g.id("#gate")?], g.buf[g.id("#gate")?], n*f)? }
+    g.p.mul_f32(g.s, g.buf[g.id("#gate")?], g.buf[g.id("#ff")?], g.buf[g.id("#ff")?], n*f)?
+    project(g, "1.DenseReluDense.wo", g.buf[g.id("#ff")?], g.buf[g.id("#branch")?], n, f, d, false)?
+    g.p.add_f32(g.s, g.buf[g.id("#out")?], g.buf[g.id("#branch")?], g.buf[g.id("#out")?], n*d)?
+}
+
+priv fn image_norm(g: ModelDevice, name: str, x: CudaBuffer, eps: f32) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let c = g.c.clone()
+    g.p.group_norm_f32(g.s, x, g.buf[g.id("$name.weight")?], g.buf[g.id("$name.bias")?], g.buf[g.id("#norm")?],
+        1, c.width, c.height*c.cols, c.groups, eps)?
+}
+
+priv fn image_conv(g: ModelDevice, name: str, out: CudaBuffer) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let c = g.c.clone()
+    g.p.silu_f32(g.s, g.buf[g.id("#norm")?], g.buf[g.id("#norm")?], c.width*c.height*c.cols)?
+    g.p.conv2d_nchw_f32(g.s, g.buf[g.id("#norm")?], g.buf[g.id("$name.weight")?], g.buf[g.id("$name.bias")?], out,
+        Conv2d { batches: 1, inputs: c.width, outputs: c.width, height: c.height, width: c.cols,
+            kernel_h: 3, kernel_w: 3, stride: 1, padding: 1 }, true)?
+}
+
+/// Equal-channel ResNet and one BasicTransformerBlock. Bind x, time,
+/// context, res.* and spatial.* (transformer weights under spatial.transformer_blocks.0).
+pub fn gpu_unet_res_attn_block(g: ModelDevice) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    if g.kind != .Unet { fail .InvalidBinding }
+    let c = g.c.clone()
+    let d = c.width
+    let n = c.height*c.cols
+    let f = c.ff
+    image_norm(g, "res.norm1", g.buf[g.id("x")?], 1e-5)?
+    image_conv(g, "res.conv1", g.buf[g.id("#branch")?])?
+    g.p.silu_f32(g.s, g.buf[g.id("time")?], g.buf[g.id("#time")?], c.time_width)?
+    project(g, "res.time_emb_proj", g.buf[g.id("#time")?], g.buf[g.id("#tmp")?], 1, c.time_width, d, true)?
+    g.p.embedding_gather_f32(g.s, g.buf[g.id("#branch")?], g.buf[g.id("#sequence")?], g.buf[g.id("#joined")?], n*d, n*d, 1)?
+    g.p.add_bias_2d_f32(g.s, g.buf[g.id("#joined")?], g.buf[g.id("#tmp")?], g.buf[g.id("#joined")?], n, d)?
+    g.p.embedding_gather_f32(g.s, g.buf[g.id("#joined")?], g.buf[g.id("#image")?], g.buf[g.id("#branch")?], n*d, n*d, 1)?
+    image_norm(g, "res.norm2", g.buf[g.id("#branch")?], 1e-5)?
+    image_conv(g, "res.conv2", g.buf[g.id("#branch")?])?
+    g.p.add_f32(g.s, g.buf[g.id("x")?], g.buf[g.id("#branch")?], g.buf[g.id("#res")?], n*d)?
+    image_norm(g, "spatial.norm", g.buf[g.id("#res")?], 1e-6)?
+    g.p.embedding_gather_f32(g.s, g.buf[g.id("#norm")?], g.buf[g.id("#sequence")?], g.buf[g.id("#joined")?], n*d, n*d, 1)?
+    project(g, "spatial.proj_in", g.buf[g.id("#joined")?], g.buf[g.id("#out")?], n, d, d, true)?
+    let root = "spatial.transformer_blocks.0"
+    for i in 1..=3 {
+        g.p.layer_norm_f32(g.s, g.buf[g.id("#out")?], g.buf[g.id("$root.norm$i.weight")?], g.buf[g.id("$root.norm$i.bias")?], g.buf[g.id("#norm")?], n, d, 1e-5)?
+        if i < 3 {
+            let cross = i == 2
+            let keys = if cross { c.text } else { n }
+            let inner = if cross { c.context } else { d }
+            let source = if cross { "context" } else { "#norm" }
+            let name = "$root.attn$i"
+            project(g, "$name.to_q", g.buf[g.id("#norm")?], g.buf[g.id("#q")?], n, d, d, false)?
+            project(g, "$name.to_k", g.buf[g.id(source)?], g.buf[g.id("#k")?], keys, inner, d, false)?
+            project(g, "$name.to_v", g.buf[g.id(source)?], g.buf[g.id("#v")?], keys, inner, d, false)?
+            flash_device(g, n, keys, cross)?
+            project(g, "$name.to_out.0", g.buf[g.id("#joined")?], g.buf[g.id("#branch")?], n, d, d, true)?
+        } else {
+            let w = g.id("$root.ff.net.0.proj.weight")?
+            let b = g.id("$root.ff.net.0.proj.bias")?
+            let size = extent([d, f, 2])?
+            require_span(g.buf[w], size, 4)?
+            for j in 0..2 {
+                let weight = span_view(g.buf[w], j*d*f, d*f)?
+                defer end_view(move weight)
+                let bias = span_view(g.buf[b], j*f, f)?
+                defer end_view(move bias)
+                let dest = if j == 0 { "#ff" } else { "#gate" }
+                g.p.matmul_tiled_f32(g.s, g.buf[g.id("#norm")?], weight, bias, g.buf[g.id(dest)?], n, f, d,
+                    GemmOptions { use_bias: true, transpose_b: true })?
+            }
+            g.p.geglu_f32(g.s, g.buf[g.id("#ff")?], g.buf[g.id("#gate")?], g.buf[g.id("#ff")?], n*f)?
+            project(g, "$root.ff.net.2", g.buf[g.id("#ff")?], g.buf[g.id("#branch")?], n, f, d, true)?
+        }
+        g.p.add_f32(g.s, g.buf[g.id("#out")?], g.buf[g.id("#branch")?], g.buf[g.id("#out")?], n*d)?
+    }
+    project(g, "spatial.proj_out", g.buf[g.id("#out")?], g.buf[g.id("#branch")?], n, d, d, true)?
+    g.p.embedding_gather_f32(g.s, g.buf[g.id("#branch")?], g.buf[g.id("#image")?], g.buf[g.id("#out")?], n*d, n*d, 1)?
+    g.p.add_f32(g.s, g.buf[g.id("#out")?], g.buf[g.id("#res")?], g.buf[g.id("#out")?], n*d)?
+}
