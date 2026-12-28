@@ -131,6 +131,12 @@ fn join_channels(x: bloody.tensor.engine.HostTensor, skip: bloody.tensor.engine.
 /// followed by original height/width, crop top/left and target height/width.
 pub fn unet(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f32,
             context: bloody.tensor.engine.HostTensor, adm: [f32]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    unet_controlled(p, c, x, t, context, adm, [])?
+}
+
+fn unet_down(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f32,
+    context: bloody.tensor.engine.HostTensor, adm: [f32], hint: Option<bloody.tensor.engine.HostTensor>)
+    -> (bloody.tensor.engine.HostTensor, bloody.tensor.engine.HostTensor, Vec<bloody.tensor.engine.HostTensor>) fails { bloody.tensor.engine.Error } {
     let count = c.widths.len()
     let s = dims(x)
     let r = dims(context)
@@ -139,6 +145,10 @@ pub fn unet(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f3
        r[0] != s[0] || r[2] != c.context { fail .InvalidShape }
     let time = time_condition(p, c, t, s[0], adm)?
     let h = conv3(p, "conv_in", x, c.widths[0])?
+    if hint is .Some(encoded) {
+        if dims(encoded) != dims(h) { fail .InvalidShape }
+        h = bloody.tensor.engine.add(h, encoded)?
+    }
     let skips: Vec<bloody.tensor.engine.HostTensor> = [h.clone()]
     for i in 0..count {
         let n = "down_blocks.$i"
@@ -156,6 +166,22 @@ pub fn unet(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f3
     h = residual(p, "mid_block.resnets.0", h, .Some(time.clone()), d, c.groups, 0.00001)?
     h = spatial(p, "mid_block.attentions.0", h, context, c, count - 1, true)?
     h = residual(p, "mid_block.resnets.1", h, .Some(time.clone()), d, c.groups, 0.00001)?
+    (time, h, skips)
+}
+
+pub fn unet_controlled(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f32,
+    context: bloody.tensor.engine.HostTensor, adm: [f32], controls: [bloody.tensor.engine.HostTensor])
+    -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let count = c.widths.len()
+    let (time, h, skips) = unet_down(p, c, x, t, context, adm, .None)?
+    if controls.len() > 0 {
+        if controls.len() != skips.len() + 1 || dims(h) != dims(controls[skips.len()]) { fail .InvalidShape }
+        h = bloody.tensor.engine.add(h, controls[skips.len()])?
+        for i in 0..skips.len() {
+            if dims(skips[i]) != dims(controls[i]) { fail .InvalidShape }
+            skips[i] = bloody.tensor.engine.add(skips[i], controls[i])?
+        }
+    }
     for i in 0..count {
         let n = "up_blocks.$i"
         let level = count - 1 - i

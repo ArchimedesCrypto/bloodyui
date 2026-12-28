@@ -1,0 +1,188 @@
+namespace bloody.models
+
+/// Shared reference operations for image and video diffusion transformers.
+@derive(Copy)
+pub struct DitConfig {
+    pub width: u64
+    pub heads: u64
+    pub layers: u64
+    pub patch: u64 = 2
+    pub temporal: u64 = 1
+    pub single_layers: u64 = 0
+    pub guidance: bool = false
+}
+
+@derive(Copy)
+struct Grid {
+    frames: u64
+    height: u64
+    width: u64
+}
+
+fn patch_grid(shape: [u64], c: DitConfig) -> Grid fails { bloody.tensor.engine.Error } {
+    for d in shape { if d == 0 { fail .InvalidShape } }
+    if shape.len() != 5 || c.width == 0 || c.heads == 0 || c.width % c.heads != 0 ||
+        c.patch == 0 || c.temporal == 0 || shape[2] % c.temporal != 0 ||
+        shape[3] % c.patch != 0 || shape[4] % c.patch != 0 { fail .InvalidShape }
+    Grid { frames: shape[2] / c.temporal, height: shape[3] / c.patch, width: shape[4] / c.patch }
+}
+
+// BCTHW <-> [B,T' H' W',C pt ph pw]. The same permutation in both directions.
+fn patches(x: bloody.tensor.engine.HostTensor, shape: [u64], c: DitConfig, unpack: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let g = patch_grid(shape, c)?
+    let packed: Vec<u64> = [shape[0], g.frames * g.height * g.width, shape[1] * c.temporal * c.patch * c.patch]
+    if unpack && dims(x) != packed { fail .InvalidShape }
+    let data: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for i in 0..x.len() {
+        let col = i % shape[4]
+        let row = i / shape[4] % shape[3]
+        let time = i / shape[4] / shape[3] % shape[2]
+        let ch = i / shape[4] / shape[3] / shape[2] % shape[1]
+        let batch = i / (packed[1] * packed[2])
+        let token = ((batch * g.frames + time / c.temporal) * g.height + row / c.patch) * g.width + col / c.patch
+        let lane = ((ch * c.temporal + time % c.temporal) * c.patch + row % c.patch) * c.patch + col % c.patch
+        let j = token * packed[2] + lane
+        if unpack { data[i] = x.at(j)? } else { data[j] = x.at(i)? }
+    }
+    if unpack { return bloody.tensor.engine.HostTensor.new(shape.to_vec(), move data)? }
+    bloody.tensor.engine.HostTensor.new(move packed, move data)?
+}
+
+fn image_shape(x: bloody.tensor.engine.HostTensor, c: DitConfig) -> Vec<u64> fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    if s.len() != 4 || c.temporal != 1 { fail .InvalidShape }
+    [s[0], s[1], 1, s[2], s[3]]
+}
+
+fn tokens_cat(a: bloody.tensor.engine.HostTensor, b: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(a)
+    let r = dims(b)
+    if s.len() != 3 || r.len() != 3 || s[0] != r[0] || s[2] != r[2] { fail .InvalidShape }
+    let data: Vec<f32> = []
+    for i in 0..s[0] {
+        for j in 0..(s[1] * s[2]) { data.push(a.at(i * s[1] * s[2] + j)?) }
+        for j in 0..(r[1] * r[2]) { data.push(b.at(i * r[1] * r[2] + j)?) }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], s[1] + r[1], s[2]], move data)?
+}
+
+fn token_range(x: bloody.tensor.engine.HostTensor, start: u64, n: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let data: Vec<f32> = []
+    for b in 0..s[0] {
+        for j in 0..(n * s[2]) { data.push(x.at((b * s[1] + start) * s[2] + j)?) }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], n, s[2]], move data)?
+}
+
+fn dit_time(p: Weights, name: str, t: f32, d: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    time_mlp(p, name, bloody.tensor.engine.HostTensor.new([1, 256], timestep_embedding(t, 256)?)?, d)?
+}
+
+fn modulation(p: Weights, name: str, cond: bloody.tensor.engine.HostTensor, count: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(cond)
+    let h = linear_layer(p, name, bloody.tensor.engine.silu(cond), count * s[1], true)?
+    reshape(h, [s[0], count, s[1]])?
+}
+
+fn adaptive(x: bloody.tensor.engine.HostTensor, mods: bloody.tensor.engine.HostTensor, i: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let normalized = bloody.tensor.engine.layer_norm(x, 1e-6)?
+    let delta = bloody.tensor.engine.mul(normalized, token_range(mods, i + 1, 1)?)?
+    bloody.tensor.engine.add(bloody.tensor.engine.add(normalized, delta)?, token_range(mods, i, 1)?)?
+}
+
+fn gated(x: bloody.tensor.engine.HostTensor, branch: bloody.tensor.engine.HostTensor, mods: bloody.tensor.engine.HostTensor, i: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    bloody.tensor.engine.add(x, bloody.tensor.engine.mul(branch, token_range(mods, i, 1)?)?)?
+}
+
+fn dit_ff(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, d: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let h = linear_layer(p, "$name.0", x, 4 * d, true)?
+    linear_layer(p, "$name.2", bloody.tensor.engine.gelu_tanh(h), d, true)?
+}
+
+// Rotate only the trailing image/video tokens. Prefix text has position zero.
+fn rotary(x: bloody.tensor.engine.HostTensor, g: Grid, video: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let n = g.frames * g.height * g.width
+    let pairs = s[3] / 2
+    if s[2] < n || s[3] % 2 != 0 || pairs < (if video { 3 } else { 2 }) { fail .InvalidShape }
+    let spatial = if video { pairs / 3 } else { pairs / 2 }
+    let temporal = if video { pairs - 2 * spatial } else { 0 }
+    let data = flat(x)?
+    for i in 0..(x.len() / 2) {
+        let row = i / pairs % s[2]
+        if row < s[2] - n { continue }
+        let pos = row - (s[2] - n)
+        let j = i % pairs
+        let coord = pos / g.width / g.height
+        let length = temporal
+        if j >= temporal + spatial {
+            coord = pos % g.width
+            j -= temporal + spatial
+            length = pairs - temporal - spatial
+        } else if j >= temporal {
+            coord = pos / g.width % g.height
+            j -= temporal
+            length = spatial
+        }
+        let phase = coord.to_f32() * std.f32.exp(-9.210340372 * j.to_f32() / length.to_f32())
+        let a = x.at(2 * i)?
+        let b = x.at(2 * i + 1)?
+        data[2 * i] = a * std.f32.cos(phase) - b * std.f32.sin(phase)
+        data[2 * i + 1] = a * std.f32.sin(phase) + b * std.f32.cos(phase)
+    }
+    bloody.tensor.engine.HostTensor.new(s.clone(), move data)?
+}
+
+struct Qkv {
+    q: bloody.tensor.engine.HostTensor
+    k: bloody.tensor.engine.HostTensor
+    v: bloody.tensor.engine.HostTensor
+}
+
+fn project_qkv(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, c: DitConfig) -> Qkv fails { bloody.tensor.engine.Error } {
+    let q = linear_layer(p, "$name.q", x, c.width, true)?
+    let k = linear_layer(p, "$name.k", x, c.width, true)?
+    let v = linear_layer(p, "$name.v", x, c.width, true)?
+    let shape: Vec<u64> = [x.len() / c.width, c.heads, c.width / c.heads]
+    q = rms(p, "$name.q_norm", reshape(q, shape.clone())?)?
+    k = rms(p, "$name.k_norm", reshape(k, shape.clone())?)?
+    Qkv { q: reshape(q, dims(x))?, k: reshape(k, dims(x))?, v }
+}
+
+fn attend(qkv: Qkv, c: DitConfig, grid: Option<Grid>, video: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(qkv.q)
+    let q = split_heads(qkv.q, c.heads)?
+    let k = split_heads(qkv.k, c.heads)?
+    if grid is .Some(g) {
+        q = rotary(q, g, video)?
+        k = rotary(k, g, video)?
+    }
+    let y = bloody.tensor.engine.sdpa(q, k, split_heads(qkv.v, c.heads)?, false, .None)?
+    swap_axes(y, s[0], c.heads, s[1], c.width / c.heads, s.clone())?
+}
+
+fn finish_stream(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, mods: bloody.tensor.engine.HostTensor, y: bloody.tensor.engine.HostTensor, d: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let h = gated(x, linear_layer(p, "$name.out", y, d, true)?, mods, 2)?
+    gated(h, dit_ff(p, "$name.ff", adaptive(h, mods, 3)?, d)?, mods, 5)?
+}
+
+fn joint_block(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, text: bloody.tensor.engine.HostTensor, cond: bloody.tensor.engine.HostTensor,
+    c: DitConfig, grid: Option<Grid>) -> (bloody.tensor.engine.HostTensor, bloody.tensor.engine.HostTensor) fails { bloody.tensor.engine.Error } {
+    let a = modulation(p, "$name.img.mods", cond, 6)?
+    let b = modulation(p, "$name.txt.mods", cond, 6)?
+    let img = project_qkv(p, "$name.img", adaptive(x, a, 0)?, c)?
+    let txt = project_qkv(p, "$name.txt", adaptive(text, b, 0)?, c)?
+    let joint = Qkv { q: tokens_cat(txt.q, img.q)?, k: tokens_cat(txt.k, img.k)?, v: tokens_cat(txt.v, img.v)? }
+    let y = attend(joint, c, grid, false)?
+    let n = dims(text)[1]
+    let left = finish_stream(p, "$name.img", x, a, token_range(y, n, dims(x)[1])?, c.width)?
+    let right = finish_stream(p, "$name.txt", text, b, token_range(y, 0, n)?, c.width)?
+    (left, right)
+}
+
+fn final_patches(p: Weights, c: DitConfig, x: bloody.tensor.engine.HostTensor, cond: bloody.tensor.engine.HostTensor, shape: [u64]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let h = adaptive(x, modulation(p, "final.mods", cond, 2)?, 0)?
+    let y = linear_layer(p, "final.proj", h, shape[1] * c.temporal * c.patch * c.patch, true)?
+    patches(y, shape, c, true)?
+}

@@ -1,0 +1,24 @@
+namespace bloody.models
+
+/// Each encoder supplies BTD tokens. Concatenate projected sequences and
+/// condition the independent image/context blocks with the pooled CLIP vector.
+pub fn sd3(p: Weights, c: DitConfig, x: bloody.tensor.engine.HostTensor, encoders: [bloody.tensor.engine.HostTensor], pooled: bloody.tensor.engine.HostTensor, t: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let shape = image_shape(x, c)?
+    if encoders.len() == 0 || dims(pooled).len() != 2 || dims(pooled)[0] != shape[0] { fail .InvalidShape }
+    for e in encoders {
+        if dims(e).len() != 3 || dims(e)[0] != shape[0] { fail .InvalidShape }
+    }
+    let img = linear_layer(p, "x_embedder", patches(x, shape, c, false)?, c.width, true)?
+    img = bloody.tensor.engine.add(img, parameter(p, "pos_embed", [1, dims(img)[1], c.width])?)?
+    let txt = linear_layer(p, "context_embedder.0", encoders[0], c.width, true)?
+    for i in 1..encoders.len() {
+        txt = tokens_cat(txt, linear_layer(p, "context_embedder.$i", encoders[i], c.width, true)?)?
+    }
+    let cond = bloody.tensor.engine.add(dit_time(p, "t_embedder", t, c.width)?, time_mlp(p, "y_embedder", pooled, c.width)?)?
+    for i in 0..c.layers {
+        let (a, b) = joint_block(p, "joint_blocks.$i", img, txt, cond, c, .None)?
+        img = move a
+        txt = move b
+    }
+    reshape(final_patches(p, c, img, cond, shape)?, dims(x))?
+}

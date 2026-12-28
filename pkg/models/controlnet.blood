@@ -1,0 +1,57 @@
+namespace bloody.models
+
+pub struct ControlNet {
+    pub weights: Weights
+    pub hint: bloody.tensor.engine.HostTensor
+    pub hint_widths: Vec<u64>
+    pub mask: Option<bloody.tensor.engine.HostTensor> = .None
+    pub strength: f32 = 1.0
+    pub start_sigma: f32
+    pub end_sigma: f32
+}
+
+pub struct ControlNetChain {
+    pub controls: Vec<ControlNet>
+}
+
+fn encode_hint(control: ControlNet, width: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let p = control.weights
+    let n = "controlnet_cond_embedding"
+    if control.hint_widths.len() == 0 || dims(control.hint).len() != 4 { fail .InvalidShape }
+    let h = bloody.tensor.engine.silu(conv3(p, "$n.conv_in", control.hint, control.hint_widths[0])?)
+    for i in 1..control.hint_widths.len() {
+        let j = 2 * (i - 1)
+        h = bloody.tensor.engine.silu(conv3(p, "$n.blocks.$j", h, control.hint_widths[i - 1])?)
+        j += 1
+        h = bloody.tensor.engine.silu(conv(p, "$n.blocks.$j", h, control.hint_widths[i], 3, 2, 1, true)?)
+    }
+    conv3(p, "$n.conv_out", h, width)?
+}
+
+/// Return down skips in execution order followed by the mid-block residual.
+/// An empty list means no control is active. Sigma decreases during sampling.
+pub fn ControlNetChain.run(chain: ControlNetChain, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f32, sigma: f32,
+    context: bloody.tensor.engine.HostTensor, adm: [f32]) -> Vec<bloody.tensor.engine.HostTensor> fails { bloody.tensor.engine.Error } {
+    let result: Vec<bloody.tensor.engine.HostTensor> = []
+    if c.widths.len() == 0 { fail .InvalidShape }
+    for control in chain.controls {
+        if control.start_sigma < control.end_sigma { fail .InvalidValue }
+        if sigma > control.start_sigma || sigma < control.end_sigma || control.strength == 0.0 { continue }
+        let hint = encode_hint(control, c.widths[0])?
+        let (_, mid, down) = unet_down(control.weights, c, x, t, context, adm, .Some(move hint))?
+        down.push(move mid)
+        for i in 0..down.len() {
+            let name = if i + 1 == down.len() { "controlnet_mid_block" } else { "controlnet_down_blocks.$i" }
+            let s = dims(down[i])
+            let zero = conv(control.weights, name, down[i], s[1], 1, 1, 0, true)?
+            let y = bloody.tensor.engine.scale(zero, control.strength)
+            if control.mask is .Some(mask) {
+                let r = dims(mask)
+                if r.len() != 4 || r[1] != 1 || (r[0] != 1 && r[0] != s[0]) { fail .InvalidShape }
+                y = bloody.tensor.engine.mul(y, bloody.tensor.engine.upsample_bilinear_2d(mask, s[2], s[3])?)?
+            }
+            if i == result.len() { result.push(move y) } else { result[i] = bloody.tensor.engine.add(result[i], y)? }
+        }
+    }
+    result
+}

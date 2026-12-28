@@ -254,7 +254,7 @@ int32_t bloody_cuda_launch_p0(uint64_t module, uint64_t stream, const uint8_t *n
     const uint64_t *args, uint64_t count) {
     char entry[64];
     void *params[16];
-    if (!module || !name || !length || length >= sizeof entry || !args || count > 16)
+    if (!grid || !bx || !by || bx > 1024 || by > 1024 / bx || !module || !name || !length || length >= sizeof entry || !args || count > 16)
         return CUDA_ERROR_INVALID_VALUE;
     memcpy(entry, name, length);
     entry[length] = 0;

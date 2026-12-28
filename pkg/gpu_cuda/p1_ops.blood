@@ -1,0 +1,100 @@
+namespace bloody.gpu_cuda
+
+priv fn launch_p1(m: CudaModule, s: CudaStream, entry: str, blocks: u64, threads: u32, args: [u64]) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let name = std.bytes.of_str(entry)
+    check_cu(CudaSys.launch_p0(m.handle, s.handle, name, name.len(), blocks.to_u32(), threads, 1, args, args.len()))?
+}
+
+@derive(Copy)
+pub struct FlashConfig {
+    pub batch: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub queries: u64
+    pub keys: u64
+    pub depth: u64
+    pub causal: bool = false
+}
+
+/// BHSD. Additive bias [queries,keys] broadcasts over batches and heads.
+pub fn CudaModule.flash_attn2_f32(m: CudaModule, s: CudaStream, q: CudaBuffer, k: CudaBuffer, v: CudaBuffer,
+    bias: CudaBuffer, use_bias: bool, out: CudaBuffer, c: FlashConfig) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let n = extent([c.batch, c.heads, c.queries, c.depth])?
+    let kv = extent([c.batch, c.kv_heads, c.keys, c.depth])?
+    if c.heads % c.kv_heads != 0 || c.depth > 256 { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    require_span(q, n, 4)?
+    require_span(k, kv, 4)?
+    require_span(v, kv, 4)?
+    require_span(out, n, 4)?
+    distinct(out, [q.dptr, k.dptr, v.dptr])?
+    if use_bias {
+        require_span(bias, extent([c.queries, c.keys])?, 4)?
+        distinct(out, [bias.dptr])?
+    }
+    launch_p1(m, s, "flash_attn2_f32", c.batch * c.heads * ((c.queries + 3) / 4), 128,
+        [q.dptr, k.dptr, v.dptr, if use_bias { bias.dptr } else { 0 }, out.dptr, c.heads, c.heads / c.kv_heads,
+         c.queries, c.keys, c.depth, if c.causal { 1 } else { 0 }])?
+}
+
+/// [outer,height,width,2*pairs]. Set height=1 and y_pairs=0 for 1D.
+pub fn CudaModule.rope_2d_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, out: CudaBuffer,
+    outer: u64, h: u64, w: u64, pairs: u64, y_pairs: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let n = extent([outer, h, w, pairs, 2])?
+    if y_pairs >= pairs { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    require_span(x, n, 4)?
+    require_span(out, n, 4)?
+    launch_p1(m, s, "rope_2d_f32", (n / 2 + 255) / 256, 256, [x.dptr, out.dptr, n / 2, pairs, h, w, y_pairs])?
+}
+
+pub fn CudaModule.rope_3d_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, out: CudaBuffer,
+    outer: u64, t: u64, h: u64, w: u64, pairs: u64, t_pairs: u64, y_pairs: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let n = extent([outer, t, h, w, pairs, 2])?
+    if t_pairs >= pairs || y_pairs >= pairs - t_pairs { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    require_span(x, n, 4)?
+    require_span(out, n, 4)?
+    launch_p1(m, s, "rope_3d_f32", (n / 2 + 255) / 256, 256, [x.dptr, out.dptr, n / 2, pairs, t, h, w, t_pairs, y_pairs])?
+}
+
+pub fn CudaModule.adaln_modulate_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, cond: CudaBuffer,
+    out: CudaBuffer, batch: u64, tokens: u64, d: u64, eps: f32) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let n = extent([batch, tokens, d])?
+    if !(eps > 0.0) { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    require_span(x, n, 4)?
+    require_span(cond, extent([batch, 3, d])?, 4)?
+    require_span(out, n, 4)?
+    distinct(out, [cond.dptr])?
+    launch_p1(m, s, "adaln_modulate_f32", batch * tokens, 32, [x.dptr, cond.dptr, out.dptr, tokens, d, eps.to_bits().to_u64()])?
+}
+
+priv fn packed_mm(m: CudaModule, s: CudaStream, x: CudaBuffer, w: CudaBuffer, scales: CudaBuffer,
+    out: CudaBuffer, rows: u64, n: u64, k: u64, entry: str, block: u64, bytes: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    require_span(x, extent([rows, k])?, 4)?
+    require_span(out, extent([rows, n])?, 4)?
+    let count = extent([n, k])? / block
+    if k % block != 0 { fail bloody.gpu_hal.ComputeError.InvalidShape }
+    require_span(w, count, bytes)?
+    distinct(out, [x.dptr, w.dptr, scales.dptr])?
+    if block == 64 { require_span(scales, count, 4)? }
+    launch_p1(m, s, entry, ((rows + 15) / 16) * ((n + 15) / 16), 256,
+        [x.dptr, w.dptr, scales.dptr, out.dptr, rows, n, k])?
+}
+
+pub fn CudaModule.gemm_fp8_e4m3fn_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, w: CudaBuffer,
+    out: CudaBuffer, rows: u64, n: u64, k: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    packed_mm(m, s, x, w, w, out, rows, n, k, "gemm_fp8_e4m3fn_f32", 1, 1)?
+}
+
+pub fn CudaModule.gemm_nf4_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, w: CudaBuffer, scales: CudaBuffer,
+    out: CudaBuffer, rows: u64, n: u64, k: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    packed_mm(m, s, x, w, scales, out, rows, n, k, "gemm_nf4_f32", 64, 32)?
+}
+
+pub fn CudaModule.gemm_q8_0_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, w: CudaBuffer,
+    out: CudaBuffer, rows: u64, n: u64, k: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    packed_mm(m, s, x, w, w, out, rows, n, k, "gemm_q8_0_f32", 32, 34)?
+}
+
+pub fn CudaModule.gemm_q4_k_f32(m: CudaModule, s: CudaStream, x: CudaBuffer, w: CudaBuffer,
+    out: CudaBuffer, rows: u64, n: u64, k: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    packed_mm(m, s, x, w, w, out, rows, n, k, "gemm_q4_k_f32", 256, 144)?
+}

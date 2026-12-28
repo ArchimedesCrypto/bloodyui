@@ -32,3 +32,31 @@ checkpoints. Callers supply the uncompressed BPE merges and model files.
 The CPU implementations prioritize reference behavior over throughput. Native
 tests use small deterministic parameters and synthetic merge lists. Full-size
 CLIP graphs use gathered embedding rows and a one-hot EOS selector as inputs.
+
+## Modern model reference paths
+
+- Populate `Unigram` with decoded SentencePiece strings, scores indexed by
+  piece ID, the longest piece length in UTF-8 bytes, a contiguous byte-ID
+  range and EOS. Tokenization collapses whitespace and inserts the leading
+  word marker. Apply any checkpoint-specific Unicode normalization before
+  calling it. `encode_t5` consumes one unpadded sequence. Set `head_dim`
+  when the attention width differs from the model width and enable
+  `per_layer_bias` for separate UMT5 bias tables.
+- `flux` and `sd3` accept NCHW latents. `wan` accepts BCTHW. Patch sizes must
+  divide their respective axes. The reference weights use separate Q, K
+  and V matrices and flattened patch projections. Supply local names in
+  `Weights.tensors` after converting any combined checkpoint projections.
+  The existing SD/XL key detector does not convert these model families.
+- `video_encode` and `video_decode` share a `VideoCache` with independent
+  histories. Start each clip with `VideoCache.new()` and process chunks in
+  frame order. This compact VAE preserves frame count and halves each
+  spatial dimension. Encoding returns mean and log variance.
+- `ControlNetChain.run` takes a descending sigma window per control. Pass
+  its output to `unet_controlled` using the same UNet configuration.
+  Masks are N1HW and are resized independently at every residual.
+- `upscale` runs an RGB RRDB network at 2x or 4x. The shuffle variant
+  requires four times as many output channels in each upsample convolution.
+
+The modern forward passes use host tensors. The separate CUDA P1 entry
+points operate on device buffers and are tested independently. The native
+fixtures exercise small configurations without downloading checkpoints.

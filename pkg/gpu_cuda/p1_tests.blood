@@ -1,0 +1,154 @@
+namespace bloody.gpu_cuda
+
+priv fn flash_parity(m: CudaModule, s: CudaStream, causal: bool) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let c = FlashConfig { batch: 2, heads: 4, kv_heads: 2, queries: 19, keys: 21, depth: 35, causal }
+    let q = samples(8 * 19 * 35, 13)
+    let k = samples(4 * 21 * 35, 19)
+    let v = samples(k.len(), 17)
+    let bias = samples(19 * 21, 7)
+    for i in 0..21 { bias[i] = std.f32.from_bits(0xff800000) }
+    let a = upload_values(q, s)?
+    defer CudaBuffer.free(move a)
+    let b = upload_values(k, s)?
+    defer CudaBuffer.free(move b)
+    let values = upload_values(v, s)?
+    defer CudaBuffer.free(move values)
+    let mask = upload_values(bias, s)?
+    defer CudaBuffer.free(move mask)
+    let out = CudaBuffer.alloc(q.len() * 4)?
+    defer CudaBuffer.free(move out)
+    m.flash_attn2_f32(s, a, b, values, mask, true, out, c)?
+    let expected: Vec<f32> = Vec.filled(q.len(), 0.0)
+    for h in 0..8 {
+        for r in 1..19 {
+            let scores: Vec<f32> = []
+            let count = if causal { r + 1 } else { 21 }
+            for j in 0..count {
+                let dot: f32 = 0.0
+                for d in 0..35 { dot += q[(h * 19 + r) * 35 + d] * k[(h / 2 * 21 + j) * 35 + d] }
+                scores.push(dot / std.f32.sqrt(35.0) + bias[r * 21 + j])
+            }
+            let probs = cpu_softmax(scores)
+            for j in 0..count {
+                for d in 0..35 { expected[(h * 19 + r) * 35 + d] += probs[j] * v[(h / 2 * 21 + j) * 35 + d] }
+            }
+        }
+    }
+    compare(out, s, expected)?
+}
+
+priv fn modulation_parity(m: CudaModule, s: CudaStream) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let x = samples(576, 19)
+    let cond = samples(288, 15)
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let b = upload_values(cond, s)?
+    defer CudaBuffer.free(move b)
+    let out = CudaBuffer.alloc(576 * 4)?
+    defer CudaBuffer.free(move out)
+    let expected: Vec<f32> = []
+    m.adaln_modulate_f32(s, a, b, out, 2, 6, 48, 1e-5)?
+    for r in 0..12 {
+        let mean: f32 = 0.0
+        let variance: f32 = 0.0
+        for j in 0..48 { mean += x[48 * r + j] / 48.0 }
+        for j in 0..48 {
+            let z = x[48 * r + j] - mean
+            variance += z * z / 48.0
+        }
+        for j in 0..48 {
+            let i = r / 6 * 144 + j
+            let z = (x[48 * r + j] - mean) / std.f32.sqrt(variance + 1e-5)
+            expected.push((z * (1.0 + cond[i + 48]) + cond[i]) * cond[i + 96])
+        }
+    }
+    compare(out, s, expected)?
+    for axes in 1..=3 {
+        if axes == 3 { m.rope_3d_f32(s, a, out, 2, 2, 3, 4, 6, 2, 2)? }
+        if axes == 2 { m.rope_2d_f32(s, a, out, 4, 3, 4, 6, 3)? }
+        if axes == 1 { m.rope_2d_f32(s, a, out, 4, 1, 12, 6, 0)? }
+        for i in 0..288 {
+            let width = 6 / axes
+            let axis = (i % 6) / width
+            let pos = i / 6
+            let coord = if axes == 1 { pos % 12 } else if axis == axes - 1 { pos % 4 } else if axis == axes - 2 { pos / 4 % 3 } else { pos / 12 % 2 }
+            let phi = coord.to_f32() * std.f32.exp(-9.210340372 * (i % width).to_f32() / width.to_f32())
+            expected[2 * i] = x[2 * i] * std.f32.cos(phi) - x[2 * i + 1] * std.f32.sin(phi)
+            expected[2 * i + 1] = x[2 * i] * std.f32.sin(phi) + x[2 * i + 1] * std.f32.cos(phi)
+        }
+        compare(out, s, expected)?
+    }
+}
+
+// Encode known lanes independently of the device decoder. Layout follows
+// weights/quant.blood, including high-first NF4 and Q4_K six-bit extensions.
+priv fn packed_parity(m: CudaModule, s: CudaStream, block: u64) needs { CudaSys } fails { bloody.gpu_hal.ComputeError } {
+    let x = samples(512, 17)
+    let scales = samples(12, 13)
+    let packed: Vec<u8> = []
+    let expected: Vec<f32> = Vec.filled(6, 0.0)
+    let table: [f32; 16] = [-1.0, -0.696192801, -0.525073051, -0.394917488, -0.284441382, -0.184773430, -0.091050036, 0.0,
+        0.079580300, 0.160930201, 0.246112302, 0.337915242, 0.440709829, 0.562617004, 0.722956836, 1.0]
+    for i in 0..768 {
+        let j = i % block
+        let z: f32 = 0.0
+        if block == 1 {
+            let code = i % 127
+            packed.push((code + (i % 2) * 128).to_u8())
+            z = if code < 8 { code.to_f32() / 512.0 } else { std.f32.from_bits((960 + code.to_u32()) << 20) }
+            if i % 2 == 1 { z = -z }
+        } else if block == 64 {
+            if j % 2 == 0 { packed.push((j % 16 * 16 + j % 16 + 1).to_u8()) }
+            z = table[j % 16] * scales[i / 64]
+        } else if block == 32 {
+            if j == 0 {
+                packed.push(0)
+                packed.push(56)
+            }
+            packed.push((i % 256).to_u8())
+            z = ((i % 256).to_f32() - (if i % 256 >= 128 { 256.0 } else { 0.0 })) * 0.5
+        } else {
+            if j == 0 {
+                for byte in [0u8, 56, 0, 52, 193, 130, 67, 4, 69, 134, 199, 8, 33, 67, 101, 135] { packed.push(byte) }
+            }
+            let sc: [u64; 8] = [1, 2, 3, 4, 49, 35, 21, 7]
+            let mn: [u64; 8] = [5, 6, 7, 8, 18, 36, 54, 8]
+            if j / 32 % 2 == 0 { packed.push((j % 16 + (15 - j % 16) * 16).to_u8()) }
+            let q = if j / 32 % 2 == 0 { j % 16 } else { 15 - j % 16 }
+            z = sc[j / 32].to_f32() * q.to_f32() * 0.5 - mn[j / 32].to_f32() * 0.25
+        }
+        for r in 0..2 { expected[3 * r + i / 256] += z * x[256 * r + i % 256] }
+    }
+    let a = upload_values(x, s)?
+    defer CudaBuffer.free(move a)
+    let w = CudaBuffer.alloc(packed.len())?
+    defer CudaBuffer.free(move w)
+    w.upload(packed, s)?
+    let scale = upload_values(scales, s)?
+    defer CudaBuffer.free(move scale)
+    let out = CudaBuffer.alloc(24)?
+    defer CudaBuffer.free(move out)
+    if block == 1 { m.gemm_fp8_e4m3fn_f32(s, a, w, out, 2, 3, 256)? }
+    if block == 64 { m.gemm_nf4_f32(s, a, w, scale, out, 2, 3, 256)? }
+    if block == 32 { m.gemm_q8_0_f32(s, a, w, out, 2, 3, 256)? }
+    if block == 256 { m.gemm_q4_k_f32(s, a, w, out, 2, 3, 256)? }
+    compare(out, s, expected)?
+}
+
+test "P1 live FlashAttention GQA masking, RoPE, AdaLN and packed GEMM parity" {
+    provide { std.sys.Host, CudaSys } {
+        let ctx = CudaContext.open(0)?
+        defer CudaContext.close(move ctx)
+        let s = CudaStream.open()?
+        defer CudaStream.close(move s)
+        for arch in ["sm86", "compute80"] {
+            let m = CudaModule.load_ptx(std.sys.Fs.read("target/p1_kernels_$arch.ptx")?)?
+            defer CudaModule.unload(move m)
+            flash_parity(m, s, true)?
+            flash_parity(m, s, false)?
+            modulation_parity(m, s)?
+            for block in [1u64, 64, 32, 256] { packed_parity(m, s, block)? }
+            s.sync()?
+        }
+    }
+}

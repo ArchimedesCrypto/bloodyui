@@ -1,0 +1,64 @@
+namespace bloody.models
+
+@derive(Copy)
+pub struct RRDBConfig {
+    pub width: u64 = 64
+    pub growth: u64 = 32
+    pub blocks: u64 = 23
+    pub scale: u64 = 4
+    pub shuffle: bool = false
+}
+
+fn leaky(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let data = flat(x)?
+    for v in mut data { if v < 0.0 { v *= 0.2 } }
+    bloody.tensor.engine.HostTensor.new(dims(x), move data)?
+}
+
+fn dense_block(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, c: RRDBConfig) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let h = x.clone()
+    for i in 1..=4 {
+        let y = leaky(conv3(p, "$name.conv$i", h, c.growth)?)?
+        h = join_channels(h, y)?
+    }
+    bloody.tensor.engine.add(x, bloody.tensor.engine.scale(conv3(p, "$name.conv5", h, c.width)?, 0.2))?
+}
+
+fn rrdb(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, c: RRDBConfig) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let h = x.clone()
+    for i in 1..=3 { h = dense_block(p, "$name.rdb$i", h, c)? }
+    bloody.tensor.engine.add(x, bloody.tensor.engine.scale(h, 0.2))?
+}
+
+fn shuffle2(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let data: Vec<f32> = []
+    for i in 0..(s[0] * s[1] / 4) {
+        for y in 0..(2 * s[2]) {
+            for j in 0..(2 * s[3]) {
+                let ch = 4 * i + 2 * (y % 2) + j % 2
+                data.push(x.at((ch * s[2] + y / 2) * s[3] + j / 2)?)
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], s[1] / 4, 2 * s[2], 2 * s[3]], move data)?
+}
+
+pub fn upscale(p: Weights, c: RRDBConfig, x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    if dims(x).len() != 4 || dims(x)[1] != 3 || c.width == 0 || c.growth == 0 ||
+        (c.scale != 2 && c.scale != 4) { fail .InvalidShape }
+    let first = conv3(p, "conv_first", x, c.width)?
+    let h = first.clone()
+    for i in 0..c.blocks { h = rrdb(p, "body.$i", h, c)? }
+    h = bloody.tensor.engine.add(first, conv3(p, "conv_body", h, c.width)?)?
+    for i in 1..=(c.scale / 2) {
+        if c.shuffle {
+            h = shuffle2(conv3(p, "conv_up$i", h, 4 * c.width)?)?
+        } else {
+            let s = dims(h)
+            h = conv3(p, "conv_up$i", bloody.tensor.engine.upsample_nearest_2d(h, 2 * s[2], 2 * s[3])?, c.width)?
+        }
+        h = leaky(h)?
+    }
+    conv3(p, "conv_last", leaky(conv3(p, "conv_hr", h, c.width)?)?, 3)?
+}

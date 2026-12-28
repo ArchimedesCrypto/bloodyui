@@ -1,0 +1,63 @@
+namespace bloody.cli
+
+// This package already depends on both sides of the CUDA/weights boundary.
+priv fn float_bytes(values: [f32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for x in values { bytes.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "P1 multi-tile GEMMs match weights.quant_gemm" {
+    provide { std.sys.Host, bloody.gpu_cuda.CudaSys } {
+        let ctx = bloody.gpu_cuda.CudaContext.open(0)?
+        defer bloody.gpu_cuda.CudaContext.close(move ctx)
+        let s = bloody.gpu_cuda.CudaStream.open()?
+        defer bloody.gpu_cuda.CudaStream.close(move s)
+        let m = bloody.gpu_cuda.CudaModule.load_ptx(std.sys.Fs.read("target/p1_kernels_sm86.ptx")?)?
+        defer bloody.gpu_cuda.CudaModule.unload(move m)
+        let formats: Vec<bloody.weights.QuantFormat> = [.Fp8E4M3Fn, .Nf4, .Q8_0, .Q4_K]
+        for fmt in formats {
+            let k: u64 = if fmt == .Fp8E4M3Fn { 39 } else { 512 }
+            let d = bloody.weights.quant_desc(fmt, k)?
+            let data: Vec<u8> = []
+            let scales: Vec<f32> = []
+            for i in 0..(19 * k / d.block_size) {
+                for j in 0..d.block_bytes {
+                    let byte = ((i * 37 + j * 13) % 256).to_u8()
+                    if fmt == .Fp8E4M3Fn { byte = byte & 126 }
+                    if fmt == .Q8_0 || fmt == .Q4_K {
+                        if j == 0 || (j == 2 && fmt == .Q4_K) { byte = 0 }
+                        if j == 1 || (j == 3 && fmt == .Q4_K) { byte = 48 + (i % 3).to_u8() * 4 }
+                    }
+                    data.push(byte)
+                }
+                if fmt == .Nf4 { scales.push(if i % 2 == 0 { 0.5 } else { 2.0 }) }
+            }
+            // Powers of two keep the products exact even with contracted FMA.
+            let x: Vec<f32> = []
+            for i in 0..(17 * k) { x.push(if i % 7 < 3 { -0.25 } else { 0.5 }) }
+            let expected = bloody.weights.quant_gemm(fmt, data, scales, 19, k, x)?
+            let a = bloody.gpu_cuda.CudaBuffer.alloc(x.len() * 4)?
+            defer bloody.gpu_cuda.CudaBuffer.free(move a)
+            a.upload(float_bytes(x), s)?
+            let w = bloody.gpu_cuda.CudaBuffer.alloc(data.len())?
+            defer bloody.gpu_cuda.CudaBuffer.free(move w)
+            w.upload(data, s)?
+            let out = bloody.gpu_cuda.CudaBuffer.alloc(17 * 19 * 4)?
+            defer bloody.gpu_cuda.CudaBuffer.free(move out)
+            if fmt == .Nf4 {
+                let scale = bloody.gpu_cuda.CudaBuffer.alloc(scales.len() * 4)?
+                defer bloody.gpu_cuda.CudaBuffer.free(move scale)
+                scale.upload(float_bytes(scales), s)?
+                m.gemm_nf4_f32(s, a, w, scale, out, 17, 19, k)?
+                s.sync()?
+            }
+            if fmt == .Fp8E4M3Fn { m.gemm_fp8_e4m3fn_f32(s, a, w, out, 17, 19, k)? }
+            if fmt == .Q8_0 { m.gemm_q8_0_f32(s, a, w, out, 17, 19, k)? }
+            if fmt == .Q4_K { m.gemm_q4_k_f32(s, a, w, out, 17, 19, k)? }
+            let actual: Vec<u8> = Vec.filled(17 * 19 * 4, 0)
+            out.download(mut actual, s)?
+            assert actual == float_bytes(expected)
+        }
+    }
+}
