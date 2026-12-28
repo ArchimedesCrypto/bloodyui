@@ -1,0 +1,111 @@
+namespace bloody.server
+
+@derive(Copy)
+pub enum Failure { Usage, Bind, Storage, Configuration, Network }
+
+pub fn parse(args: Vec<str>) -> Config fails { Failure } {
+    let config = Config { args: args.clone() }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        match flag {
+            "--cache-classic" | "--cache-ram" | "--cache-none" => config.cache.push(flag.clone())
+            "--lowvram" | "--highvram" | "--novram" => {
+                if !config.vram.is_empty() { fail .Usage }
+                config.vram = flag.clone()
+            }
+            _ => {
+                if i == args.len() { fail .Usage }
+                let value = args[i].clone()
+                i += 1
+                match flag {
+                    "--listen" => {
+                        let .Some(.V4 { addr }) = http.parse_ip(value) else { fail .Usage }
+                        config.addr = addr
+                    }
+                    "--port" => {
+                        let n = std.num.parse_u64(value) ?? fail .Usage
+                        if n > 65535 { fail .Usage }
+                        config.port = n.to_u16()
+                    }
+                    "--front-end-root" => config.frontend = value.clone()
+                    "--extra-model-paths-config" => config.extra = value.clone()
+                    "--cache-lru" => { config.cache.push(flag.clone()); config.cache.push(value.clone()) }
+                    _ => fail .Usage
+                }
+            }
+        }
+    }
+    if config.vram == "--novram" && config.cache.is_empty() { config.cache.push("--cache-none") }
+    if config.vram == "--lowvram" && config.cache.is_empty() { config.cache = ["--cache-lru","16"] }
+    if config.vram == "--highvram" && config.cache.is_empty() { config.cache.push("--cache-classic") }
+    config
+}
+
+fn start(config: Config) -> Server needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    let runtime = bloody.runtime.EngineRuntime.new(config.cache) ?? fail .Configuration
+    if !config.extra.is_empty() { runtime.store.catalog.load_yaml(config.extra) ?? fail .Configuration }
+    Server { config: config.clone(), runtime: move runtime, boot: uuid() }
+}
+
+linear struct Connection { fd: std.os.Fd, peer: Peer }
+
+fn close(move connection: Connection) needs { std.sys.Net } {
+    let Connection { fd, peer: _ } = move connection
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn cycle(listener: std.os.Fd, move peers: Vec<Connection>, mut hub: Hub, mut s: Server, mut db: bloody.storage.persistence.StorageDb)
+    -> Vec<Connection> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, bloody.core.Hardware } {
+    if peers.len() < 128 {
+        match (try std.sys.Net.accept(listener)) {
+            .Err(e) => { if e.kind != .WouldBlock { hub.stopping = true } }
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd,true)) is .Ok(()) {
+                    peers.push(Connection { fd, peer: Peer { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), last: now_ms() } })
+                } else { std.sys.Net.close_quiet(move fd) }
+            }
+        }
+    }
+    let alive: Vec<Connection> = Vec.new_linear<Connection>()
+    for c in move peers {
+        if pump(c.fd,mut c.peer,mut hub,mut s,mut db) {
+            alive.push(move c)
+        } else {
+            if hub.sessions.get_cloned(c.peer.sid) == .Some(c.peer.generation) { let _ = hub.sessions.remove(c.peer.sid) }
+            close(move c)
+        }
+    }
+    let turn = s.runtime.tick(now_ms())
+    if turn.record is .Some(entry) {
+        if (try db.record(entry)) is .Err(_) { s.logs.push("Failed to persist history") }
+    }
+    let remaining = s.runtime.remaining()
+    for i in 0..alive.len() {
+        if alive[i].peer.sid.is_empty() || hub.sessions.get_cloned(alive[i].peer.sid) != .Some(alive[i].peer.generation) { continue }
+        deliver(mut alive[i].peer,turn)
+        if remaining != hub.remaining { alive[i].peer.status(s,false) }
+    }
+    hub.remaining = remaining
+    alive
+}
+
+pub fn serve(config: Config) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio, bloody.core.Hardware } fails { Failure } {
+    let s = start(config)?
+    let listener = http.listen_on(config.addr,config.port) ?? fail .Bind
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true) ?? fail .Network
+    let port = std.sys.Net.local_port(listener) ?? fail .Network
+    let db = bloody.storage.persistence.StorageDb.open(config.database) ?? fail .Storage
+    defer bloody.storage.persistence.StorageDb.close(move db)
+    std.sys.Stdio.write_out("bloodyUI listening on port $port\n") ?? fail .Network
+    let hub = Hub {}
+    let peers: Vec<Connection> = Vec.new_linear<Connection>()
+    while !hub.stopping {
+        peers = cycle(listener,move peers,mut hub,mut s,mut db)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    for c in move peers { close(move c) }
+    fail .Network
+}

@@ -1,0 +1,92 @@
+namespace bloody.server
+
+struct Form {
+    pub fields: Map<str,str> = []
+    pub filename: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+fn multipart(req: Request) -> Form fails { Problem } {
+    let content = req.content_type.split(";")
+    if content.is_empty() || content[0] != "multipart/form-data" || req.body.len() > 104857600 { fail .BadRequest }
+    let boundary = ""
+    for param in content {
+        let trimmed = param.trim()
+        if trimmed.starts_with("boundary=") { boundary = (trimmed.strip_prefix("boundary=") ?? "").replace("\"","") }
+    }
+    if boundary.is_empty() || boundary.len() > 70 || boundary.contains("\r") || boundary.contains("\n") { fail .BadRequest }
+    let delimiter = "--$boundary"
+    let next = "\r\n$delimiter"
+    let data: [u8] = req.body
+    if std.bytes.find(data,0,data.len,delimiter) != 0 { fail .BadRequest }
+    let at = delimiter.len()
+    let form = Form {}
+    for _ in 0..32 {
+        if at+2 > data.len { fail .BadRequest }
+        if data[at] == 45 && data[at+1] == 45 {
+            if form.bytes.is_empty() || form.filename.is_empty() { fail .BadRequest }
+            return form
+        }
+        if data[at] != 13 || data[at+1] != 10 { fail .BadRequest }
+        at += 2
+        let end = std.bytes.find(data,at,data.len,"\r\n\r\n")
+        if end+4 > data.len || end-at > 8192 { fail .BadRequest }
+        let header = std.text.from_utf8_slice(data[at..end]) ?? fail .BadRequest
+        let key = ""
+        let name = ""
+        for line in header.split("\r\n") {
+            if !line.ascii_lower_str().starts_with("content-disposition:") { continue }
+            for item in line.split(";") {
+                let field = item.trim()
+                if field.starts_with("name=\"") { key = (field.strip_prefix("name=\"") ?? "").strip_suffix("\"") ?? fail .BadRequest }
+                if field.starts_with("filename=\"") { name = (field.strip_prefix("filename=\"") ?? "").strip_suffix("\"") ?? fail .BadRequest }
+            }
+        }
+        at = end+4
+        let stop = std.bytes.find(data,at,data.len,next)
+        if stop == data.len || key.is_empty() { fail .BadRequest }
+        if key == "image" {
+            if !form.filename.is_empty() || name.contains("/") { fail .BadRequest }
+            form.filename = name.clone()
+            form.bytes = req.body.slice(at,stop)
+        } else {
+            if stop-at > 65536 { fail .TooLarge }
+            form.fields.insert(key.clone(),std.text.from_utf8_slice(data[at..stop]) ?? fail .BadRequest)
+        }
+        at = stop + next.len()
+    }
+    fail .TooLarge
+}
+
+fn upload(s: Server, req: Request) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let form = multipart(req)?
+    let kind = form.fields.get("type") ?? "input"
+    let folder = form.fields.get("subfolder") ?? ""
+    let dir = directory(s,kind)?
+    let overwrite = (form.fields.get("overwrite") ?? "") is "true" | "1"
+    let _ = bloody.storage.RelativeAssetPath.new(form.filename) ?? fail .BadRequest
+    let caps = image.Caps { max_pixels: 16777216 }
+    let incoming = image.decode(form.bytes,caps) ?? fail .BadRequest
+    if req.path == "/upload/mask" {
+        let original = std.json.decode<Map<str,str>>(form.fields.get("original_ref") ?? "") ?? fail .BadRequest
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(asset(s,original)?,268435456) ?? fail .Missing
+        let rgb = image.decode(bytes,caps) ?? fail .BadRequest
+        if rgb.w != incoming.w || rgb.h != incoming.h || !form.filename.ends_with(".png") { fail .BadRequest }
+        for i in 0..(rgb.pixels.len()/4) { rgb.pixels[i*4+3] = incoming.pixels[i*4+3] }
+        form.bytes = image.png.encode(rgb) ?? fail .Storage
+    }
+    let parts = form.filename.split(".")
+    let suffix = parts.pop() ?? fail .BadRequest
+    let stem = form.filename.strip_suffix(".$suffix") ?? fail .BadRequest
+    for i in 0..10000 {
+        let name = if i == 0 { form.filename.clone() } else { "$stem ($i).$suffix" }
+        let relative = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+        let path = bloody.storage.RelativeAssetPath.new(relative) ?? fail .BadRequest
+        let prior: Option<Vec<u8>> = try dir.read(path)
+        if !overwrite && prior is .Some(existing) {
+            if existing != form.bytes { continue }
+        } else { dir.write(path,form.bytes) ?? fail .Storage }
+        return json(std.json.encode(bloody.protocol.UploadResponse { name, subfolder: folder.clone(), folder_type: kind.clone() }))
+    }
+    fail .Conflict
+}

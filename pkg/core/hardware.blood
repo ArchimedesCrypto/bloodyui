@@ -1,0 +1,6 @@
+namespace bloody.core
+
+@derive(Copy)
+pub struct Device { pub total: u64 = 0, pub free: u64 = 0 }
+pub service Hardware default Hardware.Cpu { fn probe() -> Device }
+pub layer Hardware.Cpu: Hardware { fn probe() -> Device { Device {} } }

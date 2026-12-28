@@ -1,0 +1,205 @@
+namespace bloody.server
+
+struct Peer {
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub sid: str = ""
+    pub generation: u64 = 0
+    pub flags: bloody.protocol.ClientFeatureFlags = bloody.protocol.ClientFeatureFlags {}
+    pub closing: bool = false
+    pub last: u64 = 0
+    pub expired: bool = false
+}
+
+struct Hub {
+    pub stopping: bool = false
+    pub sessions: Map<str,u64> = []
+    pub generation: u64 = 0
+    pub remaining: u64 = 0
+}
+
+fn Peer.frame(mut peer: Peer, op: u8, payload: [u8]) {
+    if peer.expired { return }
+    if peer.tx.len()+payload.len+10 > 16777216 {
+        peer.expired = true
+        return
+    }
+    http.ws_encode_frame_into(mut peer.tx,true,op,payload,.None)
+}
+
+fn Peer.status(mut peer: Peer, s: Server, hello: bool) {
+    let sid: Option<str> = if hello { .Some(peer.sid.clone()) } else { .None }
+    peer.frame(1,bloody.protocol.encode_ws(.Status { data: bloody.protocol.Status { status: s.runtime.status(), sid } }))
+}
+
+fn deliver(mut peer: Peer, turn: bloody.runtime.Turn) {
+    if !turn.client.is_empty() && turn.client != peer.sid { return }
+    for msg in turn.messages { peer.frame(1,msg) }
+    if !turn.text.is_empty() {
+        let event = peer.flags.text(turn.prompt,turn.node,turn.text)
+        if (try bloody.protocol.encode_binary(event)) is .Ok(data) { peer.frame(2,data) }
+    }
+    for bytes in turn.previews {
+        let meta = bloody.protocol.PreviewMetadata { node_id: turn.node.clone(), real_node_id: turn.node.clone(),
+            display_node_id: turn.node.clone(), parent_node_id: .None, prompt_id: turn.prompt.clone(), image_type: "image/png" }
+        let event = peer.flags.preview(meta,bytes.clone()) ?? continue
+        peer.frame(2,bloody.protocol.encode_binary(event) ?? continue)
+    }
+}
+
+fn frames(mut peer: Peer, s: Server) {
+    let cursor: u64 = 0
+    while cursor < peer.rx.len() {
+        match http.ws_decode_frame(peer.rx.view_of()[cursor..peer.rx.len()],65536) {
+            .Incomplete => break
+            .Frame { frame, consumed } => {
+                if !frame.fin || !frame.masked { peer.expired = true; return }
+                cursor += consumed
+                match frame.opcode {
+                    8 => { peer.frame(8,frame.payload); peer.closing = true; return }
+                    9 => peer.frame(10,frame.payload)
+                    1 => {
+                        let text = std.text.from_utf8_slice(frame.payload) ?? ""
+                        if (try std.json.decode<bloody.protocol.ClientEvent>(text)) is .Ok(.FeatureFlags { data }) {
+                            peer.flags = data
+                            peer.frame(1,bloody.protocol.encode_ws(.FeatureFlags { data: features(s) }))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => { peer.expired = true; return }
+        }
+    }
+    if cursor > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(peer.rx.view_of()[cursor..peer.rx.len()])
+        peer.rx = move rest
+    }
+}
+
+fn header(raw: [u8], head: http.RequestHead, key: str) -> str {
+    let span = http.header(raw,head,key) ?? return ""
+    http.text(raw,span.off.to_u64(),span.off.to_u64()+span.len.to_u64()) ?? ""
+}
+
+fn decode(text: str) -> str fails { Problem } {
+    let out = ""
+    std.url.decode_component(text,mut out) ?? fail .BadRequest
+    out
+}
+
+fn request(raw: [u8], wire: http.WireRequest) -> Request fails { Problem } {
+    let h = wire.head
+    if h.chunked { fail .BadRequest }
+    let origin = header(raw,h,"origin")
+    if !origin.is_empty() {
+        let host = header(raw,h,"host")
+        if origin != "http://$host" && origin != "https://$host" { fail .BadRequest }
+    }
+    let path = decode(http.path(raw,h).replace("+","%2B"))?
+    let req = Request { method: http.method_name(h.method), path: path.strip_prefix("/api") ?? path.clone(),
+        api: path.starts_with("/api/"), content_type: header(raw,h,"content-type") }
+    if !req.api { req.path = path.clone() }
+    let user = header(raw,h,"comfy-user")
+    if !user.is_empty() { req.user = user_name(user)? }
+    for item in http.query_text(raw,h).split("&") {
+        let pair = item.split("=")
+        if pair.len() == 2 { req.query.insert(decode(pair[0])?,decode(pair[1])?) }
+    }
+    let start = wire.body.off.to_u64()
+    let end = start + wire.body.len.to_u64()
+    if end > raw.len { fail .BadRequest }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(raw[start..end])
+    req.body = std.bytes.Bytes.into_vec(move bytes)
+    req
+}
+
+fn upgrade(mut peer: Peer, mut hub: Hub, s: Server, req: Request, wire: http.WireRequest)
+    needs { std.sys.Random } fails { Problem } {
+    let h = wire.head
+    let raw = peer.rx.view_of()
+    if req.method != "GET" || !h.is_upgrade() || header(raw,h,"upgrade").ascii_lower_str() != "websocket" ||
+        header(raw,h,"sec-websocket-version") != "13" { fail .BadRequest }
+    let key = http.websocket_accept_key(header(raw,h,"sec-websocket-key"))
+    if key.is_empty() { fail .BadRequest }
+    let sid = req.query.get("clientId") ?? ""
+    if sid.is_empty() { sid = uuid() }
+    if sid.is_empty() || sid.len() > 256 { fail .BadRequest }
+    hub.generation += 1
+    hub.sessions.insert(sid.clone(),hub.generation)
+    peer.generation = hub.generation
+    peer.sid = sid.clone()
+    peer.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n")
+    peer.status(s,true)
+    if s.runtime.active is .Some(row) && !s.runtime.current.is_empty() &&
+        s.runtime.tuples[row].extra_data.get_view("client_id") is .Some(.Str(owner)) && owner == sid {
+        peer.frame(1,bloody.protocol.encode_ws(.Executing { data: bloody.protocol.Executing { prompt_id: s.runtime.tuples[row].prompt_id.clone(),
+            node: .Some(s.runtime.current.clone()), display_node: .Some(s.runtime.current.clone()) } }))
+    }
+    let buffered = std.bytes.Bytes.new()
+    buffered.push_bytes(raw[wire.wire_len()..raw.len])
+    peer.rx = move buffered
+    frames(mut peer,s)
+}
+
+fn reply(mut peer: Peer, response: Reply) {
+    let status = response.status
+    let reason = match status {
+        200 => "OK", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict",
+        413 => "Payload Too Large", _ => "Error"
+    }
+    peer.tx.push_str("HTTP/1.1 $status $reason\r\nContent-Type: ${response.mime}\r\nContent-Length: ${response.data.len()}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n")
+    peer.tx.push_bytes(response.data)
+    peer.closing = true
+}
+
+fn handle(mut peer: Peer, mut hub: Hub, mut s: Server, mut db: bloody.storage.persistence.StorageDb)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.core.Hardware } fails { Problem } {
+    if !peer.sid.is_empty() { frames(mut peer,s); return }
+    let scan: u64 = 0
+    match http.next_request(peer.rx.view_of(),mut scan,104857600) {
+        .More => {}
+        .Refused { status, at: _ } => reply(mut peer,Reply { status })
+        .Whole { req: wire } => {
+            let req = request(peer.rx.view_of(),wire)?
+            if req.path == "/ws" { upgrade(mut peer,mut hub,s,req,wire)?; return }
+            let response = route(mut s,mut db,req)?
+            reply(mut peer,response)
+        }
+    }
+}
+
+fn pump(fd: std.os.Fd, mut peer: Peer, mut hub: Hub, mut s: Server, mut db: bloody.storage.persistence.StorageDb)
+    -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.core.Hardware } {
+    if peer.expired || (!peer.sid.is_empty() && hub.sessions.get_cloned(peer.sid) != .Some(peer.generation)) { return false }
+    if (peer.sid.is_empty() || peer.sent < peer.tx.len()) && now_ms() > peer.last+30000 { return false }
+    if !peer.closing {
+        match (try std.sys.Net.recv_upto(fd,mut peer.rx,65536)) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                peer.last = now_ms()
+                if peer.rx.len() > 104923136 { return false }
+                if (try handle(mut peer,mut hub,mut s,mut db)) is .Err(e) {
+                    let status: u16 = match e { .BadRequest => 400, .Missing => 404, .Storage => 500, .Conflict => 409, .TooLarge => 413 }
+                    reply(mut peer,Reply { status })
+                }
+            }
+            .Err(e) => { if e.kind != .WouldBlock { return false } }
+        }
+    }
+    if peer.sent < peer.tx.len() {
+        match (try std.sys.Net.send_from(fd,peer.tx,peer.sent)) {
+            .Ok(n) => { peer.sent += n; peer.last = now_ms() }
+            .Err(e) => { if e.kind != .WouldBlock { return false } }
+        }
+        if peer.sent == peer.tx.len() {
+            peer.sent = 0
+            peer.tx = std.bytes.Bytes.new()
+            if peer.closing { return false }
+        }
+    }
+    true
+}

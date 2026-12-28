@@ -70,7 +70,8 @@ fn kind(v: NodeValue) -> str {
 
 /// Handles are scoped to a single execution store. Reset invalidates all slots.
 pub struct NodeValueStore {
-    priv slots: Vec<NodeValue> = []
+    priv slots: Map<u64,NodeValue> = []
+    priv next: u64 = 0
     priv generation: u64 = 1
     pub roots: bloody.storage.AssetRoots
     pub catalog: bloody.storage.PathCatalog
@@ -90,21 +91,31 @@ pub fn NodeValueStore.new() -> NodeValueStore {
 
 pub fn NodeValueStore.reset(mut s: NodeValueStore) {
     s.slots = []
+    s.next = 0
     s.generation += 1
     s.saved = []
     s.previews = []
 }
 
 pub fn NodeValueStore.put(mut s: NodeValueStore, move v: NodeValue) -> bloody.graph.RuntimeValue {
-    let handle = bloody.graph.RuntimeValue.OpaqueHandle { kind: kind(v), id: s.slots.len(), gen: s.generation }
-    s.slots.push(move v)
+    let handle = bloody.graph.RuntimeValue.OpaqueHandle { kind: kind(v), id: s.next, gen: s.generation }
+    s.slots.insert(s.next,move v)
+    s.next += 1
     handle
 }
 
 pub fn NodeValueStore.resolve(s: NodeValueStore, handle: bloody.graph.RuntimeValue) -> NodeValue fails { bloody.tensor.engine.Error } {
     let .OpaqueHandle { kind: tag, id, gen } = handle else { fail .InvalidValue }
-    if gen != s.generation || id >= s.slots.len() || tag != kind(s.slots[id]) { fail .InvalidValue }
-    s.slots[id].clone()
+    let .Some(value) = s.slots.get_view(id) else { fail .InvalidValue }
+    if gen != s.generation || tag != kind(value) { fail .InvalidValue }
+    value.to_owned()
+}
+
+/// Slot IDs never repeat within a generation, including after cache eviction.
+pub fn NodeValueStore.retain_cached(mut s: NodeValueStore, live: Set<u64>) {
+    let dead: Vec<u64> = []
+    for id in s.slots.keys_view() { if !live.contains(id) { dead.push(id) } }
+    for id in dead { let _ = s.slots.remove(id) }
 }
 
 pub struct Inputs { pub values: Map<str, bloody.graph.RuntimeValue> = [] }
@@ -139,4 +150,10 @@ fn Inputs.number(a: Inputs, name: str, fallback: f64) -> f32 fails { bloody.tens
 
 fn Inputs.value(a: Inputs, s: NodeValueStore, name: str) -> NodeValue fails { bloody.tensor.engine.Error } {
     s.resolve(a.values.get(name) ?? fail .InvalidValue)?
+}
+
+pub fn NodeValueStore.preview_latent(mut s: NodeValueStore, handle: bloody.graph.RuntimeValue) fails { bloody.tensor.engine.Error } {
+    let .Latent(z) = s.resolve(handle)? else { fail .InvalidValue }
+    let rgb = bloody.models.taesd(bloody.models.Weights.tiny(), z.samples, 4)?
+    s.previews.push(encode_png(rgb, 0, "{}", "{}")?)
 }

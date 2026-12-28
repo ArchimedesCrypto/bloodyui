@@ -1,0 +1,23 @@
+namespace bloody.runtime
+
+test "tier zero SD15 queue runs and reuses cached handles" {
+    provide { std.sys.Host } {
+        let r = EngineRuntime.new([])?
+        r.store.roots.output = "target/runtime-test"
+        let body = "{\"prompt\":${sample_prompt()}}"
+        for id in ["a","b"] {
+            let _ = r.submit_prompt(body, id, 1)?
+            let cached = false
+            let preview = false
+            for i in 0..128 {
+                let turn = r.tick(i+2)
+                if !turn.previews.is_empty() { preview = true }
+                for msg in turn.messages { if msg.contains("execution_cached") { cached = true } }
+                if turn.record.is_some() { break }
+            }
+            assert r.remaining() == 0
+            assert r.jobs(id, "", 0, 1).jobs[0].status == .Completed
+            if id == "a" { assert preview } else { assert cached }
+        }
+    }
+}

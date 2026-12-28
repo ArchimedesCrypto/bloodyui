@@ -1,0 +1,197 @@
+namespace bloody.server
+
+pub struct Config {
+    pub addr: u32 = http.LOOPBACK
+    pub port: u16 = 8188
+    pub frontend: str = "web"
+    pub extra: str = ""
+    pub cache: Vec<str> = []
+    pub vram: str = ""
+    pub args: Vec<str> = []
+    pub database: str = "bloody.db"
+}
+
+struct Server {
+    pub config: Config
+    pub runtime: bloody.runtime.EngineRuntime
+    pub boot: str
+    pub logs: Vec<str> = []
+}
+
+fn features(s: Server) -> bloody.protocol.FeatureFlags {
+    bloody.protocol.FeatureFlags { show_signin_button: false, enable_telemetry: false, partner_run_gate_enabled: false,
+        partner_node_token: false, local_web_sso: false, local_mcp_connect: false, asset_management: false, asset_folders: false,
+        asset_search: false, supports_preview_metadata: true, supports_progress_text_metadata: true, supports_model_type_tags: false,
+        max_upload_size: 104857600, extension: bloody.protocol.ExtensionFeatures { manager: bloody.protocol.ManagerFeatures { supports_v4: false } },
+        node_replacements: false, assets: false, server_boot_id: s.boot.clone(), deploy_to_cloud: false }
+}
+
+fn stats(s: Server) -> str needs { bloody.core.Hardware } {
+    let gpu = bloody.core.Hardware.probe()
+    let devices: Vec<bloody.protocol.DeviceStats> = []
+    if gpu.total > 0 {
+        devices.push(bloody.protocol.DeviceStats { name: "cuda:0", device_type: "cuda", index: 0,
+            vram_total: gpu.total, vram_free: gpu.free, torch_vram_total: gpu.total, torch_vram_free: gpu.free })
+    }
+    std.json.encode(bloody.protocol.SystemStats { devices, system: bloody.protocol.SystemInfo { os: "windows",
+        ram_total: 0, ram_free: 0, comfyui_version: "0.50.0", blood_version: "0.0.25", argv: s.config.args.clone() } })
+}
+
+fn uuid() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? return ""
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for i in 0..16 {
+        if i is 4 | 6 | 8 | 10 { out.push_byte(45) }
+        out.push_byte(digits.byte((bytes[i]/16).to_u64()))
+        out.push_byte(digits.byte((bytes[i]%16).to_u64()))
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+struct Request {
+    pub api: bool = false
+    pub method: str
+    pub path: str
+    pub query: Map<str, str> = []
+    pub user: str = "default"
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+}
+
+struct Reply {
+    pub status: u16 = 200
+    pub mime: str = "application/json"
+    pub data: Vec<u8> = []
+}
+
+fn json(text: str) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    Reply { data: std.bytes.Bytes.into_vec(move out) }
+}
+
+fn number(req: Request, key: str, fallback: u64) -> u64 {
+    std.num.parse_u64(req.query.get(key) ?? "") ?? fallback
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64()/1000000 }
+
+@derive(Copy)
+enum Problem { BadRequest, Missing, Storage, Conflict, TooLarge }
+
+fn route(mut s: Server, mut db: bloody.storage.persistence.StorageDb, req: Request)
+    -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloody.core.Hardware } fails { Problem } {
+    let p = req.path.clone()
+    let get = req.method == "GET"
+    let post = req.method == "POST"
+    if post && (p is "/upload/image" | "/upload/mask") { return upload(s, req)? }
+    if p == "/userdata" || p == "/v2/userdata" || p.starts_with("/userdata/") { return userdata(s, req)? }
+    let body = std.text.from_utf8_slice(req.body) ?? fail .BadRequest
+    if p == "/settings" || p.starts_with("/settings/") || p == "/users" { return settings(mut db, req, body)? }
+    if get {
+        match p {
+            "/features" => return json(std.json.encode(features(s)))
+            "/system_stats" => return json(stats(s))
+            "/prompt" => return json(std.json.encode(s.runtime.status()))
+            "/queue" => return json(std.json.encode(s.runtime.queue_state()))
+            "/object_info" => return json(s.runtime.info().encode())
+            "/models" => return json(std.json.encode(bloody.storage.categories()))
+            "/node_replacements" | "/extensions" | "/global_subgraphs" => return json("[]")
+            "/workflow_templates" | "/i18n" => return json("{}")
+            "/default_workflow" => return json(bloody.runtime.sample_prompt())
+            "/internal/logs" | "/internal/logs/raw" => return json(std.json.encode(s.logs))
+            "/view" => return view_asset(s, req)?
+            _ => {}
+        }
+        if p.starts_with("/object_info/") {
+            let key = p.strip_prefix("/object_info/") ?? ""
+            let out: Map<str, std.json.Value> = []
+            let info = s.runtime.info()
+            if info.get_view(key) is .Some(value) { out.insert(key.clone(), value.to_owned()) }
+            return json(std.json.encode(out))
+        }
+        if p.starts_with("/models/") || p == "/embeddings" {
+            let folder = p.strip_prefix("/models/") ?? "embeddings"
+            return json(std.json.encode(s.runtime.store.catalog.list_models(folder) ?? fail .Missing))
+        }
+        if p == "/internal/folder_paths" {
+            let dirs: Map<str, Vec<str>> = []
+            for name in bloody.storage.categories() { dirs.insert(name.clone(), s.runtime.store.catalog.directories(name) ?? []) }
+            return json(std.json.encode(dirs))
+        }
+        if p.starts_with("/internal/files/") { return files(s, p.strip_prefix("/internal/files/") ?? "")? }
+        if p.starts_with("/view_metadata/") { return metadata(s, req)? }
+        if p == "/history" || p.starts_with("/history/") {
+            let out: Map<str, std.json.Value> = []
+            if p == "/history" {
+                let rows = db.history(number(req,"offset",0), number(req,"max_items",10000)) ?? fail .Storage
+                for row in rows { out.insert(row.id.clone(), row.payload.clone()) }
+            } else {
+                let id = p.strip_prefix("/history/") ?? ""
+                if (db.get_history(id) ?? fail .Storage) is .Some(entry) { out.insert(id.clone(), entry.payload.clone()) }
+            }
+            return json(std.json.encode(out))
+        }
+        if p == "/jobs" || p.starts_with("/jobs/") {
+            let id = p.strip_prefix("/jobs/") ?? ""
+            let page = s.runtime.query_jobs(id, bloody.protocol.JobsQuery {
+                status: req.query.get_cloned("status"), workflow_id: req.query.get_cloned("workflow_id"),
+                sort_by: req.query.get_cloned("sort_by"), sort_order: req.query.get_cloned("sort_order"),
+                offset: .Some(number(req,"offset",0)), limit: .Some(number(req,"limit",10000)) })
+            if p == "/jobs" { return json(std.json.encode(page)) }
+            if page.jobs.is_empty() { fail .Missing }
+            return json(std.json.encode(page.jobs[0]))
+        }
+        return frontend(s, req)?
+    }
+    if !post { fail .Missing }
+    match p {
+        "/prompt" => {
+            let fallback = uuid()
+            if fallback.is_empty() { fail .Storage }
+            match (try s.runtime.submit_prompt(body, fallback, now_ms())) {
+                .Ok(accepted) => return json(std.json.encode(accepted))
+                .Err(e) => {
+                    let error = std.json.object()
+                    error.push("type", .Str(e.code.clone()))
+                    error.push("message", .Str(e.code.clone()))
+                    let reply = json(std.json.encode(bloody.protocol.PromptRejected { error: std.json.ObjectBuilder.finish(move error), node_errors: [] }))
+                    reply.status = 400
+                    return reply
+                }
+            }
+        }
+        "/queue" => s.runtime.clear_pending(std.json.decode<bloody.protocol.QueueControl>(body) ?? fail .BadRequest)
+        "/interrupt" => {
+            let id: Option<str> = .None
+            if !body.is_empty() { id = (std.json.decode<bloody.protocol.InterruptRequest>(body) ?? fail .BadRequest).prompt_id }
+            s.runtime.queue.interrupt(id)
+        }
+        "/free" => {
+            let flags = std.json.decode<bloody.protocol.FreeRequest>(body) ?? fail .BadRequest
+            if flags.unload_models || flags.free_memory { s.runtime.free() }
+        }
+        "/history" => {
+            let control = std.json.decode<bloody.protocol.QueueControl>(body) ?? fail .BadRequest
+            if control.clear ?? false { db.clear_history() ?? fail .Storage; s.runtime.history.clear_history() }
+            for id in control.delete ?? [] { db.delete_history(id) ?? fail .Storage; s.runtime.history.delete_history(id) }
+        }
+        "/jobs/cancel" => {
+            let control = std.json.decode<bloody.protocol.CancelJobs>(body) ?? fail .BadRequest
+            let result: Map<str, bool> = []
+            for id in control.job_ids { result.insert(id.clone(), s.runtime.cancel(id)) }
+            return json(std.json.encode(result))
+        }
+        _ => {
+            if p.starts_with("/jobs/") && p.ends_with("/cancel") {
+                let id = (p.strip_prefix("/jobs/") ?? "").strip_suffix("/cancel") ?? ""
+                return json(std.json.encode(bloody.protocol.CancelResponse { cancelled: s.runtime.cancel(id) }))
+            }
+            fail .Missing
+        }
+    }
+    json("{}")
+}

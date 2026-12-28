@@ -1,0 +1,170 @@
+namespace bloody.server
+
+fn mime(name: str) -> str {
+    if name.ends_with(".html") { return "text/html" }
+    if name.ends_with(".css") { return "text/css" }
+    if name.ends_with(".js") || name.ends_with(".mjs") { return "text/javascript" }
+    if name.ends_with(".json") { return "application/json" }
+    if name.ends_with(".woff2") { return "font/woff2" }
+    if name.ends_with(".svg") { return "image/svg+xml" }
+    if name.ends_with(".png") { return "image/png" }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") { return "image/jpeg" }
+    if name.ends_with(".webp") { return "image/webp" }
+    "application/octet-stream"
+}
+
+fn frontend(s: Server, req: Request) -> Reply needs { std.sys.Fs } fails { Problem } {
+    if req.api { fail .Missing }
+    let name = if req.path == "/" { "index.html" } else { req.path.strip_prefix("/") ?? fail .Missing }
+    let file = bloody.storage.RelativeAssetPath.new(name) ?? fail .BadRequest
+    let root = bloody.storage.UserData { directory: s.config.frontend.clone() }
+    Reply { mime: mime(name), data: root.read(file) ?? fail .Missing }
+}
+
+fn folder_root(name: str) -> bloody.storage.AuthorizedRoot fails { Problem } {
+    match name { "input" => .Input, "output" => .Output, "temp" => .Temp, _ => fail .BadRequest }
+}
+
+fn asset(s: Server, args: Map<str,str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let name = args.get("filename") ?? fail .BadRequest
+    let folder = args.get("subfolder") ?? ""
+    let text = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+    let ref = bloody.storage.parse_annotated(text, folder_root(args.get("type") ?? "output")?) ?? fail .BadRequest
+    ref.resolve(s.runtime.store.roots) ?? fail .BadRequest
+}
+
+fn view_asset(s: Server, req: Request) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let file = asset(s, req.query)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, 268435456) ?? fail .Missing
+    let content = mime(file.ascii_lower_str())
+    if !content.starts_with("image/") || content == "image/svg+xml" { fail .BadRequest }
+    Reply { mime: content.clone(), data: std.bytes.Bytes.into_vec(move data) }
+}
+
+fn directory(s: Server, kind: str) -> bloody.storage.UserData fails { Problem } {
+    let path = match kind {
+        "input" => s.runtime.store.roots.input.clone()
+        "output" => s.runtime.store.roots.output.clone()
+        "temp" => s.runtime.store.roots.temp.clone()
+        _ => fail .BadRequest
+    }
+    bloody.storage.UserData { directory: move path }
+}
+
+fn files(s: Server, kind: str) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let dir = directory(s, kind)?
+    let names: Vec<str> = []
+    for f in dir.list(.None, true) ?? fail .Storage { if !f.directory { names.push(f.path.clone()) } }
+    json(std.json.encode(names))
+}
+
+fn settings(mut db: bloody.storage.persistence.StorageDb, req: Request, body: str) -> Reply
+    needs { std.sys.Fs } fails { Problem } {
+    if req.path == "/users" {
+        let users = db.get_all_settings("@users") ?? fail .Storage
+        if req.method == "GET" { return json("{\"storage\":\"server\",\"users\":${std.json.encode(users)}}") }
+        if req.method != "POST" { fail .Missing }
+        let fields = std.json.decode<Map<str,str>>(body) ?? fail .BadRequest
+        let name = fields.get("username") ?? fail .BadRequest
+        let _ = user_name(name)?
+        if users.contains(name) { fail .Conflict }
+        db.set_setting("@users", name, .Str(name.clone())) ?? fail .Storage
+        return json(std.json.encode(name))
+    }
+    let key = req.path.strip_prefix("/settings/") ?? ""
+    if req.method == "GET" {
+        if key.is_empty() { return json(std.json.encode(db.get_all_settings(req.user) ?? fail .Storage)) }
+        let .Some(value) = db.get_setting(req.user,key) ?? fail .Storage else { fail .Missing }
+        return json(value.encode())
+    }
+    if req.method != "POST" { fail .Missing }
+    if key.is_empty() {
+        let values = std.json.decode<Map<str,std.json.Value>>(body) ?? fail .BadRequest
+        for name in values.keys_view() { db.set_setting(req.user,name,values.get(name) ?? .Null) ?? fail .Storage }
+    } else {
+        db.set_setting(req.user,key,std.json.Value.parse(body) ?? fail .BadRequest) ?? fail .Storage
+    }
+    Reply { status: 204 }
+}
+
+fn user_name(name: str) -> str fails { Problem } {
+    if name.contains("/") || name.starts_with("@") || name.len() > 128 { fail .BadRequest }
+    let _ = bloody.storage.RelativeAssetPath.new(name) ?? fail .BadRequest
+    name.clone()
+}
+
+@derive(std.Json)
+struct Listing {
+    pub name: str
+    pub path: str
+    @std.Json(rename: "type")
+    pub kind: str
+    pub size: u64
+    pub modified: i64
+}
+
+fn userdata(s: Server, req: Request) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let path = req.path.strip_prefix("/userdata/") ?? ""
+    let dir = bloody.storage.UserData { directory: std.path.join(s.runtime.store.roots.userdata, user_name(req.user)?) }
+    if path.is_empty() && req.method == "GET" {
+        let prefix = req.query.get("dir") ?? ""
+        let sub: Option<bloody.storage.RelativeAssetPath> = .None
+        if !prefix.is_empty() { sub = .Some(bloody.storage.RelativeAssetPath.new(prefix) ?? fail .BadRequest) }
+        let names: Vec<str> = []
+        let list: Vec<Listing> = []
+        for f in dir.list(sub, (req.query.get("recurse") ?? "") == "true") ?? fail .Missing {
+            if !f.directory { names.push(f.path.clone()) }
+            list.push(Listing { name: f.path.clone(), path: f.path.clone(), kind: if f.directory { "directory" } else { "file" },
+                size: f.size, modified: f.modified_ns/1000000 })
+        }
+        if req.path == "/v2/userdata" || (req.query.get("full_info") ?? "") == "true" { return json(std.json.encode(list)) }
+        return json(std.json.encode(names))
+    }
+    let file = bloody.storage.RelativeAssetPath.new(path) ?? fail .BadRequest
+    match req.method {
+        "GET" => return Reply { mime: "application/octet-stream", data: dir.read(file) ?? fail .Missing }
+        "DELETE" => { dir.delete(file) ?? fail .Missing; return Reply { status: 204 } }
+        "POST" => {
+            let parts = path.split("/move/")
+            if parts.len() == 2 {
+                dir.move_file(bloody.storage.RelativeAssetPath.new(parts[0]) ?? fail .BadRequest,
+                    bloody.storage.RelativeAssetPath.new(parts[1]) ?? fail .BadRequest) ?? fail .Storage
+                return json(std.json.encode(parts[1]))
+            }
+            if (req.query.get("overwrite") ?? "") == "false" {
+                let existing: Option<Vec<u8>> = try dir.read(file)
+                if existing.is_some() { fail .Conflict }
+            }
+            dir.write(file, req.body) ?? fail .Storage
+            return json(std.json.encode(path))
+        }
+        _ => fail .Missing
+    }
+}
+
+fn close_map(move map: std.ReadMap) -> bool {
+    std.ReadMap.close(move map) catch { std.os.Errno { .. } => return false }
+    true
+}
+
+fn metadata(s: Server, req: Request) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let folder = req.path.strip_prefix("/view_metadata/") ?? fail .Missing
+    let name = req.query.get("filename") ?? fail .BadRequest
+    if !name.ends_with(".safetensors") { fail .BadRequest }
+    let path = bloody.storage.RelativeAssetPath.new(name) ?? fail .BadRequest
+    for base in s.runtime.store.catalog.directories(folder) ?? fail .Missing {
+        let roots = s.runtime.store.roots.clone()
+        roots.models = base.clone()
+        let file = bloody.storage.ScopedAssetRef { root: .Models, path: path.clone() }.resolve(roots) ?? fail .BadRequest
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file)) ?? continue
+        defer { let _ = close_map(move map) }
+        let reader = std.bytes.Reader.new(map.view_of())
+        let .Some(n) = reader.u64_le() else { fail .BadRequest }
+        if n > 104857600 { fail .TooLarge }
+        let .Some(data) = reader.take(n) else { fail .BadRequest }
+        let header = std.json.Value.parse(std.text.from_utf8_slice(data) ?? fail .BadRequest) ?? fail .BadRequest
+        if header.get_view("__metadata__") is .Some(meta) { return json(meta.encode()) }
+        return json("{}")
+    }
+    fail .Missing
+}

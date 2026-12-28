@@ -1,0 +1,79 @@
+namespace bloody.runtime
+
+pub struct EngineRuntime {
+    pub store: bloody.nodes_core.NodeValueStore
+    pub queue: bloody.executor.PromptQueue
+    pub cache: bloody.executor.Cache
+    pub history: bloody.storage.persistence.MemoryHistory
+    pub active: Option<u64> = .None
+    pub tuples: Vec<bloody.protocol.QueueTuple> = []
+    pub outputs: Map<str, std.json.Value> = []
+    pub release_requested: bool = false
+    pub messages: Vec<std.json.Value> = []
+    pub current: str = ""
+    pub started: Vec<u64> = []
+    pub ended: Vec<u64> = []
+    pub created: Vec<u64> = []
+    priv plans: Map<u64, bloody.executor.Scheduler> = []
+}
+
+pub fn EngineRuntime.new(args: Vec<str>) -> EngineRuntime fails { bloody.graph.Error } {
+    EngineRuntime { store: bloody.nodes_core.NodeValueStore.new(), queue: bloody.executor.PromptQueue.new(),
+        cache: bloody.executor.Cache.new(bloody.executor.cache_mode(args)?),
+        history: bloody.storage.persistence.MemoryHistory.new() }
+}
+
+fn registry(mut r: EngineRuntime) -> bloody.schema.NodeRegistrySnapshot needs { std.sys.Fs } fails { bloody.graph.Error } {
+    let files = bloody.schema.Tier0Files {}
+    files.checkpoints = r.store.catalog.list_models("checkpoints") ?? []
+    files.checkpoints.push("tiny-sd15")
+    files.checkpoints.push("tiny-sdxl")
+    files.vae = r.store.catalog.list_models("vae") ?? []
+    files.diffusion_models = r.store.catalog.list_models("diffusion_models") ?? []
+    files.text_encoders = r.store.catalog.list_models("text_encoders") ?? []
+    files.loras = r.store.catalog.list_models("loras") ?? []
+    let input = bloody.storage.UserData { directory: r.store.roots.input.clone() }
+    for entry in input.list(.None, true) ?? [] {
+        if !entry.directory { files.images.push(entry.path.clone()) }
+    }
+    bloody.schema.core_catalog(files) ?? fail bloody.graph.Error { code: "catalog" }
+}
+
+pub fn EngineRuntime.info(mut r: EngineRuntime) -> std.json.Value needs { std.sys.Fs } {
+    bloody.schema.object_info(registry(mut r) ?? return .Null)
+}
+
+pub fn EngineRuntime.submit_prompt(mut r: EngineRuntime, json: str, fallback: str, now: u64)
+    -> bloody.protocol.PromptAccepted needs { std.sys.Fs } fails { bloody.graph.Error } {
+    let req = bloody.protocol.decode_prompt(json) ?? fail bloody.graph.Error { code: "invalid_request" }
+    let reg = registry(mut r)?
+    let graph = bloody.graph.validate_prompt(bloody.graph.decode_wire_prompt(json)?, reg)
+    let plan = bloody.graph.execution_plan(graph)?
+    let roots: Vec<str> = []
+    for i in plan.roots { roots.push(plan.nodes[i.to_u64()].source.external_id.clone()) }
+    let id = req.prompt_id ?? fallback.clone()
+    let extra = bloody.protocol.public_extra_data(req.extra_data)
+    if req.client_id is .Some(sid) { extra.insert("client_id", .Str(sid.clone())) }
+    if req.workflow_metadata is .Some(meta) { extra.insert("workflow_metadata", meta.clone()) }
+    let workflow = ""
+    if req.workflow_metadata is .Some(meta) && meta.get_view("workflow_id") is .Some(.Str(value)) { workflow = value.clone() }
+    let .Some(row) = r.queue.submit(bloody.executor.Submission { id: id.clone(), number: req.number, workflow_id: workflow.clone(),
+        front: req.front ?? false }) else { fail bloody.graph.Error { code: "duplicate_id" } }
+    let number = r.queue.rows[row].priority
+    r.tuples.push(bloody.protocol.QueueTuple { number, prompt_id: id.clone(), prompt: req.prompt.clone(), extra_data: move extra, outputs: move roots })
+    r.created.push(now)
+    r.started.push(0)
+    r.ended.push(0)
+    r.plans.insert(row, bloody.executor.Scheduler.new(move reg, move plan))
+    bloody.protocol.PromptAccepted { prompt_id: id.clone(), number, node_errors: [] }
+}
+
+pub fn EngineRuntime.free(mut r: EngineRuntime) {
+    if r.active.is_some() { r.release_requested = true; return }
+    r.release_requested = false
+    let mode = r.cache.mode
+    r.store.reset()
+    r.cache = bloody.executor.Cache.new(mode)
+}
+
+pub fn sample_prompt() -> str { bloody.nodes_core.Generation { steps: 1 }.api() }

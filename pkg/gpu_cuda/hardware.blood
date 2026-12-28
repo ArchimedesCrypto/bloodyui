@@ -1,0 +1,11 @@
+namespace bloody.gpu_cuda
+
+pub layer CudaHardware: bloody.core.Hardware needs { CudaSys } {
+    fn probe() -> bloody.core.Device {
+        if (device_count() ?? 0) == 0 { return bloody.core.Device {} }
+        let ctx = CudaContext.open(0) ?? return bloody.core.Device {}
+        defer CudaContext.close(move ctx)
+        let (free,total) = ctx.mem_info() ?? (0,ctx.caps().total_vram_bytes)
+        bloody.core.Device { total, free }
+    }
+}

@@ -1,0 +1,54 @@
+namespace bloody.runtime
+
+@derive(std.Json)
+struct SavedImage {
+    pub filename: str
+    pub subfolder: str
+    @std.Json(rename: "type")
+    pub folder: str
+}
+
+@derive(std.Json)
+struct Images { pub images: Vec<SavedImage> }
+
+fn dispatch(call: bloody.executor.Invocation, mut store: bloody.nodes_core.NodeValueStore)
+    -> bloody.executor.NodeExecOutcome needs { std.sys.Fs } fails { bloody.graph.Error } {
+    let inputs = bloody.nodes_core.Inputs {}
+    for i in 0..call.inputs.len() {
+        if !call.inputs[i].is_empty() && !(call.inputs[i][0] is .None) {
+            inputs.set(call.names[i], call.inputs[i][0].clone())
+        }
+    }
+    let kind = call.source.class_type.clone()
+    let result = bloody.nodes_core.dispatch_core_node(kind, inputs, mut store) ?? fail bloody.graph.Error { code: "node_failed" }
+    if kind is "KSampler" | "KSamplerAdvanced" | "SamplerCustom" | "SamplerCustomAdvanced" {
+        store.preview_latent(result[0]) ?? fail bloody.graph.Error { code: "preview_failed" }
+    }
+    let values: Vec<Vec<bloody.graph.RuntimeValue>> = []
+    for v in result { values.push([v.clone()]) }
+    let ui = std.json.Value.Null
+    if !store.saved.is_empty() {
+        let images: Vec<SavedImage> = []
+        for path in store.saved {
+            let relative = path.replace("\\", "/").strip_prefix("${store.roots.output}/") ?? path.clone()
+            let parts = relative.split("/")
+            let filename = parts.pop() ?? relative.clone()
+            images.push(SavedImage { filename, subfolder: std.path.parent(relative) ?? "", folder: "output" })
+        }
+        store.saved = []
+        ui = std.json.Value.parse(std.json.encode(Images { images })) ?? .Null
+    }
+    .Outputs { values, ui }
+}
+
+layer CoreRunner(store: std.sync.Mutex<bloody.nodes_core.NodeValueStore>): bloody.executor.NodeRunner needs { std.sys.Fs } {
+    fn inspect_lazy(call: bloody.executor.Invocation) -> Vec<str> fails { bloody.graph.Error } { [] }
+    fn fingerprint_external(call: bloody.executor.Invocation) -> str fails { bloody.graph.Error } {
+        if call.inputs[0][0] is .Str(name) && (name is "tiny-sd15" | "tiny-sdxl") { return name.clone() }
+        "${call.generation}"
+    }
+    fn execute_node(call: bloody.executor.Invocation) -> bloody.executor.NodeExecOutcome fails { bloody.graph.Error } {
+        let result = store.with { mut s => try dispatch(call, mut s) }
+        match result { .Ok(out) => out.clone(), .Err(e) => fail e.clone() }
+    }
+}
