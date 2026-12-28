@@ -1,0 +1,102 @@
+namespace bloody.nodes_core
+
+fn resize_mask(mask: bloody.tensor.engine.HostTensor, h: u64, w: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let shape = mask.descriptor().shape
+    if shape == [h,w] { return mask.clone() }
+    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 { fail .InvalidShape }
+    let data: Vec<f32> = []
+    for y in 0..h {
+        for x in 0..w { data.push(mask.at((y*shape[0]/h)*shape[1]+x*shape[1]/w)?) }
+    }
+    bloody.tensor.engine.HostTensor.new([h,w], move data)?
+}
+
+fn grow(mask: bloody.tensor.engine.HostTensor, amount: i64, tapered: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    if amount < -1024 || amount > 1024 { fail .InvalidValue }
+    let shape = mask.descriptor().shape
+    let w = shape[1]
+    let current = mask.clone()
+    let count = if amount < 0 { -amount } else { amount }
+    for k in 0..count.to_u64() {
+        let data: Vec<f32> = []
+        for i in 0..mask.len() {
+            let v = current.at(i)?
+            let y = i/w
+            let x = i%w
+            for row in (y-std.num.min(y,1))..std.num.min(y+2,shape[0]) {
+                for col in (x-std.num.min(x,1))..std.num.min(x+2,w) {
+                    if tapered && row != y && col != x { continue }
+                    let neighbor = current.at(row*w+col)?
+                    v = if amount < 0 { std.f32.min(v, neighbor) } else { std.f32.max(v, neighbor) }
+                }
+            }
+            data.push(v)
+        }
+        current = bloody.tensor.engine.HostTensor.new(shape.clone(), move data)?
+    }
+    current
+}
+
+fn feather(distance: u64, width: u64) -> f32 {
+    if distance >= width { return 1.0 }
+    (distance+1).to_f32()/width.to_f32()
+}
+
+fn composite(d: f32, v: f32, op: str) -> f32 fails { bloody.tensor.engine.Error } {
+    match op {
+        "multiply" => d*v
+        "add" => std.f32.min(1.0, d+v)
+        "subtract" => std.f32.max(0.0, d-v)
+        "and" => if d > 0.5 && v > 0.5 { 1.0 } else { 0.0 }
+        "or" => if d > 0.5 || v > 0.5 { 1.0 } else { 0.0 }
+        "xor" => if (d > 0.5) != (v > 0.5) { 1.0 } else { 0.0 }
+        _ => fail .InvalidValue
+    }
+}
+
+fn mask_node(node: str, a: Inputs, s: NodeValueStore) -> NodeValue fails { bloody.tensor.engine.Error } {
+    let key = if node == "MaskComposite" { "destination" } else { "mask" }
+    let .Mask(m) = a.value(s, key)? else { fail .InvalidValue }
+    let shape = m.descriptor().shape
+    let h = shape[0]
+    let w = shape[1]
+    let data: Vec<f32> = []
+    if node == "MaskToImage" {
+        for c in 0..3 { append_tensor(mut data, m)? }
+        return .Image(bloody.tensor.engine.HostTensor.new([1,3,h,w], move data)?)
+    }
+    if node == "GrowMask" {
+        let .Bool(t) = a.values.get("tapered_corners") ?? .Bool(true) else { fail .InvalidValue }
+        return .Mask(grow(m, a.int("expand", 0)?, t)?)
+    }
+    if node == "MaskComposite" {
+        let .Mask(src) = a.value(s, "source")? else { fail .InvalidValue }
+        let x = a.size("x", 0)?
+        let y = a.size("y", 0)?
+        let op = a.string("operation", "multiply")?
+        let sw = src.descriptor().shape[1]
+        append_tensor(mut data, m)?
+        for i in 0..src.len() {
+            let row = y+i/sw
+            let col = x+i%sw
+            if row < h && col < w {
+                let j = row*w+col
+                data[j] = composite(data[j], src.at(i)?, op)?
+            }
+        }
+    } else {
+        let l = a.size("left", 0)?
+        let r = a.size("right", 0)?
+        let t = a.size("top", 0)?
+        let b = a.size("bottom", 0)?
+        for i in 0..m.len() {
+            let x = i%w
+            let y = i/w
+            let v = m.at(i)?
+            data.push(if node == "InvertMask" { 1.0-v } else {
+                v*feather(x,l)*feather(w-1-x,r)*feather(y,t)*feather(h-1-y,b)
+            })
+        }
+    }
+    .Mask(bloody.tensor.engine.HostTensor.new(move shape, move data)?)
+}

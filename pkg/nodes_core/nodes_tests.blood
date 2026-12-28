@@ -1,0 +1,160 @@
+namespace bloody.nodes_core
+
+test "handles validate kind, generation and slot on reuse" {
+    let s = NodeValueStore.new()
+    let first = s.put(.Noise(Noise {}))
+    assert s.resolve(first)? is .Noise(_)
+    assert (try s.resolve(.OpaqueHandle { kind: "MASK", id: 0, gen: 1 })).is_err()
+    assert (try s.resolve(.OpaqueHandle { kind: "NOISE", id: 1, gen: 1 })).is_err()
+    s.reset()
+    let next = s.put(.Noise(Noise {}))
+    assert (try s.resolve(first)).is_err()
+    assert s.resolve(next)? is .Noise(_)
+}
+
+fn base_inputs(mut s: NodeValueStore, name: str) -> Inputs needs { std.sys.Fs } fails { bloody.tensor.engine.Error } {
+    let a = Inputs {}
+    a.set("ckpt_name", .Str(name.clone()))
+    let parts = dispatch_core_node("CheckpointLoaderSimple", a, mut s)?
+    a.set("model", parts[0].clone())
+    a.set("clip", parts[1].clone())
+    a.set("vae", parts[2].clone())
+    a.set("width", .Int(16))
+    a.set("height", .Int(16))
+    let empty = dispatch_core_node("EmptyLatentImage", a, mut s)?
+    a.set("latent_image", empty[0].clone())
+    a.set("text", .Str("a lake"))
+    let pos = dispatch_core_node("CLIPTextEncode", a, mut s)?
+    a.set("positive", pos[0].clone())
+    a.set("conditioning_1", pos[0].clone())
+    a.set("text", .Str(""))
+    let neg = dispatch_core_node("CLIPTextEncode", a, mut s)?
+    a.set("negative", neg[0].clone())
+    a.set("conditioning_2", neg[0].clone())
+    a.set("steps", .Int(2))
+    a.set("seed", .Int(7))
+    a
+}
+
+test "tiny SD15 through KSampler and SaveImage preserves both UTF-8 metadata chunks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nodes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = NodeValueStore.new()
+        s.roots.output = dir.path()
+        s.roots.input = dir.path()
+        s.prompt = Generation { prompt: "a lake", seed: 7, steps: 2, width: 16, height: 16 }.api()
+        s.workflow = "{\"title\":\"湖\"}"
+        let a = base_inputs(mut s, "tiny-sd15")?
+        let z = dispatch_core_node("KSampler", a, mut s)?
+        a.set("samples", z[0].clone())
+        let decoded = dispatch_core_node("VAEDecode", a, mut s)?
+        a.set("images", decoded[0].clone())
+        let _ = dispatch_core_node("SaveImage", a, mut s)?
+        let png = std.sys.Fs.read(s.saved[0])?
+        let im = image.decode(png, image.Caps {})?
+        assert im.w == 16 && im.h == 16 && im.pixels.len() == 1024
+        let start: u64 = 33 + 8 + "workflow".len() + 5
+        assert std.text.from_utf8_slice(png[start..(start+s.workflow.len())])? == s.workflow
+        let next = start+s.workflow.len()+4+8+"prompt".len()+5
+        assert std.text.from_utf8_slice(png[next..(next+s.prompt.len())])? == s.prompt
+        let _ = dispatch_core_node("PreviewImage", a, mut s)?
+        assert s.previews[0] == png
+        a.set("image", .Str("bloody_1.png"))
+        let loaded = dispatch_core_node("LoadImage", a, mut s)?
+        assert loaded.len() == 2
+        a.set("pixels", loaded[0].clone())
+        a.set("mask", loaded[1].clone())
+        let encoded = dispatch_core_node("VAEEncodeForInpaint", a, mut s)?
+        let .Latent(result) = s.resolve(encoded[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert result.samples.descriptor().shape == [1,4,2,2] && result.mask.is_some()
+    }
+}
+
+test "tiny XL dual conditioning, composed sampling and image mask operations" {
+    provide { std.sys.Host } {
+        let s = NodeValueStore.new()
+        let a = base_inputs(mut s, "tiny-sdxl")?
+        let combined = dispatch_core_node("ConditioningCombine", a, mut s)?
+        let .Conditioning(entries) = s.resolve(combined[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert entries.len() == 2 && entries[0].entry.pooled.is_some()
+        assert entries[0].entry.embedding.descriptor().shape == [1,77,8]
+        a.set("positive", combined[0].clone())
+        a.set("sampler_name", .Str("dpmpp_2m"))
+        a.set("noise_seed", .Int(42))
+        let noise = dispatch_core_node("RandomNoise", a, mut s)?
+        let guider = dispatch_core_node("CFGGuider", a, mut s)?
+        let sampler = dispatch_core_node("KSamplerSelect", a, mut s)?
+        let sigmas = dispatch_core_node("BasicScheduler", a, mut s)?
+        a.set("noise", noise[0].clone())
+        a.set("guider", guider[0].clone())
+        a.set("sampler", sampler[0].clone())
+        a.set("sigmas", sigmas[0].clone())
+        let z = dispatch_core_node("SamplerCustomAdvanced", a, mut s)?
+        assert z.len() == 2
+        a.set("samples", z[0].clone())
+        let decoded = dispatch_core_node("VAEDecode", a, mut s)?
+        a.set("image", decoded[0].clone())
+        a.set("width", .Int(24))
+        let scaled = dispatch_core_node("ImageScale", a, mut s)?
+        a.set("image", scaled[0].clone())
+        let red = dispatch_core_node("ImageToMask", a, mut s)?
+        a.set("mask", red[0].clone())
+        let inv = dispatch_core_node("InvertMask", a, mut s)?
+        a.set("destination", red[0].clone())
+        a.set("source", inv[0].clone())
+        a.set("operation", .Str("add"))
+        let result = dispatch_core_node("MaskComposite", a, mut s)?
+        let .Mask(m) = s.resolve(result[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert m.descriptor().shape == [16,24]
+        for i in 0..m.len() { assert m.at(i)? == 1.0 }
+    }
+}
+
+test "inpainting conditions preserve unmasked source latents" {
+    provide { std.sys.Host } {
+        let s = NodeValueStore.new()
+        let a = base_inputs(mut s, "tiny-sd15")?
+        a.set("pixels", s.put(.Image(bloody.tensor.engine.HostTensor.new([1,3,16,16], Vec.filled(768, 0.25))?)))
+        a.set("mask", s.put(.Mask(bloody.tensor.engine.HostTensor.new([2,2], [0.0,1.0,0.0,1.0])?)))
+        let inputs = dispatch_core_node("InpaintModelConditioning", a, mut s)?
+        a.set("positive", inputs[0].clone())
+        a.set("negative", inputs[1].clone())
+        a.set("latent_image", inputs[2].clone())
+        let result = dispatch_core_node("KSamplerAdvanced", a, mut s)?
+        let .Latent(before) = s.resolve(inputs[2])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        let .Latent(after) = s.resolve(result[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert before.samples.at(0)? == after.samples.at(0)?
+        assert before.samples.at(1)? != after.samples.at(1)?
+    }
+}
+
+test "catalog LoRA linear pair changes only the derived model" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("adapter")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(dir.path(), "loras")
+        std.sys.Fs.make_dir_all(folder)?
+        let header = r#"{"lora_unet_proj.lora_down.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[0,8]},"lora_unet_proj.lora_up.weight":{"dtype":"F32","shape":[2,1],"data_offsets":[8,16]}}"#
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(header.len())
+        bytes.push_str(header)
+        let values: Vec<f32> = [1.0,2.0,3.0,4.0]
+        for v in values { bytes.push_u32_le(v.to_bits()) }
+        std.sys.Fs.write(std.path.join(folder, "test.safetensors"), std.bytes.Bytes.into_vec(move bytes))?
+        let s = NodeValueStore.new()
+        s.catalog = bloody.storage.PathCatalog.new(dir.path())
+        let p = bloody.models.Weights.new()
+        p.bind(.Unet, "proj.weight", bloody.tensor.engine.HostTensor.new([2,2], Vec.filled(4, 0.0))?)?
+        let original = s.put(.Model(Network { weights: move p, xl: false, tiny: false }))
+        let a = Inputs {}
+        a.set("model", original.clone())
+        a.set("lora_name", .Str("test.safetensors"))
+        a.set("strength_model", .Float(0.5))
+        let out = dispatch_core_node("LoraLoaderModelOnly", a, mut s)?
+        let .Model(m) = s.resolve(out[0])? else { fail bloody.tensor.engine.Error.InvalidValue }
+        let .Model(base) = s.resolve(original)? else { fail bloody.tensor.engine.Error.InvalidValue }
+        assert m.weights.tensors.get("proj.weight")?.at(3)? == 4.0
+        assert base.weights.tensors.get("proj.weight")?.at(3)? == 0.0
+    }
+}

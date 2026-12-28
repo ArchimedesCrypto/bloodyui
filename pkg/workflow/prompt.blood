@@ -187,3 +187,9 @@ pub fn import_prompt(p: ApiPrompt, schemas: bloody.schema.NodeRegistrySnapshot)
     root.push("groups", .List(std.buf.new<std.json.Value>()))
     Document { root: std.json.ObjectBuilder.finish(move root) }
 }
+
+/// Reconstruct an editable Tier-0 workflow from a headless generation prompt.
+pub fn ApiPrompt.tier0_document(p: ApiPrompt) -> Document fails { Error } {
+    let schemas = bloody.schema.tier0_catalog(bloody.schema.Tier0Files {}) ?? fail .InvalidNode
+    import_prompt(p, schemas)?
+}

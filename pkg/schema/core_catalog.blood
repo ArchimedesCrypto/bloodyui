@@ -1,0 +1,79 @@
+namespace bloody.schema
+
+priv fn port(name: str, socket_type: SocketType) -> InputSpec {
+    InputSpec { name: name.clone(), socket_type: socket_type.clone() }
+}
+
+priv fn choice(name: str, move options: Vec<str>) -> InputSpec {
+    InputSpec { name: name.clone(), socket_type: .Combo, widget: .Some(WidgetMeta { options }) }
+}
+
+priv fn builtin(id: str, move inputs: Vec<InputSpec>, types: Vec<SocketType>, policy: CachePolicy) -> NodeSchema {
+    let outputs: Vec<OutputSpec> = []
+    for t in types { outputs.push(OutputSpec { socket_type: t.clone() }) }
+    NodeSchema { id: id.clone(), display_name: id.clone(), inputs, outputs, cache_policy: policy, category: "model/core" }
+}
+
+/// Runtime socket inventory. Keep the 15-node parity fixture independently reproducible.
+pub fn core_catalog(files: Tier0Files) -> NodeRegistrySnapshot fails { DuplicateNode } {
+    let base = tier0_catalog(files)?
+    let nodes = base.nodes.clone()
+    nodes.push(builtin("LoraLoaderModelOnly", [
+        port("model", .Model), choice("lora_name", files.loras.clone()), port("strength_model", .Float)], [.Model], .External))
+    nodes.push(builtin("CLIPSetLastLayer", [
+        port("clip", .Clip), port("stop_at_clip_layer", .Int)], [.Clip], .Pure))
+    nodes.push(builtin("ConditioningCombine", [
+        port("conditioning_1", .Conditioning), port("conditioning_2", .Conditioning)], [.Conditioning], .Pure))
+    nodes.push(builtin("ConditioningConcat", [
+        port("conditioning_to", .Conditioning), port("conditioning_from", .Conditioning)], [.Conditioning], .Pure))
+    nodes.push(builtin("ConditioningAverage", [
+        port("conditioning_to", .Conditioning), port("conditioning_from", .Conditioning), port("conditioning_to_strength", .Float)], [.Conditioning], .Pure))
+    nodes.push(builtin("ConditioningSetArea", [
+        port("conditioning", .Conditioning), port("width", .Int), port("height", .Int), port("x", .Int), port("y", .Int), port("strength", .Float)], [.Conditioning], .Pure))
+    nodes.push(builtin("ConditioningSetMask", [
+        port("conditioning", .Conditioning), port("mask", .Mask), port("strength", .Float), choice("set_cond_area", ["default", "mask_bounds"])], [.Conditioning], .Pure))
+    nodes.push(builtin("ConditioningZeroOut", [port("conditioning", .Conditioning)], [.Conditioning], .Pure))
+    nodes.push(builtin("SetLatentNoiseMask", [
+        port("samples", .Latent), port("mask", .Mask)], [.Latent], .Pure))
+    nodes.push(builtin("VAEEncodeForInpaint", [
+        port("pixels", .Image), port("vae", .Vae), port("mask", .Mask), port("grow_mask_by", .Int)], [.Latent], .Pure))
+    nodes.push(builtin("InpaintModelConditioning", [
+        port("positive", .Conditioning), port("negative", .Conditioning), port("vae", .Vae), port("pixels", .Image), port("mask", .Mask), port("noise_mask", .Boolean)], [.Conditioning, .Conditioning, .Latent], .Pure))
+    nodes.push(builtin("SamplerCustom", [
+        port("model", .Model), port("add_noise", .Boolean), port("noise_seed", .Int), port("cfg", .Float), port("positive", .Conditioning), port("negative", .Conditioning), port("sampler", .Sampler), port("sigmas", .Sigmas), port("latent_image", .Latent)], [.Latent, .Latent], .Seeded))
+    nodes.push(builtin("KSamplerSelect", [choice("sampler_name", ["euler", "euler_ancestral", "dpmpp_2m", "heun", "ddim"])], [.Sampler], .Pure))
+    nodes.push(builtin("BasicScheduler", [
+        port("model", .Model), choice("scheduler", ["normal", "simple", "karras", "exponential", "ddim_uniform", "sgm_uniform", "beta"]), port("steps", .Int), port("denoise", .Float)], [.Sigmas], .Pure))
+    nodes.push(builtin("BasicGuider", [
+        port("model", .Model), port("conditioning", .Conditioning)], [.Guider], .Pure))
+    nodes.push(builtin("CFGGuider", [
+        port("model", .Model), port("positive", .Conditioning), port("negative", .Conditioning), port("cfg", .Float)], [.Guider], .Pure))
+    nodes.push(builtin("RandomNoise", [port("noise_seed", .Int)], [.Noise], .Seeded))
+    nodes.push(builtin("DisableNoise", [], [.Noise], .Pure))
+    nodes.push(builtin("LoadImageMask", [
+        choice("image", files.images.clone()), choice("channel", ["alpha", "red", "green", "blue"])], [.Mask], .External))
+    nodes.push(builtin("ImageScale", [
+        port("image", .Image), choice("upscale_method", ["nearest-exact", "bilinear"]), port("width", .Int), port("height", .Int), choice("crop", ["disabled", "center"])], [.Image], .Pure))
+    nodes.push(builtin("ImageScaleBy", [
+        port("image", .Image), choice("upscale_method", ["nearest-exact", "bilinear"]), port("scale_by", .Float)], [.Image], .Pure))
+    nodes.push(builtin("ImagePadForOutpaint", [
+        port("image", .Image), port("left", .Int), port("top", .Int), port("right", .Int), port("bottom", .Int), port("feathering", .Int)], [.Image, .Mask], .Pure))
+    nodes.push(builtin("MaskToImage", [port("mask", .Mask)], [.Image], .Pure))
+    nodes.push(builtin("ImageToMask", [
+        port("image", .Image), choice("channel", ["red", "green", "blue"])], [.Mask], .Pure))
+    nodes.push(builtin("InvertMask", [port("mask", .Mask)], [.Mask], .Pure))
+    nodes.push(builtin("GrowMask", [
+        port("mask", .Mask), port("expand", .Int), port("tapered_corners", .Boolean)], [.Mask], .Pure))
+    nodes.push(builtin("FeatherMask", [
+        port("mask", .Mask), port("left", .Int), port("top", .Int), port("right", .Int), port("bottom", .Int)], [.Mask], .Pure))
+    nodes.push(builtin("MaskComposite", [
+        port("destination", .Mask), port("source", .Mask), port("x", .Int), port("y", .Int), choice("operation", ["multiply", "add", "subtract", "and", "or", "xor"])], [.Mask], .Pure))
+    snapshot(move nodes)?
+}
+
+test "core runtime inventory includes every dispatcher class" {
+    let catalog = core_catalog(Tier0Files {})?
+    assert catalog.nodes.len() == 43
+    assert catalog.lookup("SamplerCustom") is .Some(n) && n.outputs.len() == 2
+    assert catalog.lookup("InpaintModelConditioning") is .Some(m) && m.outputs.len() == 3
+}

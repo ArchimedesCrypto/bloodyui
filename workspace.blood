@@ -13,6 +13,7 @@ Workspace {
         "pkg/workflow"
         "pkg/graph"
         "pkg/storage"
+        "pkg/nodes_core"
         "pkg/protocol"
         "pkg/preview_bridge"
         "pkg/ui_native"

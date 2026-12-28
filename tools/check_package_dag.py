@@ -38,7 +38,7 @@ ALLOWED_DEPS: dict[str, set[str]] = {
     "bloody_verify_models": {"bloody_graph", "bloody_executor", "bloody_gpu_hal", "bloody_preview_bridge", "bloody_core"},
     "bloody_cli": {
         "bloody_core", "bloody_gpu_hal", "bloody_gpu_cuda", "bloody_gpu_vulkan", "bloody_gpu_metal",
-        "bloody_tensor", "bloody_weights", "bloody_models", "bloody_samplers", "bloody_workflow",
+        "bloody_tensor", "bloody_weights", "bloody_models", "bloody_samplers", "bloody_workflow", "bloody_nodes_core",
         "bloody_runtime",
     },
     "bloody_server_app": {"bloody_server", "bloody_gpu_cuda", "bloody_gpu_vulkan", "bloody_gpu_metal", "bloody_core"},

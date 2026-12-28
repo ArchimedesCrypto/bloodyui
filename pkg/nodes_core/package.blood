@@ -1,0 +1,14 @@
+Package {
+    name: "bloody_nodes_core"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Db, .Stdio]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "bloody_graph", source: .Path { path: "../graph" }, caps: [] }
+        Dep { name: "bloody_models", source: .Path { path: "../models" }, caps: [.Fs] }
+        Dep { name: "bloody_samplers", source: .Path { path: "../samplers" }, caps: [] }
+        Dep { name: "bloody_storage", source: .Path { path: "../storage" }, caps: [.Fs, .Clock, .Db, .Stdio] }
+        Dep { name: "bloody_tensor", source: .Path { path: "../tensor" }, caps: [] }
+    ]
+}

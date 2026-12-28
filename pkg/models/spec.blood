@@ -88,7 +88,7 @@ pub fn detect(h: bloody.weights.SafetensorsHeader) -> ModelSpec fails { bloody.t
             }
         }
         let width: u64 = if d == 1280 { 384 } else { 320 }
-        if first != [width, 4, 3, 3] { fail .InvalidShape }
+        if first != [width, 4, 3, 3] && first != [width, 9, 3, 3] { fail .InvalidShape }
         let label = shape_of(h, if diff { "${root}add_embedding.linear_1.weight" } else { "${root}label_emb.0.0.weight" })
         if d >= 1280 {
             let adm: u64 = if d == 1280 { 2560 } else { 2816 }

@@ -23,15 +23,77 @@ priv fn probe_active_caps() -> bloody.gpu_hal.DeviceCaps
     ctx.caps()
 }
 
-pub fn main() -> u8 {
-    let exit_code: u8 = 0
-    provide { std.sys.Host, bloody.gpu_hal.GpuCompute.Sim, bloody.gpu_cuda.CudaSys } {
-        let caps = probe_active_caps()
-        let vram_mib = caps.total_vram_bytes / (1024 * 1024)
+@derive(Copy)
+priv enum CliError { Usage, Checkpoint, Architecture, Workflow, Render, Output }
+
+priv fn inspect(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let f = bloody.weights.SafetensorsFile.open(path) ?? fail .Checkpoint
+    defer bloody.weights.SafetensorsFile.close_quiet(move f)
+    let spec = bloody.models.detect(f.index()) ?? fail .Architecture
+    std.sys.Stdio.write_out("$path tensors=${f.tensor_count()} architecture=${spec.architecture} component=${spec.component} prediction=${spec.prediction} context=${spec.context_width}\n") ?? fail .Output
+}
+
+priv fn run(args: Vec<str>, caps: bloody.gpu_hal.DeviceCaps)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let vram_mib = caps.total_vram_bytes / (1024 * 1024)
+    if args.is_empty() || args[0] == "info" {
         let msg = "bloodyUI v0.1.0 — backend=${caps.backend} device=${caps.device_index} vram=${vram_mib} MiB fp16=${caps.supports_fp16} bf16=${caps.supports_bf16} tensor_cores=${caps.supports_tensor_cores}\n"
-        std.sys.Stdio.write_out(msg) catch {
-            std.sys.IoError { .. } => { exit_code = 1 }
+        std.sys.Stdio.write_out(msg) ?? fail .Output
+        return
+    }
+    if args[0] == "inspect" && args.len() == 2 { inspect(args[1])?; return }
+    if args[0] != "generate" || args.len()%2 == 0 { fail .Usage }
+    let g = bloody.nodes_core.Generation {}
+    let out = "out.png"
+    let checkpoint = ""
+    for i in 0..(args.len()/2) {
+        let v = args[2*i+2].clone()
+        match args[2*i+1] {
+            "--model" => g.model = v.clone()
+            "--prompt" => g.prompt = v.clone()
+            "--negative" => g.negative = v.clone()
+            "--steps" => g.steps = std.num.parse_i64(v) ?? fail .Usage
+            "--seed" => g.seed = std.num.parse_i64(v) ?? fail .Usage
+            "--width" => g.width = std.num.parse_i64(v) ?? fail .Usage
+            "--height" => g.height = std.num.parse_i64(v) ?? fail .Usage
+            "--sampler" => g.sampler = v.clone()
+            "--scheduler" => g.scheduler = v.clone()
+            "--checkpoint" => checkpoint = v.clone()
+            "--out" => out = v.clone()
+            _ => fail .Usage
         }
     }
-    exit_code
+    if !(g.model is "tiny-sd15" | "tiny-sdxl") || g.seed < 0 || g.steps < 1 || g.steps > 10000 ||
+        g.width < 16 || g.height < 16 || g.width%8 != 0 || g.height%8 != 0 || !out.ascii_lower_str().ends_with(".png") { fail .Usage }
+    if !checkpoint.is_empty() { inspect(checkpoint)? }
+    let start = std.sys.Clock.now()
+    let api = bloody.workflow.parse_prompt(g.api()) ?? fail .Workflow
+    let doc = api.tier0_document() ?? fail .Workflow
+    let bytes = g.render(doc.encode()) ?? fail .Render
+    let dir = std.path.parent(out) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) ?? fail .Output }
+    std.sys.Fs.write_atomic(out, bytes) ?? fail .Output
+    let ms = (std.sys.Clock.now()-start)/1000000
+    std.sys.Stdio.write_out("wrote $out (${g.width}x${g.height}, ${bytes.len()} bytes) model=${g.model} synthetic CPU sampler=${g.sampler} steps=${g.steps} seed=${g.seed} elapsed=${ms} ms device_vram=${vram_mib} MiB\n") ?? fail .Output
+}
+
+pub fn main() -> u8 {
+    let code: u8 = 0
+    provide { std.sys.Host, bloody.gpu_hal.GpuCompute.Sim, bloody.gpu_cuda.CudaSys } {
+        run(std.os.args(), probe_active_caps()) catch {
+            e => {
+                code = 1
+                let msg = match e {
+                    .Usage => "Usage: bloody info | inspect FILE.safetensors | generate [--model tiny-sd15|tiny-sdxl] [--prompt TEXT] [--negative TEXT] [--steps N] [--seed N] [--sampler euler|dpmpp_2m] [--scheduler normal|karras] [--width N --height N] [--checkpoint FILE (inspect only)] [--out FILE.png]"
+                    .Checkpoint => "Cannot open or parse safetensors checkpoint"
+                    .Architecture => "Unsupported checkpoint architecture or invalid tensor shapes"
+                    .Workflow => "Cannot construct workflow metadata"
+                    .Render => "Generation failed. Check sampler, scheduler and dimensions"
+                    .Output => "Cannot write output"
+                }
+                std.sys.Stdio.write_err_bytes("$msg\n") catch { std.sys.IoError { .. } => { code = 2 } }
+            }
+        }
+    }
+    code
 }
