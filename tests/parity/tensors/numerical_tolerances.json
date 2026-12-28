@@ -1,0 +1,41 @@
+{
+  "comparison": "abs(actual - reference) <= atol + rtol * abs(reference)",
+  "reject_nonfinite": true,
+  "metrics": [
+    "max_abs",
+    "l2",
+    "cosine"
+  ],
+  "dtypes": {
+    "FP32": {
+      "atol": 1e-05,
+      "rtol": 0.0001,
+      "min_block_cosine": 0.99999
+    },
+    "FP16": {
+      "atol": 0.002,
+      "rtol": 0.005,
+      "min_block_cosine": 0.999
+    },
+    "BF16": {
+      "atol": 0.01,
+      "rtol": 0.02
+    }
+  },
+  "rng_profiles": {
+    "ComfyCpu": "PyTorch CPU float32 normal draw order with indexed batch reuse",
+    "ComfyCuda": "CUDA Philox counter and draw grouping for GPU SDE samplers",
+    "BloodPortable": "Native counter-based RNG without upstream parity guarantees"
+  },
+  "sd15": {
+    "profile": "ComfyCpu",
+    "seed": 156680208700286,
+    "latent_shape": [
+      1,
+      4,
+      64,
+      64
+    ],
+    "steps": 20
+  }
+}

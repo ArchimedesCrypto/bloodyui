@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "Comfy-Org/ComfyUI": {
+      "tag": "v0.50.0",
+      "commit": "798b234e81e0ef4de497c88937c9bacc536d6986"
+    },
+    "Comfy-Org/ComfyUI_frontend": {
+      "tag": "v1.62.4",
+      "commit": "b1d5de2f2c797da7dd2d18bdf5dd73eb3aabd92a"
+    },
+    "anomalyco/blood": {
+      "tag": "v0.0.25",
+      "commit": "9d0f226345ff08ab13c41bd0352e5d9657d1cf15",
+      "workspace_lock_commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+    }
+  },
+  "digest_encoding": "SHA-256 over UTF-8 with LF newlines",
+  "fixtures": {
+    "protocol/features.json": {
+      "schema_version": 1,
+      "description": "GET /features with default flags, assets off, no headless marker or environment overrides. Normalize per-boot UUID.",
+      "sha256": "e9451eb015c14de5a48df72df8b0e78083a5d6766876ea7092c05bec8fa055e7"
+    },
+    "protocol/object_info_tier0.json": {
+      "schema_version": 1,
+      "description": "GET /object_info V1 projection of nodes.py and comfy/samplers.py with a one-file checkpoint catalog.",
+      "sha256": "1f750aeece9bd9546924fe065d0ed112dc1a9812a81776b3966e9f35b70b9fa4"
+    },
+    "protocol/ws_events.json": {
+      "schema_version": 1,
+      "description": "Representative server JSON events and complete big-endian binary messages in hex. Event 3 includes prompt_id only when negotiated. Event 4 replaces event 1 for metadata clients.",
+      "sha256": "44ec9cff7600f166e3075c576c3f9bd28a333a8fd6c0c525c4ef258c9df4967e"
+    },
+    "workflows/sd15_txt2img_workflow.json": {
+      "schema_version": 1,
+      "description": "LiteGraph 0.4 from src/scripts/defaultGraph.ts stableDiffusion15Graph with fixed seed control and explicit SaveImage prefix.",
+      "sha256": "62f4cf14c12456990cbc884cb731949e24ecd33cdbac6bc63bd052fc1ba3b56e"
+    },
+    "workflows/sd15_txt2img_api.json": {
+      "schema_version": 1,
+      "description": "POST /prompt prompt field, projected from the paired graph without optional node metadata.",
+      "sha256": "8507a4e63cdecc1ec0143b04c8008002aacf09b7c16ac99f8c80d8cb966f5b29"
+    },
+    "tensors/numerical_tolerances.json": {
+      "schema_version": 1,
+      "description": "Project numerical acceptance thresholds and RNG profiles for SD1.5. No model-derived tensor dumps.",
+      "sha256": "1aa53e2d76ea872a686752a11d7491235f23f3784bcc4dc43b7152e7c91c679f"
+    }
+  }
+}

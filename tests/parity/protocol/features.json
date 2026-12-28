@@ -1,0 +1,24 @@
+{
+  "show_signin_button": false,
+  "enable_telemetry": false,
+  "partner_run_gate_enabled": true,
+  "partner_node_token": true,
+  "local_web_sso": true,
+  "local_mcp_connect": false,
+  "asset_management": false,
+  "asset_folders": false,
+  "asset_search": false,
+  "supports_preview_metadata": true,
+  "supports_progress_text_metadata": true,
+  "supports_model_type_tags": true,
+  "max_upload_size": 104857600,
+  "extension": {
+    "manager": {
+      "supports_v4": true
+    }
+  },
+  "node_replacements": true,
+  "assets": false,
+  "server_boot_id": "0123456789ab4def80123456789abcde",
+  "deploy_to_cloud": false
+}

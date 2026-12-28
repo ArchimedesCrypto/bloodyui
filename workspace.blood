@@ -5,6 +5,8 @@ Workspace {
         "pkg/core"
         "pkg/gpu_hal"
         "pkg/gpu_cuda"
+        "pkg/preview_bridge"
+        "pkg/ui_native"
         "pkg/weights"
         "pkg/verify_models"
     ]
