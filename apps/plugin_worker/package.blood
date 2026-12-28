@@ -1,0 +1,9 @@
+Package {
+    name: "bloody_plugin_worker"
+    version: "0.1.0"
+    entry: "bloody.plugin_worker.main"
+    caps: [.Stdio, .Fs, .Clock, .Process, .Env]
+    deps: [
+        Dep { name: "bloody_plugin_host", source: .Path { path: "../../pkg/plugin_host" }, caps: [.Fs, .Clock, .Stdio, .Process], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,255 @@
+namespace bloody.plugin_host
+
+pub struct Policy {
+    pub versions: bloody.plugin_abi.Compatibility
+    pub host: bloody.plugin_abi.Capabilities
+    pub admin: bloody.plugin_abi.Capabilities
+    pub user: bloody.plugin_abi.Capabilities
+    pub authority: bloody.plugin_abi.Capabilities
+    pub ceiling: bloody.plugin_abi.WasmQuota
+    /// Exact host-configured native artifact paths. Keep the staging directory private.
+    pub trusted: Vec<str> = []
+    pub staging: str = ""
+}
+
+priv enum Runtime { Wasm(Module), Library(u64, str) }
+
+priv struct Plugin {
+    manifest: bloody.plugin_abi.Manifest
+    caps: bloody.plugin_abi.Capabilities
+    quota: bloody.plugin_abi.WasmQuota
+    runtime: Runtime
+}
+
+pub struct PluginGeneration {
+    priv serial: u64
+    priv plugins: Vec<Plugin> = []
+    priv ids: Vec<str> = []
+}
+
+priv fn read_file(root: str, relative: str, max: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { HostError } {
+    let path = root.clone()
+    let base = std.sys.Fs.lstat(path) ?? fail .InvalidArg
+    if base.kind != .Dir { fail .DeniedCapability }
+    let parts = relative.split("/")
+    for i in 0..parts.len() {
+        path = std.path.join(path, parts[i])
+        let stat = std.sys.Fs.lstat(path) ?? fail .InvalidArg
+        if i+1 < parts.len() {
+            if stat.kind != .Dir { fail .DeniedCapability }
+        } else {
+            if stat.kind != .File || stat.nlink > 1 { fail .DeniedCapability }
+            if stat.len > max { fail .QuotaExceeded }
+        }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, max) ?? fail .DeniedCapability
+    std.bytes.Bytes.into_vec(move data)
+}
+
+/// Accept individual package directories or parents of installed packages.
+pub fn scan(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { HostError } {
+    let dirs: Vec<str> = []
+    for root in roots {
+        let stat = std.sys.Fs.lstat(root) ?? fail .InvalidArg
+        if stat.kind != .Dir { fail .DeniedCapability }
+        let entries = std.sys.Fs.list(root) ?? fail .InvalidArg
+        let package = false
+        for entry in entries {
+            if entry.name == "bloody-node.toml" { package = true }
+        }
+        if package { dirs.push(root.clone()); continue }
+        for entry in entries {
+            let path = std.path.join(root, entry.name)
+            let child = std.sys.Fs.lstat(path) ?? fail .InvalidArg
+            if child.kind != .Dir { continue }
+            let files = std.sys.Fs.list(path) ?? fail .InvalidArg
+            for file in files {
+                if file.name == "bloody-node.toml" { dirs.push(path.clone()) }
+            }
+        }
+    }
+    dirs
+}
+
+// A failed delete leaves an inert staging file. Never reuse it in this registry.
+priv fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove(path) catch {
+        _ => std.sys.Stdio.eprintln("Could not remove retired plugin $path")
+    }
+}
+
+priv fn discard(g: PluginGeneration) needs { Native, std.sys.Fs, std.sys.Stdio } {
+    for plugin in g.plugins {
+        if plugin.runtime is .Library(key, path) {
+            Native.retire(key)
+            cleanup(path)
+        }
+    }
+}
+
+priv fn discover(roots: Vec<str>, policy: Policy, serial: u64) -> PluginGeneration
+    needs { Native, std.sys.Fs, std.sys.Stdio } fails { HostError } {
+    let g = PluginGeneration { serial }
+    errdefer discard(g)
+    for root in scan(roots)? {
+        let data = read_file(root, "bloody-node.toml", 1048576)?
+        let source = std.text.from_utf8_slice(data) ?? fail .InvalidArg
+        let manifest = bloody.plugin_abi.parse_manifest(source) ?? fail .InvalidArg
+        bloody.plugin_abi.check_compatibility(policy.versions, manifest) ?? fail .AbiMismatch
+        for node in manifest.nodes {
+            if g.ids.contains(node.id) { fail .Conflict }
+            let _ = read_file(root, node.schema, 1048576)?
+            g.ids.push(node.id.clone())
+        }
+        let caps = bloody.plugin_abi.effective_capabilities(manifest.capabilities, policy.host, policy.admin,
+            policy.user, policy.authority)
+        let quota = policy.ceiling.for_manifest(manifest.limits)
+        let entry = manifest.runtime.entry
+        let runtime: Runtime = match manifest.runtime.kind {
+            .Wasm => .Wasm(decode(read_file(root, entry, 16777216)?, quota, caps)?)
+            .Native => {
+                if !policy.trusted.contains(std.path.join(root, entry)) || policy.staging.is_empty() {
+                    fail .DeniedCapability
+                }
+                let bytes = read_file(root, entry, 268435456)?
+                let path = std.path.join(policy.staging, "plugin-$serial-${g.plugins.len()}.dll")
+                std.sys.Fs.write_atomic(path, bytes) ?? fail .InvalidArg
+                errdefer cleanup(path)
+                let key = Native.load(path, true)?
+                .Library(key, path)
+            }
+        }
+        g.plugins.push(Plugin { manifest, caps, quota, runtime })
+    }
+    g
+}
+
+priv struct Live {
+    generation: PluginGeneration
+    pins: Vec<u64> = []
+    calls: Vec<u32>
+}
+
+priv struct State {
+    next: u64 = 1
+    live: Vec<Live> = []
+}
+
+pub service Registry {
+    fn publish(roots: Vec<str>, policy: Policy) -> u64 fails { HostError }
+    fn pin() -> u64 fails { HostError }
+    fn release(ticket: u64)
+    fn nodes(ticket: u64) -> Vec<str> fails { HostError }
+    fn execute(ticket: u64, req: Request, mut broker: Broker) -> Reply fails { HostError }
+}
+
+priv fn collect(mut state: State) -> Vec<PluginGeneration> {
+    let retired: Vec<PluginGeneration> = []
+    let i: u64 = 0
+    while i+1 < state.live.len() {
+        let busy = !state.live[i].pins.is_empty()
+        for n in state.live[i].calls { if n != 0 { busy = true } }
+        if busy { i += 1; continue }
+        let old = state.live.remove(i) ?? break
+        retired.push(old.generation)
+    }
+    retired
+}
+
+priv fn destroy(retired: Vec<PluginGeneration>) needs { Native, std.sys.Fs, std.sys.Stdio } {
+    for g in retired { discard(g) }
+}
+
+priv struct Selected { serial: u64, slot: u64, runtime: Runtime }
+
+priv fn acquire(mut state: State, ticket: u64, req: Request) -> Selected fails { HostError } {
+    for i in 0..state.live.len() {
+        if !state.live[i].pins.contains(ticket) { continue }
+        for j in 0..state.live[i].generation.plugins.len() {
+            let plugin = state.live[i].generation.plugins[j]
+            for node in plugin.manifest.nodes {
+                if node.id != req.node { continue }
+                if state.live[i].calls[j] >= plugin.quota.max_concurrent_calls ||
+                    req.capacity > plugin.quota.max_output_bytes { fail .QuotaExceeded }
+                let runtime = plugin.runtime.clone()
+                state.live[i].calls[j] += 1
+                return Selected { serial: state.live[i].generation.serial, slot: j, runtime }
+            }
+        }
+        fail .InvalidArg
+    }
+    fail .StaleHandle
+}
+
+pub layer AtomicRegistry: Registry needs { std.sys.Fs, Native, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new(State {})
+
+    fn publish(roots: Vec<str>, policy: Policy) -> u64 fails { HostError } {
+        let serial = state.with { mut s => s.next += 1; s.next-1 }
+        let candidate = discover(roots, policy, serial)?
+        let retired = state.with { mut s =>
+            if !s.live.is_empty() && s.live[s.live.len()-1].generation.serial > serial {
+                let stale: Vec<PluginGeneration> = [candidate.clone()]
+                return stale
+            }
+            s.live.push(Live { generation: candidate.clone(), calls: Vec.filled(candidate.plugins.len(), 0u32) })
+            collect(mut s)
+        }
+        destroy(retired)
+        for g in retired { if g.serial == serial { fail .Conflict } }
+        serial
+    }
+
+    fn pin() -> u64 fails { HostError } {
+        let id = state.with { mut s =>
+            if s.live.is_empty() { return 0u64 }
+            let last = s.live.len()-1
+            s.live[last].pins.push(s.next)
+            s.next += 1
+            s.next-1
+        }
+        if id == 0 { fail .StaleHandle }
+        id
+    }
+
+    fn nodes(ticket: u64) -> Vec<str> fails { HostError } {
+        let ids: Option<Vec<str>> = state.with { mut s =>
+            for item in s.live {
+                if item.pins.contains(ticket) { return .Some(item.generation.ids.clone()) }
+            }
+            .None
+        }
+        ids ?? fail .StaleHandle
+    }
+
+    fn release(ticket: u64) {
+        destroy(state.with { mut s =>
+            for i in 0..s.live.len() {
+                for j in 0..s.live[i].pins.len() {
+                    if s.live[i].pins[j] == ticket {
+                        let _ = s.live[i].pins.remove(j) ?? 0
+                        break
+                    }
+                }
+            }
+            collect(mut s)
+        })
+    }
+
+    fn execute(ticket: u64, req: Request, mut broker: Broker) -> Reply fails { HostError } {
+        if req.op != .Execute { fail .InvalidArg }
+        let result = state.with { mut s => try acquire(mut s, ticket, req) }
+        let selected = match result { .Ok(v) => v, .Err(e) => fail e }
+        defer destroy(state.with { mut s =>
+            for i in 0..s.live.len() {
+                if s.live[i].generation.serial == selected.serial { s.live[i].calls[selected.slot] -= 1 }
+            }
+            collect(mut s)
+        })
+        match selected.runtime {
+            .Wasm(m) => m.execute(mut broker, req.input, req.capacity)?
+            .Library(key, _) => Native.invoke(key, req)?
+        }
+    }
+}

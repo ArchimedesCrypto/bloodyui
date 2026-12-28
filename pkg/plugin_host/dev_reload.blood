@@ -1,0 +1,49 @@
+namespace bloody.plugin_host
+
+/// Call from a file watcher after coalescing source changes. Reuse Blood's
+/// incremental store and only publish after a successful check and link.
+pub struct DevReload {
+    pub root: str
+    pub package: str
+    pub roots: Vec<str>
+    pub sources: Vec<str>
+    priv previous: Vec<i64> = []
+}
+
+pub fn DevReload.new(root: str, package: str, roots: Vec<str>, sources: Vec<str>) -> DevReload {
+    DevReload { root: root.clone(), package: package.clone(), roots: roots.clone(), sources: sources.clone() }
+}
+
+priv fn build_in(root: str, move args: Vec<str>) needs { std.sys.Process } fails { HostError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    cmd.args = args
+    cmd.timeout_ns = 300000000000
+    let _ = std.sys.Process.run(cmd) ?? fail .BuildFailed
+}
+
+pub fn DevReload.poll(mut dev: DevReload, policy: Policy) -> Option<u64>
+    needs { std.sys.Process, std.sys.Fs, Registry } fails { HostError } {
+    let stamps: Vec<i64> = []
+    for path in ["package.blood", "bloody-node.toml"] {
+        let stat = std.sys.Fs.lstat(std.path.join(dev.root, path)) ?? fail .InvalidArg
+        stamps.push(stat.modified.ns)
+    }
+    for path in dev.sources {
+        let stat = std.sys.Fs.lstat(std.path.join(dev.root, path)) ?? fail .InvalidArg
+        stamps.push(stat.modified.ns)
+    }
+    if dev.previous == stamps { return .None }
+    let data = read_file(dev.root, "bloody-node.toml", 1048576)?
+    let manifest = bloody.plugin_abi.parse_manifest(std.text.from_utf8_slice(data) ?? fail .InvalidArg) ?? fail .InvalidArg
+    build_in(dev.root, ["check"])?
+    let args: Vec<str> = ["build", dev.package.clone(), "--emit", "cdylib", "-o", manifest.runtime.entry.clone()]
+    if manifest.runtime.kind == .Wasm {
+        args.push("--target")
+        args.push("wasm32-unknown-unknown")
+    }
+    build_in(dev.root, move args)?
+    let serial = Registry.publish(dev.roots, policy)?
+    dev.previous = stamps
+    .Some(serial)
+}
