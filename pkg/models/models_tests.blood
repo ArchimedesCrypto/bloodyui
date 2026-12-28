@@ -1,0 +1,110 @@
+namespace bloody.models
+
+fn fixture() -> Weights { Weights { tensors: Map.new(), synthetic: true } }
+
+fn sample(move shape: Vec<u64>) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let v: Vec<f32> = []
+    let count = bloody.core.checked_numel(shape) ?? 0
+    for i in 0..count { v.push((i % 19).to_f32() / 19.0) }
+    bloody.tensor.engine.HostTensor.new(move shape, move v)?
+}
+
+fn verify(a: bloody.tensor.engine.HostTensor, b: bloody.tensor.engine.HostTensor, shape: Vec<u64>) fails { bloody.tensor.engine.Error } {
+    assert dims(a) == shape && dims(b) == shape
+    for i in 0..a.len() {
+        let v = a.at(i)?
+        assert v == b.at(i)? && v - v == 0.0
+    }
+}
+
+test "CLIP causal attention, skip and projected EOS for L and G" {
+    let p = fixture()
+    for quick in [true, false] {
+        let c = ClipConfig { width: 4, heads: 2, layers: 2, vocab: 8, positions: 4,
+            quick_gelu: quick, projection: if quick { 0 } else { 3 } }
+        let a = encode_clip(p, c, [1, 2, 3, 4], 2, 1, false)?
+        let b = encode_clip(p, c, [1, 2, 3, 4], 2, 1, false)?
+        let changed = encode_clip(p, c, [1, 2, 3, 5], 2, 0, true)?
+        verify(a.hidden, b.hidden, [1, 4, 4])?
+        verify(a.final_state, b.final_state, [1, 4, 4])?
+        verify(a.pooled, changed.pooled, [1, if quick { 4 } else { 3 }])?
+        assert a.hidden.at(0)? != changed.hidden.at(0)?
+        assert a.final_state.at(12)? != changed.final_state.at(12)?
+        let plan = build_clip_graph(c, 4, 1)?
+        assert plan.graph.value(plan.hidden)?.desc.shape == [4, 4]
+        assert plan.graph.value(plan.pooled)?.desc.shape == dims(a.pooled)
+        assert (try encode_clip(Weights.new(), c, [1], 0, 0, false)).is_err()
+    }
+    assert build_clip_graph(clip_l(), 77, 0)?.graph.len() > 100
+    assert build_clip_graph(clip_g(), 77, 1)?.graph.len() > 500
+}
+
+test "SD15 and XL UNet execute down mid up skips with odd spatial sizes" {
+    let p = fixture()
+    let x = sample([1, 4, 3, 4])?
+    let context = sample([1, 3, 6])?
+    assert sd15().widths.len() == 4 && sdxl().depths[2] == 10
+    assert timestep_embedding(0.0, 4)? == [1.0, 1.0, 0.0, 0.0]
+    for xl in [false, true] {
+        let c = UnetConfig { widths: [4, 8], depths: if xl { [0, 2] } else { [1, 0] },
+            heads: [2, 2], groups: 2, blocks: 1, context: 6, pooled: if xl { 2 } else { 0 }, size_dim: 4 }
+        let adm: Vec<f32> = if xl { [0.2, 0.1, 64.0, 48.0, 0.0, 0.0, 24.0, 32.0] } else { [] }
+        let y = unet(p, c, x, 25.0, context, adm)?
+        verify(y, unet(p, c, x, 25.0, context, adm)?, [1, 4, 3, 4])?
+        if xl {
+            assert (try unet(p, c, x, 25.0, context, [])).is_err()
+            adm[0] = 1.0
+            assert y.at(0)? != unet(p, c, x, 25.0, context, adm)?.at(0)?
+        }
+    }
+}
+
+test "KL posterior mode and both preview paths are deterministic" {
+    let p = fixture()
+    let c = VaeConfig { widths: [4, 4, 8, 8], groups: 2, blocks: 1, format: latent_format(false) }
+    let x = sample([1, 3, 8, 16])?
+    let z = vae_encode(p, c, x)?
+    verify(z, vae_encode(p, c, x)?, [1, 4, 1, 2])?
+    let y = vae_decode(p, c, z)?
+    verify(y, vae_decode(p, c, z)?, [1, 3, 8, 16])?
+    for i in 0..y.len() { assert y.at(i)? >= 0.0 && y.at(i)? <= 1.0 }
+    verify(taesd(p, z, 4)?, taesd(p, z, 4)?, [1, 3, 8, 16])?
+    verify(preview_rgb(z, c.format)?, preview_rgb(z, c.format)?, [1, 3, 1, 2])?
+}
+
+test "CLIP merge ranks, byte encoding, punctuation and weighted spans" {
+    let tok = ClipTokenizer.new("#version: 0.2\na b\nab c</w>\n! !</w>", 0)?
+    let chunks = tok.encode(r" ABC  !! (ABC:1.3) ((a)) \(a\)")?
+    let a = chunks[0].clone()
+    assert a.ids.len() == 77 && a.weights.len() == 77
+    assert a.ids.slice(0, 9) == [49406, 513, 514, 513, 320, 263, 320, 264, 49407]
+    assert a.weights[3] == 1.3 && a.weights[4] > 1.209 && a.weights[4] < 1.211
+    assert a.eos == 8 && a.ids[9] == 0
+    let b = tok.encode("É 12")?
+    assert b[0].ids.slice(1, 5) == [127, 358, 272, 273]
+    let c = tok.encode("it's")?
+    assert c[0].ids.slice(1, 5) == [72, 339, 6, 338]
+}
+
+test "CLIP wraps each 75 payload tokens and handles empty prompts" {
+    let tok = ClipTokenizer.new("", 49407)?
+    let text = "("
+    for i in 0..151 { text.push("a ") }
+    text.push(")")
+    let chunks = tok.encode(text)?
+    assert chunks.len() == 3 && chunks[2].eos == 2
+    for chunk in chunks {
+        assert chunk.ids.len() == 77 && chunk.ids[0] == 49406 && chunk.ids[chunk.eos] == 49407
+        assert chunk.weights[1] == 1.1 && chunk.weights[chunk.eos] == 1.0
+    }
+    assert tok.encode("")?[0].eos == 1
+    let special = tok.encode("<|startoftext|> <|endoftext|>")?
+    assert special[0].ids.slice(0, 4) == [49406, 49406, 49407, 49407]
+}
+
+test "prompt weighting uses the empty prompt baseline" {
+    let hidden = bloody.tensor.engine.HostTensor.new([1, 3, 1], [2.0, 2.0, 2.0])?
+    let empty = bloody.tensor.engine.HostTensor.new([1, 3, 1], [1.0, 1.0, 1.0])?
+    let weighted = weight_hidden(hidden, empty, [0.0, 1.0, 1.5])?
+    assert flat(weighted)? == [1.0, 2.0, 2.5]
+}

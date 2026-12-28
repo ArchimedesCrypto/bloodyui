@@ -1,0 +1,122 @@
+namespace bloody.models
+
+@derive(Copy, Eq, Show)
+pub enum ModelArchitecture { Sd15, Sd20, SdxlBase, SdxlRefiner, Sd3, Flux, Wan }
+
+@derive(Copy, Eq, Show)
+pub enum PredictionKind { Eps, VPred, ConstFlow }
+
+@derive(Copy, Eq, Show)
+pub enum Component { Checkpoint, Unet, Clip, Vae }
+
+pub struct LatentFormat {
+    pub channels: u64 = 4
+    pub spatial_compression: u64 = 8
+    pub scale_factor: f32
+    pub shift_factor: f32 = 0.0
+    pub rgb: Vec<f32>
+}
+
+pub struct ModelSpec {
+    pub architecture: ModelArchitecture
+    pub prediction: PredictionKind
+    pub latent: LatentFormat
+    pub component: Component
+    pub prefix: str
+    pub diffusers: bool
+    pub context_width: u64
+}
+
+pub fn latent_format(xl: bool) -> LatentFormat {
+    if xl {
+        return LatentFormat { scale_factor: 0.13025, rgb: [
+            0.3920, 0.4054, 0.4549, -0.2634, -0.0196, 0.0653,
+            0.0568, 0.1687, -0.0755, -0.3112, -0.2359, -0.2076] }
+    }
+    LatentFormat { scale_factor: 0.18215, rgb: [
+        0.3512, 0.2297, 0.3227, 0.3250, 0.4974, 0.2350,
+        -0.2829, 0.1762, 0.2721, -0.2120, -0.2616, -0.7177] }
+}
+
+fn shape_of(h: bloody.weights.SafetensorsHeader, key: str) -> Vec<u64> {
+    for t in h.tensors { if t.name == key { return t.shape.clone() } }
+    []
+}
+
+fn spec(d: u64, part: Component, prefix: str, diff: bool) -> ModelSpec fails { bloody.tensor.engine.Error } {
+    let arch: ModelArchitecture = match d {
+        768 => .Sd15
+        1024 => .Sd20
+        1280 => if part == .Clip { .SdxlBase } else { .SdxlRefiner }
+        2048 => .SdxlBase
+        _ => fail .InvalidShape
+    }
+    ModelSpec { architecture: arch, prediction: if d == 1024 { .VPred } else { .Eps },
+        latent: latent_format(d >= 1280), component: part, prefix: prefix.clone(),
+        diffusers: diff, context_width: d }
+}
+
+/// Validate identifying tensors. Standalone CLIP-L and KL weights are shared
+/// across families, so their default family is a compatibility hint only.
+pub fn detect(h: bloody.weights.SafetensorsHeader) -> ModelSpec fails { bloody.tensor.engine.Error } {
+    let combined = false
+    let has_unet = false
+    for t in h.tensors {
+        if t.name.starts_with("model.diffusion_model.") || t.name.starts_with("diffusion_model.") ||
+           t.name.starts_with("unet.") || t.name.starts_with("input_blocks.") ||
+           t.name.starts_with("down_blocks.") { has_unet = true }
+        if t.name.starts_with("first_stage_model.") || t.name.starts_with("conditioner.") ||
+           t.name.starts_with("cond_stage_model.") { combined = true }
+    }
+    for root in ["model.diffusion_model.", "diffusion_model.", "unet.", ""] {
+        let first = shape_of(h, "${root}input_blocks.0.0.weight")
+        let diff = first.is_empty()
+        if diff { first = shape_of(h, "${root}conv_in.weight") }
+        if first.is_empty() { continue }
+        let part: Component = if combined { .Checkpoint } else { .Unet }
+        let cross = if diff { "${root}down_blocks." } else { "${root}input_blocks." }
+        let d: u64 = 0
+        for t in h.tensors {
+            if t.name.starts_with(cross) && t.name.ends_with(".attn2.to_k.weight") {
+                if t.shape.len() != 2 { fail .InvalidShape }
+                let base: u64 = if t.shape[1] == 1280 { 384 } else { 320 }
+                if t.shape[0] != base && t.shape[0] != 2 * base && t.shape[0] != 4 * base {
+                    fail .InvalidShape
+                }
+                if d != 0 && t.shape[1] != d { fail .InvalidShape }
+                d = t.shape[1]
+            }
+        }
+        let width: u64 = if d == 1280 { 384 } else { 320 }
+        if first != [width, 4, 3, 3] { fail .InvalidShape }
+        let label = shape_of(h, if diff { "${root}add_embedding.linear_1.weight" } else { "${root}label_emb.0.0.weight" })
+        if d >= 1280 {
+            let adm: u64 = if d == 1280 { 2560 } else { 2816 }
+            if label != [4 * width, adm] { fail .InvalidShape }
+        } else if !label.is_empty() { fail .InvalidShape }
+        return spec(d, part, root, diff)?
+    }
+    if has_unet { fail .InvalidShape }
+    for t in h.tensors {
+        if t.name.ends_with("token_embedding.weight") {
+            let stem = t.name[0..t.name.len() - "token_embedding.weight".len()].clone()
+            let hf = stem.ends_with("embeddings.")
+            let pos = if hf { "${stem}position_embedding.weight" } else { "${stem}positional_embedding" }
+            if t.shape.len() != 2 || t.shape[0] != 49408 ||
+               shape_of(h, pos) != [77, t.shape[1]] { fail .InvalidShape }
+            let root = if hf { stem[0..stem.len() - "embeddings.".len()].clone() } else { stem.clone() }
+            if root.ends_with("text_model.") {
+                root = root[0..root.len() - "text_model.".len()].clone()
+            }
+            return spec(t.shape[1], .Clip, root, hf)?
+        }
+        if t.name.ends_with("encoder.conv_in.weight") {
+            let root = t.name[0..t.name.len() - "encoder.conv_in.weight".len()].clone()
+            if t.shape != [128, 3, 3, 3] || shape_of(h, "${root}decoder.conv_in.weight") != [512, 4, 3, 3] {
+                fail .InvalidShape
+            }
+            return spec(768, .Vae, root, !shape_of(h, "${root}encoder.down_blocks.0.resnets.0.conv1.weight").is_empty())?
+        }
+    }
+    fail .InvalidValue
+}

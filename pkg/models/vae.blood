@@ -1,0 +1,146 @@
+namespace bloody.models
+
+pub struct VaeConfig {
+    pub widths: Vec<u64>
+    pub groups: u64 = 32
+    pub blocks: u64 = 2
+    pub format: LatentFormat
+}
+
+pub fn kl_vae(xl: bool) -> VaeConfig {
+    VaeConfig { widths: [128, 256, 512, 512], format: latent_format(xl) }
+}
+
+fn validate_vae(c: VaeConfig, s: Vec<u64>, channels: u64) fails { bloody.tensor.engine.Error } {
+    if c.widths.is_empty() || c.groups == 0 || c.blocks == 0 || s.len() != 4 ||
+       s[1] != channels || c.format.scale_factor <= 0.0 { fail .InvalidShape }
+}
+
+fn vae_mid(p: Weights, c: VaeConfig, n: str, x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = dims(x)[1]
+    let h = residual(p, "$n.resnets.0", x, .None, d, c.groups, 0.000001)?
+    let a = "$n.attentions.0"
+    let y = sequence(norm(p, "$a.group_norm", h, c.groups, 0.000001)?)?
+    let q = linear_layer(p, "$a.to_q", y, d, true)?
+    let k = linear_layer(p, "$a.to_k", y, d, true)?
+    let v = linear_layer(p, "$a.to_v", y, d, true)?
+    let out = linear_layer(p, "$a.to_out.0", bloody.tensor.engine.sdpa(q, k, v, false, .None)?, d, true)?
+    h = bloody.tensor.engine.add(h, image(out, dims(h))?)?
+    residual(p, "$n.resnets.1", h, .None, d, c.groups, 0.000001)?
+}
+
+// KL encoders pad only the right and bottom edges before stride-two convolutions.
+fn pad_edges(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let data: Vec<f32> = []
+    for i in 0..(s[0] * s[1]) {
+        for j in 0..=s[2] {
+            for k in 0..=s[3] {
+                data.push(if j == s[2] || k == s[3] { 0.0 } else { x.at((i * s[2] + j) * s[3] + k)? })
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], s[1], s[2] + 1, s[3] + 1], move data)?
+}
+
+fn transform(x: bloody.tensor.engine.HostTensor, scale: f32, offset: f32, clamp: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let data = flat(x)?
+    for v in mut data {
+        v = v * scale + offset
+        if clamp { v = std.num.clamp(v, 0.0, 1.0) }
+    }
+    bloody.tensor.engine.HostTensor.new(dims(x), move data)?
+}
+
+/// Deterministic posterior mode (first half of the quantized moments).
+pub fn vae_encode(p: Weights, c: VaeConfig, pixels: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    validate_vae(c, dims(pixels), 3)?
+    let h = conv3(p, "encoder.conv_in", transform(pixels, 2.0, -1.0, false)?, c.widths[0])?
+    for i in 0..c.widths.len() {
+        let n = "encoder.down_blocks.$i"
+        for j in 0..c.blocks {
+            h = residual(p, "$n.resnets.$j", h, .None, c.widths[i], c.groups, 0.000001)?
+        }
+        if i + 1 < c.widths.len() {
+            h = conv(p, "$n.downsamplers.0.conv", pad_edges(h)?, c.widths[i], 3, 2, 0, true)?
+        }
+    }
+    h = vae_mid(p, c, "encoder.mid_block", h)?
+    h = bloody.tensor.engine.silu(norm(p, "encoder.conv_norm_out", h, c.groups, 0.000001)?)
+    let d = c.format.channels
+    h = conv3(p, "encoder.conv_out", h, 2 * d)?
+    h = conv(p, "quant_conv", h, 2 * d, 1, 1, 0, true)?
+    let s = dims(h)
+    let size = d * s[2] * s[3]
+    let mean: Vec<f32> = []
+    for b in 0..s[0] {
+        for j in 0..size {
+            mean.push((h.at(2 * b * size + j)? - c.format.shift_factor) * c.format.scale_factor)
+        }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], d, s[2], s[3]], move mean)?
+}
+
+fn zoom(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    bloody.tensor.engine.upsample_nearest_2d(x, 2 * s[2], 2 * s[3])?
+}
+
+pub fn vae_decode(p: Weights, c: VaeConfig, z: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    validate_vae(c, dims(z), c.format.channels)?
+    let last = c.widths.len() - 1
+    let h = transform(z, 1.0 / c.format.scale_factor, c.format.shift_factor, false)?
+    h = conv(p, "post_quant_conv", h, c.format.channels, 1, 1, 0, true)?
+    h = conv3(p, "decoder.conv_in", h, c.widths[last])?
+    h = vae_mid(p, c, "decoder.mid_block", h)?
+    for i in 0..c.widths.len() {
+        let n = "decoder.up_blocks.$i"
+        let d = c.widths[last - i]
+        for j in 0..=c.blocks {
+            h = residual(p, "$n.resnets.$j", h, .None, d, c.groups, 0.000001)?
+        }
+        if i < last { h = conv3(p, "$n.upsamplers.0.conv", zoom(h)?, d)? }
+    }
+    h = bloody.tensor.engine.silu(norm(p, "decoder.conv_norm_out", h, c.groups, 0.000001)?)
+    transform(conv3(p, "decoder.conv_out", h, 3)?, 0.5, 0.5, true)?
+}
+
+fn relu(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let data = flat(x)?
+    for v in mut data { if v < 0.0 { v = 0.0 } }
+    bloody.tensor.engine.HostTensor.new(dims(x), move data)?
+}
+
+/// TAESD sequential decoder keys, relative to the decoder root. Standard width is 64.
+pub fn taesd(p: Weights, z: bloody.tensor.engine.HostTensor, width: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(z)
+    if s.len() != 4 || s[1] != 4 { fail .InvalidShape }
+    let data = flat(z)?
+    for v in mut data { v = 3.0 * std.f32.tanh(v / 3.0) }
+    let h = relu(conv3(p, "1", bloody.tensor.engine.HostTensor.new(move s, move data)?, width)?)?
+    let index: u64 = 3
+    for stage in 0..4 {
+        let blocks: u64 = if stage == 3 { 1 } else { 3 }
+        for j in 0..blocks {
+            let a = relu(conv3(p, "$index.conv.0", h, width)?)?
+            let b = relu(conv3(p, "$index.conv.2", a, width)?)?
+            h = relu(bloody.tensor.engine.add(h, conv3(p, "$index.conv.4", b, width)?)?)?
+            index += 1
+        }
+        if stage < 3 {
+            index += 1
+            h = conv(p, "$index", zoom(h)?, width, 3, 1, 1, false)?
+            index += 1
+        }
+    }
+    transform(conv3(p, "$index", h, 3)?, 1.0, 0.0, true)?
+}
+
+pub fn preview_rgb(z: bloody.tensor.engine.HostTensor, format: LatentFormat) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(z)
+    if s.len() != 4 || s[1] != 4 || format.rgb.len() != 12 { fail .InvalidShape }
+    let pixels = s[2] * s[3]
+    let matrix = bloody.tensor.engine.HostTensor.new([4, 3], format.rgb.clone())?
+    let rgb = bloody.tensor.engine.matmul(reshape(sequence(z)?, [s[0] * pixels, 4])?, matrix)?
+    transform(image(rgb, [s[0], 3, s[2], s[3]])?, 0.5, 0.5, true)?
+}

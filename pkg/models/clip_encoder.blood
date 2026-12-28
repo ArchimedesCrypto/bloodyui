@@ -1,0 +1,72 @@
+namespace bloody.models
+
+@derive(Copy)
+pub struct ClipConfig {
+    pub width: u64
+    pub heads: u64
+    pub layers: u64
+    pub vocab: u64 = 49408
+    pub positions: u64 = 77
+    pub projection: u64 = 0
+    pub quick_gelu: bool = true
+}
+
+pub fn clip_l() -> ClipConfig { ClipConfig { width: 768, heads: 12, layers: 12 } }
+
+pub fn clip_g() -> ClipConfig {
+    ClipConfig { width: 1280, heads: 20, layers: 32, projection: 1280, quick_gelu: false }
+}
+
+pub struct ClipOutput {
+    pub hidden: bloody.tensor.engine.HostTensor
+    pub final_state: bloody.tensor.engine.HostTensor
+    pub pooled: bloody.tensor.engine.HostTensor
+}
+
+fn check_clip(c: ClipConfig, length: u64, skip: u64) fails { bloody.tensor.engine.Error } {
+    if length == 0 || length > c.positions || c.width == 0 || c.heads == 0 ||
+       c.width % c.heads != 0 || skip >= c.layers { fail .InvalidShape }
+}
+
+/// One prompt chunk. skip=0 selects the last block, skip=1 the penultimate.
+/// The pooled output always uses the normalized final EOS, independent of skip.
+pub fn encode_clip(p: Weights, c: ClipConfig, ids: [u64], eos: u64, skip: u64,
+                   normalize_hidden: bool) -> ClipOutput fails { bloody.tensor.engine.Error } {
+    check_clip(c, ids.len(), skip)?
+    if eos >= ids.len() { fail .OutOfBounds }
+    let tokens = parameter(p, "embeddings.token_embedding.weight", [c.vocab, c.width])?
+    let positions = parameter(p, "embeddings.position_embedding.weight", [c.positions, c.width])?
+    let data: Vec<f32> = []
+    for i in 0..ids.len() {
+        if ids[i] >= c.vocab { fail .OutOfBounds }
+        for j in 0..c.width {
+            data.push(tokens.at(ids[i] * c.width + j)? + positions.at(i * c.width + j)?)
+        }
+    }
+    let x = bloody.tensor.engine.HostTensor.new([1, ids.len(), c.width], move data)?
+    let hidden = x.clone()
+    for i in 0..c.layers {
+        let name = "encoder.layers.$i"
+        let q = ln(p, "$name.layer_norm1", x)?
+        x = bloody.tensor.engine.add(x, attention(p, "$name.self_attn", q, q, c.heads, true)?)?
+        let fc = linear_layer(p, "$name.mlp.fc1", ln(p, "$name.layer_norm2", x)?, 4 * c.width, true)?
+        let h = if c.quick_gelu { bloody.tensor.engine.scale(bloody.tensor.engine.silu(bloody.tensor.engine.scale(fc, 1.702)), 1.0 / 1.702) } else { bloody.tensor.engine.gelu_exact(fc) }
+        x = bloody.tensor.engine.add(x, linear_layer(p, "$name.mlp.fc2", h, c.width, true)?)?
+        if i + 1 == c.layers - skip { hidden = x.clone() }
+    }
+    if normalize_hidden { hidden = ln(p, "final_layer_norm", hidden)? }
+    let final_state = ln(p, "final_layer_norm", x)?
+    let row: Vec<f32> = []
+    for j in 0..c.width { row.push(final_state.at(eos * c.width + j)?) }
+    let pooled = bloody.tensor.engine.HostTensor.new([1, c.width], move row)?
+    if c.projection > 0 { pooled = linear_layer(p, "text_projection", pooled, c.projection, false)? }
+    ClipOutput { hidden, final_state, pooled }
+}
+
+/// Comfy-style weighting interpolates each token from the empty prompt.
+pub fn weight_hidden(hidden: bloody.tensor.engine.HostTensor, empty: bloody.tensor.engine.HostTensor, weights: [f32]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(hidden)
+    if s.len() != 3 || s != dims(empty) || s[1] != weights.len() { fail .InvalidShape }
+    let factors = bloody.tensor.engine.HostTensor.new([1, s[1], 1], weights.to_vec())?
+    bloody.tensor.engine.add(empty, bloody.tensor.engine.mul(bloody.tensor.engine.sub(hidden, empty)?, factors)?)?
+}

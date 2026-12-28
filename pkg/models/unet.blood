@@ -1,0 +1,176 @@
+namespace bloody.models
+
+pub struct UnetConfig {
+    pub widths: Vec<u64>
+    pub depths: Vec<u64>
+    pub heads: Vec<u64>
+    pub groups: u64 = 32
+    pub blocks: u64 = 2
+    pub context: u64
+    pub pooled: u64 = 0
+    pub size_dim: u64 = 256
+}
+
+pub fn sd15() -> UnetConfig {
+    UnetConfig { widths: [320, 640, 1280, 1280], depths: [1, 1, 1, 0], heads: [8, 8, 8, 8], context: 768 }
+}
+
+pub fn sdxl() -> UnetConfig {
+    UnetConfig { widths: [320, 640, 1280], depths: [0, 2, 10], heads: [5, 10, 20], context: 2048, pooled: 1280 }
+}
+
+pub fn timestep_embedding(t: f32, d: u64) -> Vec<f32> fails { bloody.tensor.engine.Error } {
+    if d < 2 || d % 2 != 0 { fail .InvalidShape }
+    let v: Vec<f32> = Vec.filled(d, 0.0)
+    for i in 0..(d / 2) {
+        let phase = t * std.f32.exp(-9.210340372 * i.to_f32() / (d / 2).to_f32())
+        v[i] = std.f32.cos(phase)
+        v[i + d / 2] = std.f32.sin(phase)
+    }
+    v
+}
+
+fn time_mlp(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, d: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let y = linear_layer(p, "$name.linear_1", x, d, true)?
+    linear_layer(p, "$name.linear_2", bloody.tensor.engine.silu(y), d, true)?
+}
+
+fn time_condition(p: Weights, c: UnetConfig, t: f32, batch: u64, adm: [f32]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let d = c.widths[0]
+    let embed = bloody.tensor.engine.HostTensor.new([1, d], timestep_embedding(t, d)?)?
+    let y = time_mlp(p, "time_embedding", embed, 4 * d)?
+    if c.pooled == 0 { return y }
+    if adm.len() != batch * (c.pooled + 6) { fail .InvalidShape }
+    let features: Vec<f32> = []
+    for b in 0..batch {
+        let offset = b * (c.pooled + 6)
+        for j in 0..c.pooled { features.push(adm[offset + j]) }
+        for j in 0..6 {
+            for v in timestep_embedding(adm[offset + c.pooled + j], c.size_dim)? { features.push(v) }
+        }
+    }
+    let label = bloody.tensor.engine.HostTensor.new([batch, c.pooled + 6 * c.size_dim], move features)?
+    bloody.tensor.engine.add(y, time_mlp(p, "add_embedding", label, 4 * d)?)?
+}
+
+// Diffusers ResnetBlock2D. KL blocks omit the time projection.
+fn residual(p: Weights, n: str, x: bloody.tensor.engine.HostTensor, time: Option<bloody.tensor.engine.HostTensor>,
+            width: u64, groups: u64, eps: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let h = bloody.tensor.engine.silu(norm(p, "$n.norm1", x, groups, eps)?)
+    h = conv3(p, "$n.conv1", h, width)?
+    if time is .Some(t) {
+        let emb = linear_layer(p, "$n.time_emb_proj", bloody.tensor.engine.silu(t), width, true)?
+        h = bloody.tensor.engine.add(h, reshape(emb, [dims(emb)[0], width, 1, 1])?)?
+    }
+    h = bloody.tensor.engine.silu(norm(p, "$n.norm2", h, groups, eps)?)
+    h = conv3(p, "$n.conv2", h, width)?
+    if dims(x)[1] == width { return bloody.tensor.engine.add(x, h)? }
+    bloody.tensor.engine.add(conv(p, "$n.conv_shortcut", x, width, 1, 1, 0, true)?, h)?
+}
+
+fn geglu(p: Weights, n: str, x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let d = 4 * s[2]
+    let h = linear_layer(p, "$n.net.0.proj", x, 2 * d, true)?
+    let value: Vec<f32> = []
+    let gate: Vec<f32> = []
+    for i in 0..(s[0] * s[1]) {
+        for j in 0..d {
+            value.push(h.at(i * 2 * d + j)?)
+            gate.push(h.at(i * 2 * d + d + j)?)
+        }
+    }
+    let a = bloody.tensor.engine.HostTensor.new([s[0], s[1], d], move value)?
+    let b = bloody.tensor.engine.HostTensor.new([s[0], s[1], d], move gate)?
+    linear_layer(p, "$n.net.2", bloody.tensor.engine.mul(a, bloody.tensor.engine.gelu_exact(b))?, s[2], true)?
+}
+
+fn spatial(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, context: bloody.tensor.engine.HostTensor,
+           c: UnetConfig, level: u64, mid: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let depth = if mid && c.pooled == 0 { 1 } else { c.depths[level] }
+    if depth == 0 { return x.clone() }
+    let width = c.widths[level]
+    let heads = c.heads[level]
+    let y = norm(p, "$name.norm", x, c.groups, 0.000001)?
+    if c.pooled > 0 {
+        y = linear_layer(p, "$name.proj_in", sequence(y)?, width, true)?
+    } else {
+        y = sequence(conv(p, "$name.proj_in", y, width, 1, 1, 0, true)?)?
+    }
+    for i in 0..depth {
+        let n = "$name.transformer_blocks.$i"
+        let q = ln(p, "$n.norm1", y)?
+        y = bloody.tensor.engine.add(y, attention(p, "$n.attn1", q, q, heads, false)?)?
+        let h = ln(p, "$n.norm2", y)?
+        y = bloody.tensor.engine.add(y, attention(p, "$n.attn2", h, context, heads, false)?)?
+        y = bloody.tensor.engine.add(y, geglu(p, "$n.ff", ln(p, "$n.norm3", y)?)?)?
+    }
+    if c.pooled > 0 {
+        y = image(linear_layer(p, "$name.proj_out", y, width, true)?, dims(x))?
+    } else {
+        y = conv(p, "$name.proj_out", image(y, dims(x))?, width, 1, 1, 0, true)?
+    }
+    bloody.tensor.engine.add(x, y)?
+}
+
+fn join_channels(x: bloody.tensor.engine.HostTensor, skip: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let r = dims(skip)
+    if s[0] != r[0] || s[2] != r[2] || s[3] != r[3] { fail .InvalidShape }
+    let data: Vec<f32> = []
+    let a = x.len() / s[0]
+    let b = skip.len() / s[0]
+    for i in 0..s[0] {
+        for j in 0..a { data.push(x.at(i * a + j)?) }
+        for j in 0..b { data.push(skip.at(i * b + j)?) }
+    }
+    bloody.tensor.engine.HostTensor.new([s[0], s[1] + r[1], s[2], s[3]], move data)?
+}
+
+/// NCHW latents, BTD context. For XL each ADM row contains pooled CLIP-G
+/// followed by original height/width, crop top/left and target height/width.
+pub fn unet(p: Weights, c: UnetConfig, x: bloody.tensor.engine.HostTensor, t: f32,
+            context: bloody.tensor.engine.HostTensor, adm: [f32]) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let count = c.widths.len()
+    let s = dims(x)
+    let r = dims(context)
+    if count == 0 || c.depths.len() != count || c.heads.len() != count || c.blocks == 0 ||
+       c.groups == 0 || s.len() != 4 || s[1] != 4 || s[0] == 0 || r.len() != 3 ||
+       r[0] != s[0] || r[2] != c.context { fail .InvalidShape }
+    let time = time_condition(p, c, t, s[0], adm)?
+    let h = conv3(p, "conv_in", x, c.widths[0])?
+    let skips: Vec<bloody.tensor.engine.HostTensor> = [h.clone()]
+    for i in 0..count {
+        let n = "down_blocks.$i"
+        for j in 0..c.blocks {
+            h = residual(p, "$n.resnets.$j", h, .Some(time.clone()), c.widths[i], c.groups, 0.00001)?
+            h = spatial(p, "$n.attentions.$j", h, context, c, i, false)?
+            skips.push(h.clone())
+        }
+        if i + 1 < count {
+            h = conv(p, "$n.downsamplers.0.conv", h, c.widths[i], 3, 2, 1, true)?
+            skips.push(h.clone())
+        }
+    }
+    let d = c.widths[count - 1]
+    h = residual(p, "mid_block.resnets.0", h, .Some(time.clone()), d, c.groups, 0.00001)?
+    h = spatial(p, "mid_block.attentions.0", h, context, c, count - 1, true)?
+    h = residual(p, "mid_block.resnets.1", h, .Some(time.clone()), d, c.groups, 0.00001)?
+    for i in 0..count {
+        let n = "up_blocks.$i"
+        let level = count - 1 - i
+        let width = c.widths[level]
+        for j in 0..=c.blocks {
+            let skip = skips.pop() catch { std.NotFound { .. } => fail .InvalidShape }
+            h = join_channels(h, skip)?
+            h = residual(p, "$n.resnets.$j", h, .Some(time.clone()), width, c.groups, 0.00001)?
+            h = spatial(p, "$n.attentions.$j", h, context, c, level, false)?
+        }
+        if level > 0 {
+            let target = dims(skips[skips.len() - 1])
+            h = bloody.tensor.engine.upsample_nearest_2d(h, target[2], target[3])?
+            h = conv3(p, "$n.upsamplers.0.conv", h, width)?
+        }
+    }
+    conv3(p, "conv_out", bloody.tensor.engine.silu(norm(p, "conv_norm_out", h, c.groups, 0.00001)?), 4)?
+}

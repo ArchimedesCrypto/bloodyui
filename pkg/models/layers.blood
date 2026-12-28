@@ -1,0 +1,118 @@
+namespace bloody.models
+
+/// Parameters are keyed relative to a component root, in PyTorch layout.
+pub struct Weights {
+    pub tensors: Map<str, bloody.tensor.engine.HostTensor>
+    priv synthetic: bool = false
+}
+
+pub fn Weights.new() -> Weights { Weights { tensors: Map.new() } }
+
+fn dims(x: bloody.tensor.engine.HostTensor) -> Vec<u64> { x.descriptor().shape }
+
+fn parameter(p: Weights, name: str, move shape: Vec<u64>) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    if p.tensors.get_view(name) is .Some(t) {
+        if dims(t) != shape { fail .InvalidShape }
+        return t.to_owned()
+    }
+    if !p.synthetic { fail .InvalidValue }
+    // Small, asymmetric fixtures for native reference tests.
+    let data: Vec<f32> = []
+    let n = bloody.core.checked_numel(shape) ?? 0
+    for i in 0..n {
+        let v = ((i * 7 + name.len()) % 23).to_f32() - 11.0
+        data.push(if shape.len() == 1 && name.ends_with("weight") { 1.0 } else { v * 0.015 })
+    }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}
+
+fn flat(x: bloody.tensor.engine.HostTensor) -> Vec<f32> fails { bloody.tensor.engine.Error } {
+    let v: Vec<f32> = []
+    for i in 0..x.len() { v.push(x.at(i)?) }
+    v
+}
+
+fn reshape(x: bloody.tensor.engine.HostTensor, move shape: Vec<u64>) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    bloody.tensor.engine.HostTensor.new(move shape, flat(x)?)?
+}
+
+// Materialize [outer,rows,cols,inner] -> [outer,cols,rows,inner].
+fn swap_axes(x: bloody.tensor.engine.HostTensor, outer: u64, rows: u64, cols: u64, inner: u64,
+             move shape: Vec<u64>) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let data: Vec<f32> = []
+    for b in 0..outer {
+        for j in 0..cols {
+            for i in 0..rows {
+                let start = ((b * rows + i) * cols + j) * inner
+                for k in 0..inner { data.push(x.at(start + k)?) }
+            }
+        }
+    }
+    bloody.tensor.engine.HostTensor.new(move shape, move data)?
+}
+
+fn linear_layer(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, width: u64, bias: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let d = s[s.len() - 1]
+    let w = parameter(p, "$name.weight", [width, d])?
+    let wt = swap_axes(w, 1, width, d, 1, [d, width])?
+    let y = bloody.tensor.engine.matmul(reshape(x, [x.len() / d, d])?, wt)?
+    if bias { y = bloody.tensor.engine.add(y, parameter(p, "$name.bias", [width])?)? }
+    s[s.len() - 1] = width
+    reshape(y, move s)?
+}
+
+fn conv(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, width: u64, kernel: u64,
+        stride: u64, pad: u64, bias: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let w = parameter(p, "$name.weight", [width, dims(x)[1], kernel, kernel])?
+    let b: Vec<f32> = if bias { flat(parameter(p, "$name.bias", [width])?)? } else { [] }
+    bloody.tensor.engine.conv2d(x, w, b, bloody.tensor.engine.ConvConfig { stride, padding: pad })?
+}
+
+fn conv3(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, width: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    conv(p, name, x, width, 3, 1, 1, true)?
+}
+
+fn norm(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, groups: u64, eps: f32) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let d = if groups == 0 { s[s.len() - 1] } else { s[1] }
+    let y = if groups == 0 { bloody.tensor.engine.layer_norm(x, eps)? } else { bloody.tensor.engine.group_norm(x, groups, eps)? }
+    let w = parameter(p, "$name.weight", [d])?
+    let b = parameter(p, "$name.bias", [d])?
+    if groups > 0 {
+        w = reshape(w, [1, d, 1, 1])?
+        b = reshape(b, [1, d, 1, 1])?
+    }
+    bloody.tensor.engine.add(bloody.tensor.engine.mul(y, w)?, b)?
+}
+
+fn ln(p: Weights, name: str, x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    norm(p, name, x, 0, 0.00001)?
+}
+
+fn split_heads(x: bloody.tensor.engine.HostTensor, heads: u64) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    if heads == 0 || s[2] % heads != 0 { fail .InvalidShape }
+    let d = s[2] / heads
+    swap_axes(x, s[0], s[1], heads, d, [s[0], heads, s[1], d])?
+}
+
+fn attention(p: Weights, name: str, x: bloody.tensor.engine.HostTensor, context: bloody.tensor.engine.HostTensor,
+             heads: u64, clip: bool) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    let q = linear_layer(p, if clip { "$name.q_proj" } else { "$name.to_q" }, x, s[2], clip)?
+    let k = linear_layer(p, if clip { "$name.k_proj" } else { "$name.to_k" }, context, s[2], clip)?
+    let v = linear_layer(p, if clip { "$name.v_proj" } else { "$name.to_v" }, context, s[2], clip)?
+    let y = bloody.tensor.engine.sdpa(split_heads(q, heads)?, split_heads(k, heads)?, split_heads(v, heads)?, clip, .None)?
+    let joined = swap_axes(y, s[0], heads, s[1], s[2] / heads, s.clone())?
+    linear_layer(p, if clip { "$name.out_proj" } else { "$name.to_out.0" }, joined, s[2], true)?
+}
+
+fn sequence(x: bloody.tensor.engine.HostTensor) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    let s = dims(x)
+    swap_axes(x, s[0], s[1], s[2] * s[3], 1, [s[0], s[2] * s[3], s[1]])?
+}
+
+fn image(x: bloody.tensor.engine.HostTensor, s: Vec<u64>) -> bloody.tensor.engine.HostTensor fails { bloody.tensor.engine.Error } {
+    swap_axes(x, s[0], s[2] * s[3], s[1], 1, s.clone())?
+}
