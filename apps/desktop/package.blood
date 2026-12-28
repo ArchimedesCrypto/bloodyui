@@ -6,7 +6,7 @@ Package {
     test_caps: [.Net, .Fs, .Env, .Clock, .Scheduler, .Random, .Process, .Db, .Stdio]
     deps: [
         Dep { name: "bloody_preview_bridge", source: .Path { path: "../../pkg/preview_bridge" }, caps: [], allow_ffi: true }
-        Dep { name: "bloody_runtime", source: .Path { path: "../../pkg/runtime" }, caps: [.Fs, .Clock, .Db, .Stdio] }
+        Dep { name: "bloody_runtime", source: .Path { path: "../../pkg/runtime" }, caps: [.Fs, .Clock, .Db, .Stdio, .Process], allow_ffi: true }
         Dep { name: "bloody_core", source: .Path { path: "../../pkg/core" }, caps: [] }
         Dep { name: "bloody_gpu_cuda", source: .Path { path: "../../pkg/gpu_cuda" }, caps: [.Fs], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
